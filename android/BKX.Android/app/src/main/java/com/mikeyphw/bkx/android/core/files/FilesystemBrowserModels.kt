@@ -62,7 +62,7 @@ object StoragePickerPolicy {
         (if (single) listOf(path) else (savedPaths(value) + path).distinct()).joinToString("\n")
 
     fun routeLabel(endpoint: StorageEndpoint): String = when (endpoint.route) {
-        StorageRoute.Native -> "Native filesystem"
+        StorageRoute.Native -> if (endpoint is StorageEndpoint.RemovableVolume) "Native USB / SD filesystem" else "Native filesystem"
         StorageRoute.Root -> "Root route required"
         StorageRoute.Saf -> "Android SAF · staged read"
         StorageRoute.Rclone -> "Remote · Rclone"
@@ -125,6 +125,8 @@ object StoragePickerPolicy {
             val required = if (provider == null) StorageCapability.List else if (target.destination) StorageCapability.Write else StorageCapability.Read
             val assessment = entry.capabilities[required]
             val reason = assessment.takeIf { it.state == CapabilityState.Unavailable }?.reason
+                ?: if (target.destination && endpoint is StorageEndpoint.RemovableVolume) entry.capabilities[StorageCapability.Write]
+                    .takeIf { it.state == CapabilityState.Unavailable }?.reason else null
             StoragePickerChoice(entry.label, endpoint, path, reason, target.destination)
         }.distinctBy { it.endpoint }
 
@@ -134,11 +136,11 @@ object StoragePickerPolicy {
             if (boundary == null || path.trimEnd('/') == boundary.trimEnd('/')) return "Choose a folder below the managed Drive root."
             if (path.removePrefix("$boundary/").contains("..")) return "The repository child path is not supported."
         }
+        val mount = if (path.startsWith('/')) RemovableVolumePolicy.containingMount(AndroidPathPolicy.canonicalize(path), catalog) else null
+        if (RemovableVolumePolicy.isPrivilegedVolumePath(path) && (mount?.endpoint as? StorageEndpoint.RemovableVolume)?.mountIdentity == null) return "Choose a currently discovered privileged mount."
+        mount?.capabilities?.get(StorageCapability.List)?.takeIf { it.state == CapabilityState.Unavailable }?.let { return it.reason }
         if (target.destination && path.startsWith('/')) {
             AndroidPathPolicy.restrictedWriteReason(path)?.let { return it }
-            // A known read-only or unavailable mount cannot be selected as a destination. Unknown write capability is not proof of write access.
-            val mount = catalog.filter { it.endpoint is StorageEndpoint.RemovableVolume && path(it.endpoint)?.let { root -> atOrUnder(AndroidPathPolicy.canonicalize(path), AndroidPathPolicy.canonicalize(root)) } == true }
-                .maxByOrNull { path(it.endpoint)?.length ?: 0 }
             mount?.capabilities?.get(StorageCapability.Write)?.takeIf { it.state == CapabilityState.Unavailable }?.let { return it.reason }
         }
         return null
@@ -160,8 +162,13 @@ data class FilesystemBrowserUiState(
     val editorKey: String? = null,
     val boundary: String? = null,
     val nextOffset: Int? = null,
+    val catalogRefreshing: Boolean = false,
+    val volumeVerificationPending: Boolean = false,
 ) {
-    val storageEndpoint: StorageEndpoint? get() = AndroidPathPolicy.storageEndpoint(currentPath)
+    val currentVolume: StorageCatalogEntry? get() = RemovableVolumePolicy.containingMount(currentPath, storageCatalog)
+    val storageEndpoint: StorageEndpoint? get() = currentVolume?.endpoint?.takeIf {
+        it is StorageEndpoint.RemovableVolume && it.mountPath == AndroidPathPolicy.canonicalize(currentPath)
+    } ?: AndroidPathPolicy.storageEndpoint(currentPath)
     val storageCapabilities: StorageCapabilityReport? get() = storageEndpoint?.let { endpoint ->
         StorageCapabilityReport(endpoint, if (listingCurrent) mapOf(
             StorageCapability.List to CapabilityAssessment(CapabilityState.Available, "Current directory listing completed."),
@@ -172,11 +179,12 @@ data class FilesystemBrowserUiState(
     val listingCurrent: Boolean get() = open && !loading && error == null && listedPath == currentPath
     val choices: List<StoragePickerChoice> get() = target?.let { StoragePickerPolicy.catalogChoices(it, storageCatalog, boundary) }.orEmpty()
     val selectionIssue: String? get() = target?.let { StoragePickerPolicy.selectionIssue(it, currentPath, boundary, storageCatalog) }
-    val canUseCurrentFolder: Boolean get() = listingCurrent && target?.allowCurrentFolder == true && selectionIssue == null
+    val canUseCurrentFolder: Boolean get() = listingCurrent && target?.allowCurrentFolder == true && selectionIssue == null && !volumeVerificationPending &&
+        (!RemovableVolumePolicy.isObservedVolumePath(currentPath) || !catalogRefreshing)
 
     fun canSelect(path: String, isDirectory: Boolean): Boolean {
         val selectedTarget = target ?: return false
-        if (!listingCurrent || (folderOnly && !isDirectory) || (isDirectory && !selectedTarget.allowCurrentFolder)) return false
+        if (!listingCurrent || volumeVerificationPending || (catalogRefreshing && RemovableVolumePolicy.isObservedVolumePath(path)) || (folderOnly && !isDirectory) || (isDirectory && !selectedTarget.allowCurrentFolder)) return false
         if (StoragePickerPolicy.selectionIssue(selectedTarget, path, boundary, storageCatalog) != null) return false
         return if (isDirectory) path == currentPath && canUseCurrentFolder else entries.any {
             it.path == path && it.selectable && (it.kind == FilesystemEntryKind.Directory) == isDirectory

@@ -262,6 +262,12 @@ func isWithin(root, child string) bool {
 	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
+// SourceMemberSelected exposes the production Bakery matching semantics to
+// its read-only access preflight. Patterns must already be validated.
+func SourceMemberSelected(member string, isDir bool, includes, excludes []string) bool {
+	return patternSelected(member, isDir, includes, excludes)
+}
+
 func patternSelected(member string, isDir bool, includes, excludes []string) bool {
 	target := strings.TrimSuffix(member, "/")
 	if isDir {

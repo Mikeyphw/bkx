@@ -1,6 +1,10 @@
 package com.mikeyphw.bkx.android.storage
 
 import com.mikeyphw.bkx.android.core.files.LocalStorageObservation
+import com.mikeyphw.bkx.android.core.files.RemovableMountObservation
+import com.mikeyphw.bkx.android.core.files.RemovableVolumePolicy
+import com.mikeyphw.bkx.android.core.files.VolumeMountState
+import com.mikeyphw.bkx.android.core.files.VolumeObservationSource
 import com.mikeyphw.bkx.android.core.files.StorageCapabilityDiscovery
 import com.mikeyphw.bkx.android.core.files.StorageCatalogEntry
 import com.mikeyphw.bkx.android.core.files.StorageEndpoint
@@ -56,7 +60,8 @@ class AndroidStorageAccessManager(
 
         fun add(location: StorageLocation) {
             val normalized = RootPathPolicy.canonicalize(location.path)
-            val usability = directUsability(normalized, location.requiresRoot)
+            val usability = if (location.mounted == false) LocationUsability(false, "Volume is not mounted.")
+                else directUsability(normalized, location.requiresRoot)
             if (seen.add(normalized)) {
                 locations += location.copy(
                     path = normalized,
@@ -68,43 +73,45 @@ class AndroidStorageAccessManager(
 
         add(StorageLocation("shared", "Internal storage", BkxStorageLocations.SHARED_STORAGE, StorageLocationKind.Shared, false))
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val manager = appContext.getSystemService(StorageManager::class.java)
-            manager?.storageVolumes.orEmpty().forEachIndexed { index, volume ->
-                val directory = volume.directory ?: return@forEachIndexed
-                val path = directory.absolutePath
-                if (path == BkxStorageLocations.SHARED_STORAGE || path == "/storage/self/primary") return@forEachIndexed
-                add(
-                    StorageLocation(
-                        id = "volume-$index",
-                        label = runCatching { volume.getDescription(appContext) }.getOrNull().orEmpty().ifBlank {
-                            if (volume.isRemovable) "Removable storage" else "Storage volume"
-                        },
-                        path = path,
-                        kind = if (volume.isRemovable) StorageLocationKind.Removable else StorageLocationKind.Shared,
-                        requiresRoot = false,
-                        volumeUuid = volume.uuid?.takeIf { value -> value.isNotBlank() && value.none { it.isISOControl() || it == '/' || it == '\\' } },
-                        mounted = volume.state == Environment.MEDIA_MOUNTED || volume.state == Environment.MEDIA_MOUNTED_READ_ONLY,
-                        readOnlyMount = volume.state == Environment.MEDIA_MOUNTED_READ_ONLY,
-                    ),
-                )
-            }
+        val manager = appContext.getSystemService(StorageManager::class.java)
+        val volumes = runCatching { manager?.storageVolumes.orEmpty() }.getOrDefault(emptyList())
+        val removable = mutableListOf<RemovableMountObservation>()
+        fun label(volume: android.os.storage.StorageVolume): String =
+            runCatching { volume.getDescription(appContext) }.getOrNull().orEmpty()
+        fun state(value: String): VolumeMountState = when (value) {
+            Environment.MEDIA_MOUNTED -> VolumeMountState.ReadWrite
+            Environment.MEDIA_MOUNTED_READ_ONLY -> VolumeMountState.ReadOnly
+            else -> VolumeMountState.Unavailable
         }
 
-        // API 24-29 fallback and an additional compatibility source on vendor
-        // builds which do not expose a directory on StorageVolume.
-        appContext.getExternalFilesDirs(null).forEachIndexed { index, directory ->
-            val root = directory?.volumeRootFromAppExternalDir() ?: return@forEachIndexed
-            if (root == BkxStorageLocations.SHARED_STORAGE) return@forEachIndexed
-            add(
-                StorageLocation(
-                    id = "external-$index",
-                    label = "Removable storage",
-                    path = root,
-                    kind = StorageLocationKind.Removable,
-                    requiresRoot = false,
-                ),
-            )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            volumes.forEach { volume ->
+                val path = volume.directory?.absolutePath ?: return@forEach
+                if (volume.isPrimary || path == BkxStorageLocations.SHARED_STORAGE || path == "/storage/self/primary") return@forEach
+                if (volume.isRemovable) {
+                    removable += RemovableMountObservation(path, volume.uuid, label(volume), state(volume.state), VolumeObservationSource.StorageVolume)
+                } else {
+                    add(StorageLocation("shared:$path", label(volume).ifBlank { "Storage volume" }, path, StorageLocationKind.Shared, false,
+                        mounted = state(volume.state) != VolumeMountState.Unavailable, readOnlyMount = state(volume.state) == VolumeMountState.ReadOnly))
+                }
+            }
+        }
+        // API 24–29 and vendor compatibility: identify a real StorageVolume owning this app's external directory.
+        // An old directory or a path-looking string alone never proves a mounted device.
+        runCatching { appContext.getExternalFilesDirs(null) }.getOrDefault(emptyArray()).filterNotNull().forEach { directory ->
+            val root = RemovableVolumePolicy.externalDirectoryRoot(directory.absolutePath, appContext.packageName) ?: return@forEach
+            val volume = runCatching { manager?.getStorageVolume(directory) }.getOrNull() ?: return@forEach
+            if (!volume.isRemovable || volume.isPrimary) return@forEach
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && volume.directory?.absolutePath?.let { it != root } == true) return@forEach
+            val volumeState = state(volume.state)
+            val directoryState = runCatching { state(Environment.getExternalStorageState(directory)) }.getOrDefault(VolumeMountState.Unavailable)
+            val observedState = if (volumeState == directoryState) volumeState else VolumeMountState.Unavailable
+            removable += RemovableMountObservation(root, volume.uuid, label(volume), observedState, VolumeObservationSource.AppExternalDirectory)
+        }
+        RemovableVolumePolicy.discover(removable).forEach { mount ->
+            add(StorageLocation(mount.id, mount.label, mount.endpoint.mountPath, StorageLocationKind.Removable, false,
+                volumeUuid = mount.endpoint.volumeUuid, mounted = mount.state != VolumeMountState.Unavailable,
+                readOnlyMount = mount.state == VolumeMountState.ReadOnly))
         }
 
         if (rootAvailable) {
@@ -144,11 +151,14 @@ class AndroidStorageAccessManager(
                     )
                 }.getOrElse { LocalStorageObservation(mounted = location.mounted, readOnlyMount = location.readOnlyMount) }
             }
-            add(StorageCatalogEntry(location.label, StorageCapabilityDiscovery.local(
+            val fallback = rootAvailable && !location.requiresRoot
+            val label = if (fallback) "${location.label} · root fallback if needed" else location.label
+            add(StorageCatalogEntry(label, StorageCapabilityDiscovery.local(
                 endpoint,
                 routeAvailable = if (location.requiresRoot) rootAvailable else hasAllFilesAccess(),
                 restrictedWriteReason = writeReason,
                 observation = observation,
+                rootFallbackAvailable = fallback,
             )))
         }
         // URI grants are owned by Android; a grant is not proof of provider reachability.
@@ -174,7 +184,7 @@ class AndroidStorageAccessManager(
 
     /** Bounded roots used by archive.list. We search BKX folders, not whole disks. */
     fun archiveSearchRoots(rootAvailable: Boolean): List<String> = discoverLocations(rootAvailable)
-        .filter { !it.requiresRoot || rootAvailable }
+        .filter { (!it.requiresRoot || rootAvailable) && it.mounted != false }
         .mapNotNull { location ->
             when (location.kind) {
                 StorageLocationKind.Shared,
@@ -217,10 +227,4 @@ class AndroidStorageAccessManager(
 
     private data class LocationUsability(val usable: Boolean, val reason: String?)
 
-    private fun File.volumeRootFromAppExternalDir(): String? {
-        val absolute = absolutePath
-        val marker = "/Android/data/"
-        val markerIndex = absolute.indexOf(marker)
-        return absolute.takeIf { markerIndex > 0 }?.substring(0, markerIndex)
-    }
 }

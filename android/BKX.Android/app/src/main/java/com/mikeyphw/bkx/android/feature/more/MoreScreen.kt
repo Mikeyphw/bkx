@@ -107,7 +107,7 @@ private fun MoreOverview(state: BkxHomeUiState, onEvent: (BkxHomeEvent) -> Unit,
         BkxSectionHeader("Access")
         BkxSurfaceCard {
             Text(if (state.rootAvailable) "Root is active" else "Running without root", style = MaterialTheme.typography.titleMedium)
-            Text("Root unlocks Termux and app-private filesystem locations; normal shared-storage backups do not require it.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("Prefer root checks local access first and uses granted root only when needed. Require root always uses the privileged engine; No root never requests it. Android provider permissions still apply.", color = MaterialTheme.colorScheme.onSurfaceVariant)
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 RootAccessMode.entries.chunked(2).forEach { modes ->
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -240,7 +240,7 @@ private fun DiagnosticsScreen(state: BkxHomeUiState, onEvent: (BkxHomeEvent) -> 
 }
 
 private fun RootAccessMode.displayLabel(): String = when (this) {
-    RootAccessMode.Preferred -> "Prefer root"
+    RootAccessMode.Preferred -> "Root fallback"
     RootAccessMode.Required -> "Require root"
     RootAccessMode.Disabled -> "No root"
 }

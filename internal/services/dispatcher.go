@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"bkx/internal/archiveio"
@@ -79,6 +80,7 @@ type OperationContext struct {
 	Owner     string
 	Cancelled func() bool
 	Progress  func(Progress)
+	route     *routeRequirements
 }
 type StorageLocation struct {
 	Label string
@@ -112,7 +114,7 @@ func NewWithStores(store *runstore.Store, repositories *repositorystore.Store, j
 	return &Dispatcher{RunStore: store, Repositories: repositories, Jobs: jobs, Schedules: schedulestore.Default(home), Control: executioncontrol.Default(home), StorageLocations: defaultStorageLocations()}
 }
 func SupportedOperations() []string {
-	return []string{"archive.browse", "archive.info", "archive.list", "archive.verify", "backup.create", "backup.plan", "backup.snapshot", "filesystem.list", "filesystem.mkdir", "filesystem.stat", "jobs.clone", "jobs.create", "jobs.delete", "jobs.list", "jobs.plan", "jobs.run", "jobs.show", "jobs.update", "repository.check", "repository.init", "repository.prune", "repositories.add", "repositories.list", "repositories.remove", "repositories.show", "retention.apply", "retention.clear", "retention.set", "retention.show", "restore.extract", "restore.preview", "runs.list", "runs.replay", "runs.show", "schedules.delete", "schedules.list", "schedules.put", "schedules.set_enabled", "snapshots.browse", "snapshots.diff", "snapshots.forget", "snapshots.list", "snapshots.restore", "snapshots.show", "storage.locations", "transfer.plan", "transfer.run"}
+	return []string{"archive.browse", "archive.info", "archive.list", "archive.verify", "backup.create", "backup.plan", "backup.snapshot", "filesystem.list", "filesystem.mkdir", "filesystem.stat", "jobs.clone", "jobs.create", "jobs.delete", "jobs.list", "jobs.plan", "jobs.run", "jobs.show", "jobs.update", "repository.check", "repository.init", "repository.prune", "repositories.add", "repositories.list", "repositories.remove", "repositories.show", "retention.apply", "retention.clear", "retention.set", "retention.show", "restore.extract", "restore.preview", "runs.list", "runs.replay", "runs.show", "schedules.delete", "schedules.list", "schedules.put", "schedules.set_enabled", "snapshots.browse", "snapshots.diff", "snapshots.forget", "snapshots.list", "snapshots.restore", "snapshots.show", "storage.locations", "storage.privileged_mounts", "storage.route_preflight", "transfer.plan", "transfer.run"}
 }
 
 func (d *Dispatcher) Dispatch(ctx OperationContext, operation string, raw json.RawMessage) (Result, error) {
@@ -124,6 +126,22 @@ func (d *Dispatcher) Dispatch(ctx OperationContext, operation string, raw json.R
 		return Result{}, err
 	}
 	operation = strings.TrimSpace(operation)
+	if operation == routePreflightOperation {
+		return d.storageRoutePreflight(ctx, p)
+	}
+	if _, present := p[routeBindingField]; present {
+		provided := optionalString(p[routeBindingField])
+		requirements, err := d.operationRouteRequirements(operation, p)
+		if err != nil {
+			return Result{}, err
+		}
+		expected, err := routeBinding(operation, p, requirements)
+		if err != nil || provided != expected {
+			return Result{}, berror.Validation("Storage route binding changed; select or preview the operation again", nil)
+		}
+		ctx.route = &requirements
+		delete(p, routeBindingField)
+	}
 	if d.Control != nil && ctx.RequestID != "" && needsExecutionLease(operation) {
 		jobID, repositoryID := d.executionIdentity(operation, p)
 		if _, err := d.Control.Acquire(requestID(ctx), operation, jobID, repositoryID, ctx.Owner); err != nil {
@@ -240,6 +258,8 @@ func (d *Dispatcher) Dispatch(ctx OperationContext, operation string, raw json.R
 		return d.runsShow(p)
 	case "storage.locations":
 		return d.storage(p)
+	case "storage.privileged_mounts":
+		return d.privilegedMounts(ctx, p)
 	case "filesystem.list":
 		return d.filesystemList(ctx, p)
 	case "filesystem.mkdir":
@@ -459,7 +479,7 @@ func (d *Dispatcher) backupSnapshot(ctx OperationContext, p map[string]any) (Res
 		if d.Repositories == nil {
 			return Result{}, berror.Validation("named repository store is unavailable", nil)
 		}
-		definition, err := d.Repositories.Resolve(repositoryRef)
+		definition, err := d.boundRepository(ctx, repositoryRef)
 		if err != nil {
 			return Result{}, err
 		}
@@ -538,7 +558,7 @@ func (d *Dispatcher) repositoryInit(ctx OperationContext, p map[string]any) (Res
 		if d.Repositories == nil {
 			return Result{}, berror.Validation("named repository store is unavailable", nil)
 		}
-		definition, err := d.Repositories.Resolve(repositoryRef)
+		definition, err := d.boundRepository(ctx, repositoryRef)
 		if err != nil {
 			return Result{}, err
 		}
@@ -1156,13 +1176,45 @@ func (d *Dispatcher) filesystemList(ctx OperationContext, p map[string]any) (Res
 		return Result{}, berror.Validation("filesystem.list has invalid pagination", map[string]any{"limit": limit, "offset": offset})
 	}
 	if rcloneops.IsLocation(location) {
+		if _, ok := p[privilegedMountBinding]; ok {
+			return Result{}, berror.Validation("Privileged mount binding cannot be used for a remote", nil)
+		}
 		return d.rcloneFilesystemList(ctx, location, hidden, limit, offset)
 	}
+	requested := location
 	location, err = validation.RequireSafeLocalReadPath(location)
 	if err != nil {
 		return Result{}, err
 	}
-	r, err := fsutil.List(location, hidden, limit, offset)
+	var r fsutil.ListResult
+	identity := optionalString(p[privilegedMountBinding])
+	if privilegedMediaPath(requested) || privilegedMediaPath(location) || identity != "" {
+		if requested != location || !privilegedMediaPath(location) || len(identity) != 64 {
+			return Result{}, berror.Validation("Privileged browsing requires a current mount identity and canonical path", nil)
+		}
+		mount, rows, e := verifyPrivilegedPath(location, identity, false)
+		if e != nil {
+			return Result{}, e
+		}
+		r, err = listPrivilegedMedia(ctx, location, mount, rows, hidden, limit, offset)
+		if err != nil {
+			return Result{}, err
+		}
+		mount, rows, e = verifyPrivilegedPath(location, identity, false)
+		if e != nil {
+			return Result{}, e
+		}
+		if e = verifyMediaPath(location, mount); e != nil {
+			return Result{}, e
+		}
+		for _, entry := range r.Entries {
+			if _, e := observedMediaMount(rows, entry.Path); e != nil {
+				return Result{}, berror.Validation("Nested mount changed during browsing; refresh", nil)
+			}
+		}
+	} else {
+		r, err = fsutil.List(location, hidden, limit, offset)
+	}
 	if err != nil {
 		return Result{}, err
 	}
@@ -1266,6 +1318,12 @@ func (d *Dispatcher) filesystemStat(ctx OperationContext, p map[string]any) (Res
 		return Result{}, err
 	}
 	if rcloneops.IsLocation(location) {
+		if _, ok := p[privilegedMountBinding]; ok {
+			return Result{}, berror.Validation("Privileged mount binding cannot be used for a remote", nil)
+		}
+		if _, ok := p["privileged_mount_write"]; ok {
+			return Result{}, berror.Validation("Privileged mount write check cannot be used for a remote", nil)
+		}
 		runtime, runtimeErr := rcloneops.RuntimeFromEnvironment()
 		if runtimeErr != nil {
 			return Result{}, berror.External("rclone remote browser is unavailable", map[string]any{"dependency": "rclone", "reason": runtimeErr.Error()})
@@ -1295,11 +1353,51 @@ func (d *Dispatcher) filesystemStat(ctx OperationContext, p map[string]any) (Res
 		}
 		return success(fmt.Sprintf("Remote %s: %s, %d bytes.", entry.Name, kind, entry.Size), nil, []Artifact{{Label: kind, Path: canonical, SizeBytes: &size, ModifiedAtEpochMillis: modified}}), nil
 	}
+	requested := location
 	location, err = validation.RequireSafeLocalReadPath(location)
 	if err != nil {
 		return Result{}, err
 	}
-	e, err := fsutil.Stat(location)
+	var e fsutil.Entry
+	identity := optionalString(p[privilegedMountBinding])
+	write, err := boolDefault(p, "privileged_mount_write", false)
+	if err != nil {
+		return Result{}, err
+	}
+	if privilegedMediaPath(requested) || privilegedMediaPath(location) || identity != "" || write {
+		if requested != location || !privilegedMediaPath(location) || len(identity) != 64 {
+			return Result{}, berror.Validation("Privileged selection requires a current mount identity and canonical path", nil)
+		}
+		mount, _, checkErr := verifyPrivilegedPath(location, identity, write)
+		if checkErr != nil {
+			return Result{}, checkErr
+		}
+		f, openErr := openMediaPath(location, mount, false)
+		if openErr != nil {
+			return Result{}, openErr
+		}
+		defer f.Close()
+		e, err = descriptorEntry(f, location)
+		if err != nil {
+			return Result{}, err
+		}
+		if e.Kind != "file" && e.Kind != "directory" || write && e.Kind != "directory" {
+			return Result{}, berror.Validation("Unsupported privileged selection kind", nil)
+		}
+		if write {
+			if checkErr = syscall.Access(fmt.Sprintf("/proc/self/fd/%d", f.Fd()), routeWrite|routeSearch); checkErr != nil {
+				return Result{}, checkErr
+			}
+		}
+		if _, _, checkErr = verifyPrivilegedPath(location, identity, write); checkErr != nil {
+			return Result{}, checkErr
+		}
+		if checkErr = verifyMediaPath(location, mount); checkErr != nil {
+			return Result{}, checkErr
+		}
+	} else {
+		e, err = fsutil.Stat(location)
+	}
 	if err != nil {
 		return Result{}, err
 	}

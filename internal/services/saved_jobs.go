@@ -246,6 +246,9 @@ func (d *Dispatcher) jobsExecute(ctx OperationContext, p map[string]any, plan bo
 	if err != nil {
 		return Result{}, err
 	}
+	if err := routeReferenceMatches(ctx, job); err != nil {
+		return Result{}, err
+	}
 	expectedRevision, err := optionalPositiveInt64(p, "expected_revision")
 	if err != nil {
 		return Result{}, err
@@ -284,6 +287,9 @@ func (d *Dispatcher) runsReplay(ctx OperationContext, p map[string]any) (Result,
 	}
 	if source == nil {
 		return Result{}, berror.NotFound("Run not found: "+runID, map[string]any{"run_id": runID})
+	}
+	if err := routeReferenceMatches(ctx, source); err != nil {
+		return Result{}, err
 	}
 	ctx.JobID = source.JobID
 	if !runstore.IsReplayable(*source) {
@@ -369,7 +375,7 @@ func (d *Dispatcher) executeSavedOperation(ctx OperationContext, operation model
 			if d.Repositories == nil {
 				return Result{}, berror.Validation("named repository store is unavailable", nil)
 			}
-			def, err := d.Repositories.Resolve(*operation.RepositoryRef)
+			def, err := d.boundRepository(ctx, *operation.RepositoryRef)
 			if err != nil {
 				return Result{}, err
 			}

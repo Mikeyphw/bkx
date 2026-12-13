@@ -2,6 +2,14 @@ package com.mikeyphw.bkx.android.app.di
 
 import com.mikeyphw.bkx.android.core.backend.BackendReadiness
 import com.mikeyphw.bkx.android.core.files.StorageCatalogEntry
+import com.mikeyphw.bkx.android.core.files.PrivilegedMountObservation
+import com.mikeyphw.bkx.android.core.files.RemovableVolumePolicy
+import com.mikeyphw.bkx.android.core.bridge.BridgeJson
+import com.mikeyphw.bkx.android.core.bridge.BridgeRequestEnvelope
+import com.mikeyphw.bkx.android.core.bridge.BridgeResultStatus
+import com.mikeyphw.bkx.android.core.settings.RootAccessMode
+import kotlinx.coroutines.CancellationException
+import java.util.UUID
 import com.mikeyphw.bkx.android.core.remotes.RcloneConfigManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -95,7 +103,6 @@ object DefaultBackendGraph {
                     localGateway = local,
                     rootClient = root,
                     modeProvider = { settings.readNow().rootAccessMode },
-                    appProviderStagingRoot = java.io.File(appContext.cacheDir, "bkx/provider-staging").absolutePath,
                 ),
             ).also { backendInstance = it }
         }
@@ -204,12 +211,30 @@ object DefaultBackendGraph {
         val app = context.stableApplicationContext()
         val ready = readiness as? BackendReadiness.Ready
         val snapshot = runCatching { RcloneConfigManager(app).snapshot() }.getOrNull()
-        AndroidStorageAccessManager(app).discoverEndpointCapabilities(
-            rootAvailable = ready?.isRoot == true,
+        val settings = sharedSettingsStore(app)
+        val rootEnabled = ready?.isRoot == true && settings.readNow().rootAccessMode != RootAccessMode.Disabled
+        val publicCatalog = AndroidStorageAccessManager(app).discoverEndpointCapabilities(
+            rootAvailable = rootEnabled,
             rcloneSnapshot = snapshot,
             rcloneRuntimeAvailable = ready?.let { "remote.rclone" in it.capabilities },
             rcloneConfigAvailable = ready?.let { "remote.rclone.configured" in it.capabilities },
         )
+        val mounts = if (rootEnabled && ready != null && RemovableVolumePolicy.PRIVILEGED_CAPABILITY in ready.capabilities) {
+            try {
+                val root = rootClient(app)
+                if (!root.rootAvailable() || settings.readNow().rootAccessMode == RootAccessMode.Disabled) emptyList()
+                else {
+                    val request = BridgeRequestEnvelope(requestId = "mounts-${UUID.randomUUID()}", operation = RemovableVolumePolicy.PRIVILEGED_CAPABILITY)
+                    val result = BridgeJson.parseFinalResult(root.executeJson(BridgeJson.encodeRequest(request)), request.requestId)
+                    if (result.status != BridgeResultStatus.Success || settings.readNow().rootAccessMode == RootAccessMode.Disabled) emptyList()
+                    else result.artifacts.filter { it.label == "privileged_removable_mount" }.map {
+                        PrivilegedMountObservation(it.path, it.metadata["identity"].orEmpty(), it.metadata["access"].orEmpty(), it.metadata["filesystem"].orEmpty())
+                    }
+                }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { emptyList() }
+        } else emptyList()
+        publicCatalog + RemovableVolumePolicy.privilegedCatalog(mounts, rootEnabled && settings.readNow().rootAccessMode != RootAccessMode.Disabled)
     }
 
     fun archiveSearchRoots(context: Context, rootAvailable: Boolean): List<String> =

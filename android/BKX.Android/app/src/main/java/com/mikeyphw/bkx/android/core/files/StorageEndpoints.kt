@@ -36,10 +36,12 @@ sealed interface StorageEndpoint {
         val volumeUuid: String?,
         val kind: RemovableKind = RemovableKind.Unknown,
         val privileged: Boolean = false,
+        val mountIdentity: String? = null,
     ) : StorageEndpoint {
         init {
             requireLocalPath(mountPath)
             require(mountPath != "/") { "A removable volume cannot be the filesystem root." }
+            require(mountIdentity == null || (privileged && mountIdentity.matches(Regex("[a-f0-9]{64}")))) { "Invalid privileged mount identity." }
             require(volumeUuid == null || (volumeUuid.isNotBlank() && volumeUuid.none { it.isISOControl() || it == '/' || it == '\\' }))
         }
         override val route = if (privileged) StorageRoute.Root else StorageRoute.Native
@@ -163,10 +165,12 @@ object StorageCapabilityDiscovery {
         routeAvailable: Boolean?,
         restrictedWriteReason: String?,
         observation: LocalStorageObservation = LocalStorageObservation(),
+        rootFallbackAvailable: Boolean = false,
     ): StorageCapabilityReport {
         require(endpoint.route == StorageRoute.Native || endpoint.route == StorageRoute.Root)
         val values = mutableMapOf<StorageCapability, CapabilityAssessment>()
-        if (routeAvailable == false || observation.mounted == false || observation.exists == false) {
+        val mayFallback = endpoint.route == StorageRoute.Native && rootFallbackAvailable
+        if (observation.mounted == false || (!mayFallback && (routeAvailable == false || observation.exists == false))) {
             val reason = when {
                 routeAvailable == false -> "Required filesystem access route is unavailable."
                 observation.mounted == false -> "Volume is not mounted."
@@ -177,7 +181,7 @@ object StorageCapabilityDiscovery {
         }
         if (observation.exists == true) values[StorageCapability.Metadata] = available("Filesystem metadata observed by the selected route.")
         // Permission predicates are advisory, not proof that a file can be opened or a tree listed.
-        if (observation.readable == false) {
+        if (observation.readable == false && !mayFallback) {
             values[StorageCapability.Read] = unavailable("Filesystem read-permission probe failed.")
             values[StorageCapability.List] = unavailable("Filesystem read-permission probe failed.")
         } else if (observation.directory == false) {
@@ -185,7 +189,7 @@ object StorageCapabilityDiscovery {
         }
         val writeBlock = restrictedWriteReason ?: when {
             observation.readOnlyMount -> "Volume is mounted read-only."
-            observation.writable == false -> "Filesystem write-permission probe failed."
+            observation.writable == false && !mayFallback -> "Filesystem write-permission probe failed."
             else -> null
         }
         if (writeBlock != null) writeOperations.forEach { values[it] = unavailable(writeBlock) }

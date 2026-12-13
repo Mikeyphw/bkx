@@ -39,6 +39,11 @@ data class UserFileSelection(
     val grant: PersistedUriGrantRecord,
     val selectedAtEpochMillis: Long,
 ) {
+    val storageEndpoint: StorageEndpoint get() = when (kind) {
+        UserSelectionKind.Document -> StorageEndpoint.SafDocument(uri)
+        UserSelectionKind.Tree -> StorageEndpoint.SafTree(uri)
+    }
+
     init {
         require(uri.startsWith(CONTENT_URI_PREFIX)) { "User-visible file selections must stay as content:// URIs." }
         require(grant.uri == uri) { "Grant URI must match selected URI." }

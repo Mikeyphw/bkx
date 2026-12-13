@@ -1,7 +1,5 @@
 package com.mikeyphw.bkx.android.feature.transfer
 
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -63,9 +61,7 @@ fun TransferScreen(
     var chooseDestination by rememberSaveable { mutableStateOf(destinationPath.isBlank()) }
     var advancedSource by rememberSaveable { mutableStateOf(false) }
     var advancedDestination by rememberSaveable { mutableStateOf(false) }
-    val providerTreeLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        uri?.toString()?.let { onEvent(BkxHomeEvent.ImportProviderTransferTree(it)) }
-    }
+
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val wide = maxWidth >= 800.dp
@@ -94,7 +90,7 @@ fun TransferScreen(
                             onChooseDestination = { chooseDestination = it },
                             onAdvancedSource = { advancedSource = it },
                             onAdvancedDestination = { advancedDestination = it },
-                            openProvider = { providerTreeLauncher.launch(null) },
+                            openProvider = { onEvent(BkxHomeEvent.OpenFilesystemBrowser(FilesystemSelectionTarget.TransferSource, BkxStorageLocations.SHARED_STORAGE)) },
                             remoteProfiles = remoteSnapshot.profiles,
                             rcloneReady = rcloneReady,
                             onEvent = onEvent,
@@ -115,7 +111,7 @@ fun TransferScreen(
                     onChooseDestination = { chooseDestination = it },
                     onAdvancedSource = { advancedSource = it },
                     onAdvancedDestination = { advancedDestination = it },
-                    openProvider = { providerTreeLauncher.launch(null) },
+                    openProvider = { onEvent(BkxHomeEvent.OpenFilesystemBrowser(FilesystemSelectionTarget.TransferSource, BkxStorageLocations.SHARED_STORAGE)) },
                     remoteProfiles = remoteSnapshot.profiles,
                     rcloneReady = rcloneReady,
                     onEvent = onEvent,

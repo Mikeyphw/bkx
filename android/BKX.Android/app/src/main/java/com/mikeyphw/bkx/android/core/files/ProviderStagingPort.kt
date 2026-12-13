@@ -12,6 +12,15 @@ data class ProviderStagedItem(
     val leaseId: String,
     val leaseExpiresAtEpochMillis: Long,
 ) {
+    val storageEndpoint: StorageEndpoint get() = when (kind) {
+        UserSelectionKind.Document -> StorageEndpoint.SafDocument(sourceUri)
+        UserSelectionKind.Tree -> StorageEndpoint.SafTree(sourceUri)
+    }
+    val engineEndpoint: StorageEndpoint get() = StorageEndpoint.NativePath(stagedPath)
+    val stagingCapabilities: StorageCapabilityReport get() = StorageCapabilityDiscovery.saf(
+        storageEndpoint, readGrant = null, stagedReadObserved = true,
+    )
+
     init {
         require(ContentUriPathPolicy.isContentUri(sourceUri))
         require(displayName.isNotBlank())

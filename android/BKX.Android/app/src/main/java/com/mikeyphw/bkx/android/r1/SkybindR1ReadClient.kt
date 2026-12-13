@@ -1,5 +1,7 @@
 package com.mikeyphw.bkx.android.r1
 
+import com.mikeyphw.bkx.android.core.files.StorageEndpoint
+
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
 import org.json.JSONObject
@@ -18,7 +20,6 @@ object SkybindR1ReadClient {
     private const val MAX_RESPONSE = 1 shl 20
     private const val MAX_WAIT_MS = 90_000L
     private val operations = setOf("system.capabilities", "rclone.version", "rclone.listremotes", "rclone.lsjson", "rclone.size")
-    private val remoteName = Regex("[A-Za-z][A-Za-z0-9_-]{0,62}")
     private val tokenHex = Regex("[0-9a-f]{64}")
 
     // Both abstract socket names are public. A non-root app can claim a free
@@ -49,16 +50,13 @@ object SkybindR1ReadClient {
         }
         return data.toString(Charsets.UTF_8.name())
     }
-    private fun validPath(path: String): Boolean =
-        path.length <= 4096 && !path.startsWith("/") &&
-        path.none { it == '\\' || it == ':' || it == '%' || it == '?' || it == '#' || it == '\r' || it == '\n' || it == '\u0000' } &&
-        (path.isEmpty() || path.split('/').all { it.isNotEmpty() && it != "." && it != ".." })
+    private fun validPath(path: String): Boolean = StorageEndpoint.isValidSkybindPath(path)
 
     /** Blocks the caller's background worker while the root operator approves the PID. */
     fun read(operation: String, remote: String, path: String = ""): Any {
         require(operation in operations) { "Only read-only R1 operations are supported" }
-        require(remoteName.matches(remote)) { "Invalid remote" }
-        require(validPath(path)) { "Invalid relative path" }
+        require(validPath(path))
+        val endpoint = StorageEndpoint.Skybind(remote, path)
         val deadline = SystemClock.elapsedRealtime() + MAX_WAIT_MS
         var grant: JSONObject? = null
         // Missing handoff is not an authorization grant. Retry without accepting
@@ -81,7 +79,7 @@ object SkybindR1ReadClient {
         val approved = grant ?: error("R1 grant unavailable; operator approval or socket access required")
         val request = JSONObject()
             .put("version", 1).put("token", approved.getString("token"))
-            .put("operation", operation).put("remote", remote).put("path", path)
+            .put("operation", operation).put("remote", endpoint.remote).put("path", endpoint.relativePath)
         val raw = request.toString().toByteArray(Charsets.UTF_8)
         require(raw.size <= 16 * 1024) { "R1 request oversized" }
         return connect(READ).use { socket ->

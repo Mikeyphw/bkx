@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "base": "b046ad2b73b35047ab6fa0bbabc94386086d7d0e",
+  "milestones": {
+    "STG01": "SOURCE_IMPLEMENTED_HOSTED_ACCEPTANCE_PENDING",
+    "STG02": "SOURCE_IMPLEMENTED_HOSTED_ACCEPTANCE_PENDING",
+    "STG03": "PENDING", "STG04": "PENDING", "STG05": "PENDING",
+    "STG06": "PENDING", "STG07": "PENDING", "STG08": "PENDING",
+    "STG09": "PENDING", "STG10": "PENDING", "STG11": "PENDING",
+    "STG12": "PENDING", "STG13": "PENDING", "STG14": "PENDING",
+    "STG15": "PENDING", "STG16": "PENDING"
+  },
+  "acceptance": {"hosted_android": "PENDING", "ci24": "PENDING", "device": "PENDING", "release": "PENDING"}
+}

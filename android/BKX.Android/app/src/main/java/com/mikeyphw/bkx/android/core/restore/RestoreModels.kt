@@ -1,5 +1,8 @@
 package com.mikeyphw.bkx.android.core.restore
 
+import com.mikeyphw.bkx.android.core.files.AndroidPathPolicy
+import com.mikeyphw.bkx.android.core.files.StorageEndpoint
+
 import com.mikeyphw.bkx.android.core.archives.ArchiveLocation
 import com.mikeyphw.bkx.android.core.bridge.BridgeError
 import com.mikeyphw.bkx.android.core.bridge.BridgeResultEnvelope
@@ -13,6 +16,7 @@ data class RestoreDestinationSelection(
     val label: String,
     val stagedDirectoryPath: String,
 ) {
+    val storageEndpoint: StorageEndpoint? get() = AndroidPathPolicy.storageEndpoint(stagedDirectoryPath)
     init {
         require(destinationId.isNotBlank()) { "Restore destination id must not be blank." }
         require(label.isNotBlank()) { "Restore destination label must not be blank." }

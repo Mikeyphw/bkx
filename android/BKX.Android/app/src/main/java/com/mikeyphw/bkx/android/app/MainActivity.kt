@@ -22,6 +22,7 @@ class MainActivity : ComponentActivity() {
             providerStagingPort = DefaultBackendGraph.providerStaging(this),
             googleDriveAuthorizationManager = DefaultBackendGraph.googleDriveAuthorizationManager(this),
             archiveRootsProvider = { rooted -> DefaultBackendGraph.archiveSearchRoots(this, rooted) },
+            storageCatalogProvider = { readiness -> DefaultBackendGraph.storageCatalog(this, readiness) },
             requestBaseDirectoryPath = filesDir.resolve("bkx/requests").absolutePath,
             applicationRuntime = DefaultBackendGraph.applicationRuntime(this),
             chrootctlReadinessPort = DefaultBackendGraph.chrootctlReadinessPort(this),

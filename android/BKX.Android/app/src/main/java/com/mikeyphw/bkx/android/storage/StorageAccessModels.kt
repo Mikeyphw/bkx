@@ -1,5 +1,7 @@
 package com.mikeyphw.bkx.android.storage
 
+import com.mikeyphw.bkx.android.core.files.StorageEndpoint
+
 import android.annotation.SuppressLint
 
 import com.mikeyphw.bkx.android.core.files.AndroidPathPolicy
@@ -24,7 +26,16 @@ data class StorageLocation(
     val requiresRoot: Boolean,
     val usableForDirectFileAccess: Boolean = true,
     val unavailableReason: String? = null,
-)
+    val volumeUuid: String? = null,
+    val mounted: Boolean? = null,
+    val readOnlyMount: Boolean = false,
+) {
+    val storageEndpoint: StorageEndpoint get() = when {
+        kind == StorageLocationKind.Removable -> StorageEndpoint.RemovableVolume(path, volumeUuid, privileged = requiresRoot)
+        requiresRoot -> StorageEndpoint.PrivilegedPath(path)
+        else -> StorageEndpoint.NativePath(path)
+    }
+}
 
 // These are intentional canonical paths for foreign/root-owned storage, not this app's filesDir.
 @SuppressLint("SdCardPath")

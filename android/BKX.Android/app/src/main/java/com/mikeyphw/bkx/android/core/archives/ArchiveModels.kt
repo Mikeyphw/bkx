@@ -1,5 +1,8 @@
 package com.mikeyphw.bkx.android.core.archives
 
+import com.mikeyphw.bkx.android.core.files.AndroidPathPolicy
+import com.mikeyphw.bkx.android.core.files.StorageEndpoint
+
 import com.mikeyphw.bkx.android.core.bridge.BridgeError
 import com.mikeyphw.bkx.android.core.bridge.BridgeResultEnvelope
 import com.mikeyphw.bkx.android.core.bridge.BridgeResultStatus
@@ -13,6 +16,7 @@ data class ArchiveLocation(
     val displayName: String,
     val stagedPath: String,
 ) {
+    val storageEndpoint: StorageEndpoint? get() = AndroidPathPolicy.storageEndpoint(stagedPath)
     init {
         require(archiveId.isNotBlank()) { "Archive id must not be blank." }
         require(displayName.isNotBlank()) { "Archive display name must not be blank." }

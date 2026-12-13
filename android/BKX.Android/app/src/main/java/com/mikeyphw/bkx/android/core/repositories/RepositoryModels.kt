@@ -2,6 +2,8 @@ package com.mikeyphw.bkx.android.core.repositories
 
 import com.mikeyphw.bkx.android.core.backup.BackupEngineKind
 import com.mikeyphw.bkx.android.core.drive.GoogleDriveRcloneConfig
+import com.mikeyphw.bkx.android.core.files.AndroidPathPolicy
+import com.mikeyphw.bkx.android.core.files.StorageEndpoint
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -54,6 +56,8 @@ data class RepositoryCreateSpec(
     val location: String,
     @SerialName("credential_ref") val credentialRef: String? = null,
 ) {
+    val storageEndpoint: StorageEndpoint? get() = AndroidPathPolicy.storageEndpoint(location)
+
     init {
         requireRepositoryId(repositoryId)
         require(name.isNotBlank()) { "repository name must not be blank" }
@@ -80,6 +84,8 @@ data class RepositoryDefinition(
     @SerialName("updated_at") val updatedAt: String,
     val retention: RetentionPolicy? = null,
 ) {
+    val storageEndpoint: StorageEndpoint? get() = AndroidPathPolicy.storageEndpoint(location)
+
     init {
         require(schemaVersion == REPOSITORY_DEFINITION_SCHEMA_VERSION) { "unsupported repository schema version" }
         requireRepositoryId(repositoryId)

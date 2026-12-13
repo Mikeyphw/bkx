@@ -1,12 +1,13 @@
 package com.mikeyphw.bkx.android.core.drive
 
 import com.mikeyphw.bkx.android.core.remotes.BKX_GOOGLE_DRIVE_REMOTE_NAME
+import com.mikeyphw.bkx.android.core.remotes.BKX_GOOGLE_DRIVE_ROOT_URI
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 object GoogleDriveRcloneConfig {
     const val oauthScope: String = "https://www.googleapis.com/auth/drive.file"
-    const val rootUri: String = "rclone://$BKX_GOOGLE_DRIVE_REMOTE_NAME/BKX"
+    const val rootUri: String = BKX_GOOGLE_DRIVE_ROOT_URI
 
     fun containsManagedSection(text: String): Boolean = findSection(text, BKX_GOOGLE_DRIVE_REMOTE_NAME) != null
 

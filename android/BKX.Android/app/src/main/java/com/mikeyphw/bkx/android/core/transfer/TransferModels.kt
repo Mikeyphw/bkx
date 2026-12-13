@@ -1,5 +1,8 @@
 package com.mikeyphw.bkx.android.core.transfer
 
+import com.mikeyphw.bkx.android.core.files.AndroidPathPolicy
+import com.mikeyphw.bkx.android.core.files.StorageEndpoint
+
 import com.mikeyphw.bkx.android.core.bridge.BridgeError
 import com.mikeyphw.bkx.android.core.bridge.BridgeResultEnvelope
 import com.mikeyphw.bkx.android.core.bridge.BridgeResultStatus
@@ -20,6 +23,7 @@ data class TransferEndpoint(
     val location: String,
     val isRemote: Boolean = location.startsWith("rclone://", ignoreCase = true),
 ) {
+    val storageEndpoint: StorageEndpoint? get() = AndroidPathPolicy.storageEndpoint(location)
     init {
         require(endpointId.isNotBlank()) { "Transfer endpoint id must not be blank." }
         require(label.isNotBlank()) { "Transfer endpoint label must not be blank." }

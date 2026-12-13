@@ -1,5 +1,13 @@
 package com.mikeyphw.bkx.android.storage
 
+import android.provider.DocumentsContract
+import com.mikeyphw.bkx.android.core.files.LocalStorageObservation
+import com.mikeyphw.bkx.android.core.files.StorageCapabilityDiscovery
+import com.mikeyphw.bkx.android.core.files.StorageCatalogEntry
+import com.mikeyphw.bkx.android.core.files.StorageEndpoint
+import com.mikeyphw.bkx.android.core.remotes.RcloneConfigSnapshot
+import com.mikeyphw.bkx.android.core.remotes.BKX_GOOGLE_DRIVE_ROOT_URI
+
 import android.content.Context
 import android.content.Intent
 import android.os.Build
@@ -76,6 +84,9 @@ class AndroidStorageAccessManager(
                         path = path,
                         kind = if (volume.isRemovable) StorageLocationKind.Removable else StorageLocationKind.Shared,
                         requiresRoot = false,
+                        volumeUuid = volume.uuid?.takeIf { value -> value.isNotBlank() && value.none { it.isISOControl() || it == '/' || it == '\\' } },
+                        mounted = volume.state == Environment.MEDIA_MOUNTED || volume.state == Environment.MEDIA_MOUNTED_READ_ONLY,
+                        readOnlyMount = volume.state == Environment.MEDIA_MOUNTED_READ_ONLY,
                     ),
                 )
             }
@@ -103,13 +114,76 @@ class AndroidStorageAccessManager(
         return locations
     }
 
+    /** Read-only, fresh discovery. Root visibility and individual provider reachability
+     * are deliberately not inferred from app-process filesystem permission checks.
+     * Invoke from a background worker. No provider I/O, authorization or USB mounting.
+     */
+    fun discoverEndpointCapabilities(
+        rootAvailable: Boolean,
+        rcloneSnapshot: RcloneConfigSnapshot? = null,
+        rcloneRuntimeAvailable: Boolean? = null,
+        rcloneConfigAvailable: Boolean? = null,
+        skybindScope: StorageEndpoint.Skybind? = null,
+    ): List<StorageCatalogEntry> = buildList {
+        discoverLocations(rootAvailable).forEach { location ->
+            val endpoint = location.storageEndpoint
+            val writeReason = RootPathPolicy.restrictedWriteReason(location.path)
+            val observation = if (location.requiresRoot || !location.usableForDirectFileAccess || location.mounted == false) {
+                LocalStorageObservation(mounted = location.mounted, readOnlyMount = location.readOnlyMount)
+            } else {
+                runCatching {
+                    val file = File(location.path)
+                    val exists = file.exists()
+                    LocalStorageObservation(
+                        exists = exists,
+                        directory = if (exists) file.isDirectory else null,
+                        readable = if (exists) file.canRead() else null,
+                        writable = if (exists) file.canWrite() else null,
+                        freeBytes = if (exists && file.totalSpace > 0L) file.usableSpace else null,
+                        mounted = location.mounted,
+                        readOnlyMount = location.readOnlyMount,
+                    )
+                }.getOrElse { LocalStorageObservation(mounted = location.mounted, readOnlyMount = location.readOnlyMount) }
+            }
+            add(StorageCatalogEntry(location.label, StorageCapabilityDiscovery.local(
+                endpoint,
+                routeAvailable = if (location.requiresRoot) rootAvailable else hasAllFilesAccess(),
+                restrictedWriteReason = writeReason,
+                observation = observation,
+            )))
+        }
+        // URI grants are owned by Android; a grant is not proof of provider reachability.
+        runCatching { appContext.contentResolver.persistedUriPermissions }.getOrDefault(emptyList()).forEach { grant ->
+            val endpoint = runCatching {
+                if (DocumentsContract.isTreeUri(grant.uri)) StorageEndpoint.SafTree(grant.uri.toString())
+                else StorageEndpoint.SafDocument(grant.uri.toString())
+            }.getOrNull() ?: return@forEach
+            // Keep opaque provider identity distinct. Actual display names are obtained during staging.
+            val kind = if (endpoint is StorageEndpoint.SafTree) "Granted provider folder" else "Granted provider document"
+            val identifier = grant.uri.lastPathSegment.orEmpty().filterNot { it.isISOControl() }.take(100)
+            val provider = grant.uri.authority.orEmpty().take(100)
+            val label = listOf(kind, provider, identifier).filter { it.isNotBlank() }.joinToString(" · ")
+            add(StorageCatalogEntry(label, StorageCapabilityDiscovery.saf(endpoint, grant.isReadPermission, writeGrant = grant.isWritePermission)))
+        }
+        rcloneSnapshot?.profiles.orEmpty().forEach { profile ->
+            val endpoint = if (profile.managedByBkx) StorageEndpoint.Rclone(BKX_GOOGLE_DRIVE_ROOT_URI) else profile.storageEndpoint ?: return@forEach
+            val label = if (profile.managedByBkx) "Google Drive · BKX" else profile.name
+            add(StorageCatalogEntry(label, StorageCapabilityDiscovery.rclone(endpoint, rcloneRuntimeAvailable, rcloneConfigAvailable)))
+        }
+        skybindScope?.let { add(StorageCatalogEntry(it.remote, StorageCapabilityDiscovery.skybind(it))) }
+    }
+
     /** Bounded roots used by archive.list. We search BKX folders, not whole disks. */
     fun archiveSearchRoots(rootAvailable: Boolean): List<String> = discoverLocations(rootAvailable)
         .filter { !it.requiresRoot || rootAvailable }
         .mapNotNull { location ->
             when (location.kind) {
                 StorageLocationKind.Shared,
-                StorageLocationKind.Removable -> File(location.path, "BKX").absolutePath
+                StorageLocationKind.Removable -> when (val endpoint = location.storageEndpoint) {
+                    is StorageEndpoint.NativePath -> File(endpoint.path, "BKX").absolutePath
+                    is StorageEndpoint.RemovableVolume -> File(endpoint.mountPath, "BKX").absolutePath
+                    else -> null
+                }
                 StorageLocationKind.TermuxHome,
                 StorageLocationKind.TermuxPrefix,
                 StorageLocationKind.RootPrivate -> null

@@ -45,16 +45,20 @@ object AndroidPathPolicy {
         val trimmed = path.trim().replace('\\', '/')
         if (trimmed.isBlank()) return ""
         val absolute = if (trimmed.startsWith("/")) trimmed else "/$trimmed"
-        val parts = ArrayDeque<String>()
+        val parts = java.util.ArrayDeque<String>()
         absolute.split('/').forEach { part ->
             when (part) {
                 "", "." -> Unit
-                ".." -> if (parts.isNotEmpty()) parts.removeLast()
+                ".." -> { if (parts.isNotEmpty()) parts.removeLast() }
                 else -> parts.addLast(part)
             }
         }
         return "/" + parts.joinToString("/")
     }
+
+    fun storageEndpoint(path: String): StorageEndpoint? = StorageEndpoint.fromLegacyLocation(
+        path, rootSensitive = path.startsWith("/") && rootSensitiveReason(path) != null,
+    )
 
     fun containsTraversal(path: String): Boolean = path
         .trim()

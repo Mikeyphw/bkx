@@ -17,6 +17,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -35,6 +36,9 @@ import com.mikeyphw.bkx.android.app.ui.components.BkxStatusPill
 import com.mikeyphw.bkx.android.app.ui.components.BkxSurfaceCard
 import com.mikeyphw.bkx.android.app.ui.theme.BkxTokens
 import com.mikeyphw.bkx.android.core.state.BkxSharedStateContract
+import com.mikeyphw.bkx.android.core.files.FilesystemSelectionTarget
+import com.mikeyphw.bkx.android.core.files.EditorStorageSelection
+import com.mikeyphw.bkx.android.core.drive.GoogleDriveRcloneConfig
 import com.mikeyphw.bkx.android.core.repositories.RepositoryBackendKind
 import com.mikeyphw.bkx.android.core.repositories.RepositoryCreateSpec
 import com.mikeyphw.bkx.android.core.repositories.RepositoryDefinition
@@ -104,6 +108,8 @@ fun RepositoriesScreen(state: BkxHomeUiState, onEvent: (BkxHomeEvent) -> Unit, m
     if (adding) {
         RepositoryEditorDialog(
             driveConnected = state.googleDrive.connected,
+            selection = state.editorStorageSelection,
+            onEvent = onEvent,
             onDismiss = { adding = false },
             onSave = { spec -> onEvent(BkxHomeEvent.AddRepository(spec)); adding = false },
         )
@@ -190,13 +196,31 @@ private fun RepositoryCard(
 }
 
 @Composable
-private fun RepositoryEditorDialog(driveConnected: Boolean, onDismiss: () -> Unit, onSave: (RepositoryCreateSpec) -> Unit) {
+private fun RepositoryEditorDialog(
+    driveConnected: Boolean,
+    selection: EditorStorageSelection?,
+    onEvent: (BkxHomeEvent) -> Unit,
+    onDismiss: () -> Unit,
+    onSave: (RepositoryCreateSpec) -> Unit,
+) {
     var backend by remember { mutableStateOf(RepositoryBackendKind.Local) }
     var id by remember { mutableStateOf("") }
     var name by remember { mutableStateOf("") }
     var location by remember { mutableStateOf("/storage/emulated/0/BKX/restic") }
     var credentialRef by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
+    val editorKey = remember { java.util.UUID.randomUUID().toString() }
+    val pickerTarget = when (backend) {
+        RepositoryBackendKind.Local -> FilesystemSelectionTarget.RepositoryLocal
+        RepositoryBackendKind.Rclone -> FilesystemSelectionTarget.RepositoryRemote
+        RepositoryBackendKind.ManagedGoogleDrive -> FilesystemSelectionTarget.RepositoryManagedDrive
+    }
+    LaunchedEffect(selection, pickerTarget) {
+        if (selection?.ownerKey == editorKey) {
+            if (selection.target == pickerTarget) location = selection.path
+            onEvent(BkxHomeEvent.ConsumeEditorStorageSelection(editorKey))
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -218,6 +242,14 @@ private fun RepositoryEditorDialog(driveConnected: Boolean, onDismiss: () -> Uni
                     supportingText = { Text(if (backend == RepositoryBackendKind.Rclone) "Use rclone://remote/path" else if (backend == RepositoryBackendKind.ManagedGoogleDrive) "Stored under BKX on the managed Drive connection" else "Absolute local filesystem path") },
                     modifier = Modifier.fillMaxWidth(),
                 )
+                OutlinedButton(
+                    onClick = {
+                        val start = if (backend == RepositoryBackendKind.ManagedGoogleDrive) "${GoogleDriveRcloneConfig.rootUri}/${location.trim('/')}" else location
+                        onEvent(BkxHomeEvent.OpenFilesystemBrowser(pickerTarget, start, editorKey))
+                    },
+                    enabled = backend != RepositoryBackendKind.ManagedGoogleDrive || driveConnected,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Browse repository folder") }
                 OutlinedTextField(value = credentialRef, onValueChange = { credentialRef = it.trim() }, label = { Text("Restic password reference") }, supportingText = { Text("Reference ID only; the secret stays in the secure credential environment.") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }

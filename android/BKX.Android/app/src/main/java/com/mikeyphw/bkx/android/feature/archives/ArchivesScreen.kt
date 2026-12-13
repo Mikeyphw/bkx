@@ -1,8 +1,6 @@
 package com.mikeyphw.bkx.android.feature.archives
 
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -68,9 +66,7 @@ fun ArchivesScreen(
     var archiveQuery by rememberSaveable { mutableStateOf("") }
     var archiveSort by rememberSaveable { mutableStateOf(ArchiveSort.Newest.name) }
     var showOpenOther by rememberSaveable { mutableStateOf(false) }
-    val providerArchiveLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        uri?.toString()?.let { onEvent(BkxHomeEvent.ImportProviderArchive(it)) }
-    }
+
     LaunchedEffect(archives.selectedArchive?.stagedPath) {
         archives.selectedArchive?.stagedPath?.takeIf { it.isNotBlank() }?.let { manualPath = it }
     }
@@ -89,7 +85,7 @@ fun ArchivesScreen(
                     onSortChange = { archiveSort = it },
                     onToggleOpenOther = { showOpenOther = !showOpenOther },
                     onManualPathChange = { manualPath = it },
-                    onProvider = { providerArchiveLauncher.launch(arrayOf("*/*")) },
+                    onProvider = { onEvent(BkxHomeEvent.OpenFilesystemBrowser(FilesystemSelectionTarget.Archive, BkxStorageLocations.SHARED_STORAGE)) },
                     onEvent = onEvent,
                     modifier = Modifier.weight(0.9f).fillMaxHeight(),
                 )
@@ -118,7 +114,7 @@ fun ArchivesScreen(
                     onSortChange = { archiveSort = it },
                     onToggleOpenOther = { showOpenOther = !showOpenOther },
                     onManualPathChange = { manualPath = it },
-                    onProvider = { providerArchiveLauncher.launch(arrayOf("*/*")) },
+                    onProvider = { onEvent(BkxHomeEvent.OpenFilesystemBrowser(FilesystemSelectionTarget.Archive, BkxStorageLocations.SHARED_STORAGE)) },
                     onEvent = onEvent,
                     modifier = Modifier.fillMaxSize(),
                 )

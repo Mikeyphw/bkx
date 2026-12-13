@@ -1,5 +1,8 @@
 package com.mikeyphw.bkx.android.feature.more
 
+import com.mikeyphw.bkx.android.core.files.StorageCapability
+import com.mikeyphw.bkx.android.core.files.CapabilityState
+
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -170,7 +173,13 @@ fun RcloneRemotesScreen(
                 BkxSurfaceCard {
                     Text(profile.name, style = MaterialTheme.typography.titleMedium)
                     Text(profile.type, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                    Text("Available in Transfer as a browsable remote.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    val listing = profile.capabilities(runtimeReady, configuredInEngine)?.get(StorageCapability.List)
+                    Text(
+                        if (listing?.state == CapabilityState.Unavailable) listing.reason
+                        else "Configured remote. Access is verified when browsed in Transfer.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
         }

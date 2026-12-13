@@ -1,5 +1,8 @@
 package com.mikeyphw.bkx.android.core.backup
 
+import com.mikeyphw.bkx.android.core.files.AndroidPathPolicy
+import com.mikeyphw.bkx.android.core.files.StorageEndpoint
+
 import com.mikeyphw.bkx.android.core.files.ContentUriPathPolicy
 
 private const val MIN_SPLIT_SIZE_BYTES = 1024L * 1024L
@@ -34,6 +37,12 @@ data class BackupSourceSelection(
 
     val filesystemPath: String? get() = stagedPath.takeIf { kind == BackupSourceKind.Filesystem }
 
+    /** The user-selected origin and the engine-visible staging path are distinct. */
+    val storageEndpoint: StorageEndpoint? get() = originalUri?.let {
+        runCatching { StorageEndpoint.SafTree(it) }.getOrNull()
+    } ?: if (originalUri == null) engineEndpoint else null
+    val engineEndpoint: StorageEndpoint? get() = filesystemPath?.let(AndroidPathPolicy::storageEndpoint)
+
     companion object {
         fun chroot(name: String, label: String = name): BackupSourceSelection = BackupSourceSelection(
             sourceId = "chroot:$name",
@@ -49,6 +58,7 @@ data class BackupDestinationSelection(
     val label: String,
     val stagedDirectoryPath: String,
 ) {
+    val storageEndpoint: StorageEndpoint? get() = AndroidPathPolicy.storageEndpoint(stagedDirectoryPath)
     init {
         require(destinationId.isNotBlank()) { "Backup destination id must not be blank." }
         require(label.isNotBlank()) { "Backup destination label must not be blank." }

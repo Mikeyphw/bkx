@@ -1,5 +1,11 @@
 package com.mikeyphw.bkx.android.app.di
 
+import com.mikeyphw.bkx.android.core.backend.BackendReadiness
+import com.mikeyphw.bkx.android.core.files.StorageCatalogEntry
+import com.mikeyphw.bkx.android.core.remotes.RcloneConfigManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
 import android.content.Context
 import com.mikeyphw.bkx.android.app.chrootctl.ChrootctlExportCoordinator
 import com.mikeyphw.bkx.android.app.chrootctl.ChrootctlImportCoordinator
@@ -184,6 +190,18 @@ object DefaultBackendGraph {
             context.stableApplicationContext(),
             taskerConditionPublisher = taskerConditionPublisher(context),
         ).also { googleDriveManagerInstance = it }
+    }
+
+    suspend fun storageCatalog(context: Context, readiness: BackendReadiness): List<StorageCatalogEntry> = withContext(Dispatchers.IO) {
+        val app = context.stableApplicationContext()
+        val ready = readiness as? BackendReadiness.Ready
+        val snapshot = runCatching { RcloneConfigManager(app).snapshot() }.getOrNull()
+        AndroidStorageAccessManager(app).discoverEndpointCapabilities(
+            rootAvailable = ready?.isRoot == true,
+            rcloneSnapshot = snapshot,
+            rcloneRuntimeAvailable = ready?.let { "remote.rclone" in it.capabilities },
+            rcloneConfigAvailable = ready?.let { "remote.rclone.configured" in it.capabilities },
+        )
     }
 
     fun archiveSearchRoots(context: Context, rootAvailable: Boolean): List<String> =

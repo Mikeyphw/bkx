@@ -47,6 +47,9 @@ import com.mikeyphw.bkx.android.core.jobs.SavedJobScheduleDefinition
 import com.mikeyphw.bkx.android.automation.BkxSavedJobScheduler
 import com.mikeyphw.bkx.android.core.jobs.SecretReference
 import com.mikeyphw.bkx.android.core.repositories.RepositoryDefinition
+import com.mikeyphw.bkx.android.core.files.EditorStorageSelection
+import com.mikeyphw.bkx.android.core.files.FilesystemSelectionTarget
+import com.mikeyphw.bkx.android.core.files.StoragePickerPolicy
 import com.mikeyphw.bkx.android.core.runs.RunSummary
 import com.mikeyphw.bkx.android.feature.home.formatTime
 import kotlinx.serialization.json.JsonArray
@@ -177,6 +180,8 @@ fun SavedJobsScreen(
         SavedJobEditorDialog(
             existing = editing,
             repositories = state.repositories.items,
+            selection = state.editorStorageSelection,
+            onEvent = onEvent,
             onDismiss = { creating = false; editing = null },
             onSave = { draft ->
                 val current = editing
@@ -388,6 +393,8 @@ private fun SavedJobScheduleEditorDialog(
 private fun SavedJobEditorDialog(
     existing: SavedJob?,
     repositories: List<RepositoryDefinition>,
+    selection: EditorStorageSelection?,
+    onEvent: (BkxHomeEvent) -> Unit,
     onDismiss: () -> Unit,
     onSave: (SavedJobDraft) -> Unit,
 ) {
@@ -426,6 +433,25 @@ private fun SavedJobEditorDialog(
     }
 
     val selectedRepository = repositories.firstOrNull { it.repositoryId == repositoryRef }
+    val editorKey = remember { java.util.UUID.randomUUID().toString() }
+    val friendly = !advanced && operation == preset.operation
+    val direction = runCatching { BridgeJson.json.parseToJsonElement(parametersJson).jsonObject.stringValue("direction") }.getOrDefault("push")
+    val sourcePickerTarget = when {
+        preset == JobPreset.Transfer && direction == "sync" -> FilesystemSelectionTarget.SavedTransferSyncSource
+        preset == JobPreset.Transfer && direction == "pull" -> FilesystemSelectionTarget.SavedTransferSource
+        else -> FilesystemSelectionTarget.SavedJobSource
+    }
+    val destinationPickerTarget = if (preset == JobPreset.Transfer && direction == "pull") FilesystemSelectionTarget.SavedLocalDestination else FilesystemSelectionTarget.SavedJobDestination
+    LaunchedEffect(selection, sourcePickerTarget, destinationPickerTarget, friendly) {
+        if (selection?.ownerKey == editorKey) {
+            if (friendly) when (selection.target) {
+                sourcePickerTarget -> sources = StoragePickerPolicy.appendSavedSource(sources, selection.path, single = sourcePickerTarget == FilesystemSelectionTarget.SavedTransferSyncSource)
+                destinationPickerTarget -> if (preset != JobPreset.Snapshot) destination = selection.path
+                else -> Unit
+            }
+            onEvent(BkxHomeEvent.ConsumeEditorStorageSelection(editorKey))
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -456,6 +482,12 @@ private fun SavedJobEditorDialog(
                     minLines = 2,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (friendly) {
+                    OutlinedButton(
+                        onClick = { onEvent(BkxHomeEvent.OpenFilesystemBrowser(sourcePickerTarget, pathList(sources).firstOrNull()?.substringBeforeLast('/')?.takeIf { it.isNotBlank() } ?: "/storage/emulated/0", editorKey)) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Browse sources") }
+                }
                 if (preset != JobPreset.Transfer || operation != preset.operation) {
                     OutlinedTextField(
                         value = excludes,
@@ -489,6 +521,10 @@ private fun SavedJobEditorDialog(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    if (friendly) OutlinedButton(
+                        onClick = { onEvent(BkxHomeEvent.OpenFilesystemBrowser(destinationPickerTarget, destination, editorKey)) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Browse destination") }
                     if (preset == JobPreset.Archive && operation == preset.operation) {
                         OutlinedTextField(value = archiveName, onValueChange = { archiveName = it }, label = { Text("Archive name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     }
@@ -540,13 +576,7 @@ private fun JsonObject.stringValue(key: String): String = runCatching { get(key)
 
 private fun JsonObject.booleanValue(key: String, fallback: Boolean): Boolean = runCatching { get(key)?.jsonPrimitive?.booleanOrNull }.getOrNull() ?: fallback
 
-private fun pathList(value: String): List<String> = value
-    .lineSequence()
-    .flatMap { it.split(',').asSequence() }
-    .map { it.trim() }
-    .filter { it.isNotBlank() }
-    .distinct()
-    .toList()
+private fun pathList(value: String): List<String> = StoragePickerPolicy.savedPaths(value)
 
 private fun friendlyParametersJson(
     raw: String,

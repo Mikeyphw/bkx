@@ -5,8 +5,6 @@ import android.os.Build
 import android.os.storage.StorageManager
 import android.os.StatFs
 import java.io.File
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -159,9 +157,7 @@ private fun BackupCreateScreen(
     val selectedCapabilitiesSupported = if (draft.engine == BackupEngineKind.Restic) {
         "backup.snapshot" in capabilities
     } else compressionSupported && (!draft.split.enabled || splitSupported) && (!remoteDestinationSelected || remoteBackupSupported)
-    val providerTreeLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        uri?.toString()?.let { onEvent(BkxHomeEvent.ImportProviderBackupTree(it)) }
-    }
+
     val activeBackup = state.operationRuntime.activeOperations.values
         .filter { it.operation in setOf("backup.create", "backup.snapshot") && it.status in setOf(ActiveOperationStatus.Queued, ActiveOperationStatus.Running, ActiveOperationStatus.Cancelling) }
         .maxByOrNull { it.lastSeenEpochMillis }
@@ -205,7 +201,7 @@ private fun BackupCreateScreen(
                             advanced = showAdvancedSource,
                             onExpandedChange = { chooseSource = it },
                             onAdvancedChange = { showAdvancedSource = it },
-                            onProvider = { providerTreeLauncher.launch(null) },
+                            onProvider = { onEvent(BkxHomeEvent.OpenFilesystemBrowser(FilesystemSelectionTarget.BackupSource, BkxStorageLocations.SHARED_STORAGE)) },
                             onEvent = onEvent,
                         )
                         BackupEngineSection(state = state, draft = draft, onEvent = onEvent)
@@ -253,7 +249,7 @@ private fun BackupCreateScreen(
                     advanced = showAdvancedSource,
                     onExpandedChange = { chooseSource = it },
                     onAdvancedChange = { showAdvancedSource = it },
-                    onProvider = { providerTreeLauncher.launch(null) },
+                    onProvider = { onEvent(BkxHomeEvent.OpenFilesystemBrowser(FilesystemSelectionTarget.BackupSource, BkxStorageLocations.SHARED_STORAGE)) },
                     onEvent = onEvent,
                 )
                 BackupEngineSection(state = state, draft = draft, onEvent = onEvent)

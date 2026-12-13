@@ -27,7 +27,7 @@ class AndroidSafFileAccessAdapter(
     override fun persistGrant(selection: SafGrantRequest): PersistedUriGrantRecord {
         val flags = selection.toTakePersistableFlags()
         context.contentResolver.takePersistableUriPermission(Uri.parse(selection.uri), flags)
-        return PersistedUriGrantRecord(
+        val record = PersistedUriGrantRecord(
             uri = selection.uri,
             kind = selection.kind,
             read = selection.read,
@@ -35,6 +35,8 @@ class AndroidSafFileAccessAdapter(
             state = UriGrantState.Active,
             persistedAtEpochMillis = selection.persistedAtEpochMillis,
         )
+        check(validateGrant(record) == null) { "Android did not retain the requested URI permission." }
+        return record
     }
 
     override fun validateGrant(grant: PersistedUriGrantRecord): FileAccessIssue? {
@@ -72,19 +74,20 @@ data class AndroidContentMetadata(
 )
 
 object SafIntentFactory {
-    fun openDocument(mimeTypes: Array<String> = arrayOf("*/*")): Intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+    fun openDocument(mimeTypes: Array<String> = arrayOf("*/*"), multiple: Boolean = false): Intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
         addCategory(Intent.CATEGORY_OPENABLE)
         type = if (mimeTypes.size == 1) mimeTypes.single() else "*/*"
         putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes)
+        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multiple)
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
     }
 
-    fun openTree(): Intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+    fun openTree(write: Boolean = false): Intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
         addFlags(
             Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
                 Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
-                Intent.FLAG_GRANT_PREFIX_URI_PERMISSION,
+                Intent.FLAG_GRANT_PREFIX_URI_PERMISSION or
+                (if (write) Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0),
         )
     }
 }

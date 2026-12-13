@@ -6,6 +6,13 @@ import androidx.core.content.ContextCompat
 import com.mikeyphw.bkx.android.app.service.BkxOperationForegroundService
 import com.mikeyphw.bkx.android.automation.BkxTaskerConditionPublisher
 import com.mikeyphw.bkx.android.core.backend.BackendPort
+import com.mikeyphw.bkx.android.core.bridge.BridgeArtifact
+import com.mikeyphw.bkx.android.core.bridge.BridgeError
+import com.mikeyphw.bkx.android.core.bridge.BridgeProgressEnvelope
+import com.mikeyphw.bkx.android.core.files.ProviderDestinationPort
+import com.mikeyphw.bkx.android.core.files.ProviderDestinationSelection
+import com.mikeyphw.bkx.android.core.files.ProviderPublicationCancelled
+import com.mikeyphw.bkx.android.core.files.ProviderPublicationException
 import com.mikeyphw.bkx.android.core.bridge.BridgeFileLayout
 import com.mikeyphw.bkx.android.core.bridge.BridgeJson
 import com.mikeyphw.bkx.android.core.bridge.BridgeRequestEnvelope
@@ -30,6 +37,10 @@ import com.mikeyphw.bkx.android.core.runs.VerificationState
 import com.mikeyphw.bkx.android.core.settings.ProgressPreference
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -63,6 +74,7 @@ class BkxOperationCoordinator(
     private val requestBaseDirectoryPath: String,
     private val progressPreferenceProvider: () -> ProgressPreference = { ProgressPreference.EventDriven },
     private val taskerConditionPublisher: BkxTaskerConditionPublisher? = null,
+    private val providerDestinationPort: ProviderDestinationPort? = null,
 ) {
     private val appContext = context?.let { it.applicationContext ?: it }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -81,10 +93,18 @@ class BkxOperationCoordinator(
         request: BridgeRequestEnvelope,
         recordInHistory: Boolean,
         manageForeground: Boolean = true,
+        publication: ProviderDestinationSelection? = null,
     ): OperationOutcome {
+        val stageOnly = request.payload["saf_stage_only"]?.jsonPrimitive?.booleanOrNull == true
+        if ((publication != null) != (stageOnly && request.operation == "backup.create") ||
+            (publication != null && (providerDestinationPort == null ||
+                (request.payload["destination"] as? JsonObject)?.get("staged_directory_path")?.jsonPrimitive?.contentOrNull != publication.stagingDirectory ||
+                (request.payload["destination"] as? JsonObject)?.get("destination_id")?.jsonPrimitive?.contentOrNull != publication.leaseId))) {
+            return OperationOutcome.Failed(OperationFailureMapper.fromProtocolException("Provider output requires the exact selected destination and stage-only backup request."))
+        }
         val candidate = CompletableDeferred<OperationOutcome>()
-        val fingerprint = requestFingerprint(request)
-        val slot = ExecutionSlot(fingerprint, candidate)
+        val fingerprint = requestFingerprint(request) + (publication?.uri?.let { "|provider:${it.length}:$it" } ?: "")
+        val slot = ExecutionSlot(fingerprint, candidate, publication)
         val existing = executions.putIfAbsent(request.requestId, slot)
         if (existing != null) {
             return if (existing.requestFingerprint == fingerprint) {
@@ -96,7 +116,7 @@ class BkxOperationCoordinator(
 
         scope.launch {
             val outcome = try {
-                executeOwned(request, recordInHistory, manageForeground, fingerprint)
+                executeOwned(request, recordInHistory, manageForeground, fingerprint, slot)
             } catch (error: Throwable) {
                 val failure = OperationFailureMapper.fromProtocolException(
                     "BKX runtime failed before execution could establish a final result: ${error.message ?: error::class.java.simpleName}",
@@ -137,6 +157,11 @@ class BkxOperationCoordinator(
         if (activeBefore == null || !OperationClassifier.isActive(activeBefore.status)) {
             return OperationOutcome.Failed(notCancellableFailure(requestId))
         }
+        val slot = executions[requestId]
+        if (slot?.publication != null) synchronized(slot) {
+            if (slot.publicationCommitted) return OperationOutcome.Failed(notCancellableFailure(requestId))
+            slot.cancelled.set(true)
+        }
         val state = mutateState { current ->
             val active = current.activeFor(requestId) ?: return@mutateState current
             if (!OperationClassifier.isActive(active.status)) return@mutateState current
@@ -144,8 +169,14 @@ class BkxOperationCoordinator(
         }
         if (manageForeground) state.activeFor(requestId)?.let { updateForeground(it) }
 
+        if (slot?.publication != null) {
+            // Once provider copy starts, the Go engine has already finished. Do not send a stale
+            // cancellation to another engine route, and never publish after a cancellation.
+            if (slot.publishing.get()) return OperationOutcome.CancellationAccepted(requestId)
+        }
         val submission = backendPort.cancel(requestId, files.cancelFilePath)
         if (!submission.accepted) {
+            if (slot?.publication != null) return OperationOutcome.CancellationAccepted(requestId)
             val failure = OperationFailureMapper.fromBackendReadiness(submission.readiness)
             mutateState { current -> progressTracker.fail(current, requestId, failure, System.currentTimeMillis()) }
             if (manageForeground) stopForegroundShellIfIdle(requestId)
@@ -188,13 +219,26 @@ class BkxOperationCoordinator(
         recordInHistory: Boolean,
         manageForeground: Boolean,
         requestFingerprint: String,
-    ): OperationOutcome = executeOwnedConcurrent(request, recordInHistory, manageForeground, requestFingerprint)
+        slot: ExecutionSlot,
+    ): OperationOutcome {
+        val selection = slot.publication
+        val port = providerDestinationPort
+        if (selection != null && (port == null || !port.claim(selection))) {
+            return OperationOutcome.Failed(OperationFailureMapper.fromProtocolException("Provider grant or output lease was lost or already consumed. Select the destination again."))
+        }
+        try {
+            return executeOwnedConcurrent(request, recordInHistory, manageForeground, requestFingerprint, slot)
+        } finally {
+            if (selection != null && !slot.outputReleased.get()) port?.release(selection)
+        }
+    }
 
     private suspend fun executeOwnedConcurrent(
         request: BridgeRequestEnvelope,
         recordInHistory: Boolean,
         manageForeground: Boolean,
         requestFingerprint: String,
+        slot: ExecutionSlot,
     ): OperationOutcome {
         val files = BridgeFileLayout.forRequest(requestBaseDirectoryPath, request.requestId)
         val startedAt = System.currentTimeMillis()
@@ -233,8 +277,21 @@ class BkxOperationCoordinator(
                 OperationOutcome.Failed(failure)
             } else {
                 val rawResult = File(files.resultFilePath).readText()
-                val result = backendPort.readFinalResult(rawResult)
-                check(result.requestId == request.requestId) { "BKX result request id mismatch." }
+                val engineResult = backendPort.readFinalResult(rawResult)
+                check(engineResult.requestId == request.requestId) { "BKX result request id mismatch." }
+                val result = if (slot.publication != null) {
+                    slot.publishing.set(true)
+                    progressPoller.cancelAndJoin()
+                    val publishingState = mutateState { current ->
+                        val active = current.activeFor(request.requestId) ?: return@mutateState current
+                        progressTracker.consume(current, BridgeProgressEnvelope(
+                            request.protocolVersion, request.requestId, seq = active.lastSeq + 1,
+                            phase = "provider_publication", message = "Publishing and reopening the provider archive…", progress = 0.0,
+                        ), System.currentTimeMillis())
+                    }
+                    publishingState.activeFor(request.requestId)?.let { if (manageForeground) updateForeground(it) }
+                    finishProviderPublication(slot, engineResult)
+                } else engineResult
                 val completedAt = System.currentTimeMillis()
                 val completedState = mutateState { state -> progressTracker.finish(state, result, completedAt) }
                 completedState.activeFor(request.requestId)?.let { operation ->
@@ -264,6 +321,44 @@ class BkxOperationCoordinator(
                 stopForegroundShellIfIdle(request.requestId)
             }
         }
+    }
+
+    private suspend fun finishProviderPublication(slot: ExecutionSlot, engine: BridgeResultEnvelope): BridgeResultEnvelope {
+        val port = requireNotNull(providerDestinationPort)
+        val selection = requireNotNull(slot.publication)
+        val result = if (engine.status != BridgeResultStatus.Success) engine.copy(artifacts = emptyList()) else try {
+            val artifact = engine.artifacts.single()
+            check(artifact.label == "backup_archive" && artifact.metadata["saf_stage_only"] == "true") { "Engine did not return an explicitly staged archive." }
+            fun checkpoint() { if (slot.cancelled.get()) throw ProviderPublicationCancelled() }
+            checkpoint()
+            val published = port.publish(selection, artifact.path, requireNotNull(artifact.sha256), ::checkpoint) {
+                synchronized(slot) {
+                    checkpoint()
+                    slot.publicationCommitted = true
+                }
+            }
+            engine.copy(
+                summary = "Provider backup published and reopened successfully: ${published.folderName}.",
+                artifacts = published.parts.map { part -> BridgeArtifact(
+                    label = "backup_archive", path = part.uri, sha256 = part.sha256, sizeBytes = part.size,
+                    metadata = mapOf("display_name" to part.name, "provider_folder" to published.folderName, "logical_sha256" to published.logicalSha256, "access_route" to "SAF"),
+                ) },
+            )
+        } catch (_: ProviderPublicationCancelled) {
+            engine.copy(status = BridgeResultStatus.Cancelled, summary = "Provider publication cancelled; no completed backup retained.", artifacts = emptyList())
+        } catch (error: Exception) {
+            val message = error.message ?: "Provider publication failed."
+            engine.copy(status = BridgeResultStatus.Failure, summary = message, artifacts = emptyList(), errors = listOf(BridgeError(
+                if (error is ProviderPublicationException && !error.cleanupComplete) "saf_cleanup_unproven" else "saf_verify_publication_failed",
+                message, "Review the selected provider folder and reselect it before another backup.",
+            )))
+        }
+        val released = port.release(selection)
+        slot.outputReleased.set(released)
+        return if (released) result else result.copy(
+            summary = result.summary + " Private output staging could not be removed.",
+            errors = result.errors + BridgeError("saf_staging_cleanup_failed", "Private output staging could not be removed.", "Inspect BKX temporary storage before another backup."),
+        )
     }
 
     private fun startProgressPoller(request: BridgeRequestEnvelope, manageForeground: Boolean): Job = scope.launch {
@@ -324,7 +419,7 @@ class BkxOperationCoordinator(
                 artifacts = result.artifacts.map { artifact ->
                     RunArtifactSummary(
                         label = artifact.label,
-                        displayName = artifact.path.substringAfterLast('/').substringAfterLast('\\').ifBlank { artifact.label },
+                        displayName = artifact.metadata["display_name"] ?: artifact.path.substringAfterLast('/').substringAfterLast('\\').ifBlank { artifact.label },
                         sha256 = artifact.sha256,
                     )
                 },
@@ -407,6 +502,11 @@ class BkxOperationCoordinator(
     private data class ExecutionSlot(
         val requestFingerprint: String,
         val outcome: CompletableDeferred<OperationOutcome>,
+        val publication: ProviderDestinationSelection? = null,
+        val cancelled: AtomicBoolean = AtomicBoolean(false),
+        val publishing: AtomicBoolean = AtomicBoolean(false),
+        val outputReleased: AtomicBoolean = AtomicBoolean(false),
+        var publicationCommitted: Boolean = false,
     )
 
     sealed interface OperationOutcome {

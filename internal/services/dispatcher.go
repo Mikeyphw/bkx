@@ -308,9 +308,32 @@ func decodePayload(raw json.RawMessage) (map[string]any, error) {
 	return p, nil
 }
 
+// Android SAF publication is performed only by the app process after the archive is staged.
+// Never persist a successful Go run for an intermediate archive that has not reached its provider.
+func safStageOnly(p map[string]any, spec models.BackupSpec) (bool, error) {
+	stage, err := boolDefault(p, "saf_stage_only", false)
+	if err != nil {
+		return false, err
+	}
+	if !stage {
+		return false, nil
+	}
+	if spec.Destination == nil || !filepath.IsAbs(*spec.Destination) || rcloneops.IsLocation(*spec.Destination) || !spec.Verify {
+		return false, berror.Validation("SAF output staging requires a verified archive and a local staging directory", nil)
+	}
+	if spec.SplitSize != nil {
+		return false, berror.Validation("SAF archive staging requires an unsplit archive until provider multipart restore is supported", nil)
+	}
+	return true, nil
+}
+
 func (d *Dispatcher) backupPlan(ctx OperationContext, p map[string]any) (Result, error) {
 	emit(ctx, "planning", "Reviewing backup plan.", floatPtr(.15))
 	spec, err := backupSpecFromBridge(p, true)
+	if err != nil {
+		return Result{}, err
+	}
+	stageOnly, err := safStageOnly(p, spec)
 	if err != nil {
 		return Result{}, err
 	}
@@ -319,6 +342,12 @@ func (d *Dispatcher) backupPlan(ctx OperationContext, p map[string]any) (Result,
 		return Result{}, err
 	}
 	plan.Command = "backup.plan"
+	if stageOnly {
+		plan.Command = "backup.plan.saf-stage"
+		if plan.TotalBytes > 8*1024*1024*1024 {
+			return Result{}, berror.Validation("SAF staging exceeds the 8 GiB source limit", nil)
+		}
+	}
 	tok, err := planToken(plan)
 	if err != nil {
 		return Result{}, err
@@ -336,11 +365,21 @@ func (d *Dispatcher) backupCreate(ctx OperationContext, p map[string]any) (Resul
 	if err != nil {
 		return Result{}, err
 	}
+	stageOnly, err := safStageOnly(p, spec)
+	if err != nil {
+		return Result{}, err
+	}
 	plan, err := backupops.PlanBackup(spec)
 	if err != nil {
 		return Result{}, err
 	}
 	plan.Command = "backup.plan"
+	if stageOnly {
+		plan.Command = "backup.plan.saf-stage"
+		if plan.TotalBytes > 8*1024*1024*1024 {
+			return Result{}, berror.Validation("SAF staging exceeds the 8 GiB source limit", nil)
+		}
+	}
 	expectedPlanToken, err := planToken(plan)
 	if err != nil {
 		return Result{}, err
@@ -350,7 +389,11 @@ func (d *Dispatcher) backupCreate(ctx OperationContext, p map[string]any) (Resul
 	}
 	total := plan.TotalFiles
 	emit(ctx, "archiving", "Creating backup archive.", floatPtr(.05))
-	r, err := backupops.Create(spec, false, backupops.Options{RunStore: d.RunStore, RunID: requestID(ctx), Cancelled: ctx.Cancelled, Progress: func(e backupops.ProgressEvent) {
+	runStore := d.RunStore
+	if stageOnly {
+		runStore = nil
+	}
+	r, err := backupops.Create(spec, false, backupops.Options{RunStore: runStore, RunID: requestID(ctx), Cancelled: ctx.Cancelled, Progress: func(e backupops.ProgressEvent) {
 		var f *float64
 		if total > 0 {
 			v := float64(e.Files) / float64(total)
@@ -377,7 +420,11 @@ func (d *Dispatcher) backupCreate(ctx OperationContext, p map[string]any) (Resul
 		if digest == "" {
 			digest = r.Checksums["archive"]
 		}
-		arts = append(arts, artifact("backup_archive", path, digest))
+		item := artifact("backup_archive", path, digest)
+		if stageOnly {
+			item.Metadata = map[string]string{"saf_stage_only": "true"}
+		}
+		arts = append(arts, item)
 	}
 	status := StatusSuccess
 	if !r.Success {
@@ -388,6 +435,9 @@ func (d *Dispatcher) backupCreate(ctx OperationContext, p map[string]any) (Resul
 		word = "completed"
 	}
 	out := Result{Status: status, Summary: fmt.Sprintf("Backup %s: %d files, %d bytes written.", word, r.FilesProcessed, r.BytesWritten), Errors: issues, Artifacts: arts}
+	if stageOnly && r.Success {
+		out.Summary = "Archive staged for Android provider publication; destination verification is pending."
+	}
 	out.Metrics = &ResultMetrics{DurationMS: int64Ptr(r.DurationMS), FilesTotal: int64Ptr(int64(r.FilesProcessed)), BytesTotal: int64Ptr(r.BytesWritten)}
 	return out, nil
 }
@@ -1422,8 +1472,68 @@ func redactPathLike(value string) string {
 	}
 	return value
 }
+
+// A multi-source request uses only "sources". This is deliberately fail-closed
+// on older Android runtimes which require a singular source object.
+func backupBridgeSources(p map[string]any) ([]string, error) {
+	const maxSources = 128
+	_, singular := p["source"]
+	multi, plural := p["sources"]
+	var values []any
+	if plural {
+		var ok bool
+		values, ok = multi.([]any)
+		if singular || !ok || len(values) == 0 || len(values) > maxSources {
+			return nil, berror.Validation("Choose a nonempty bounded source list, not both source and sources", nil)
+		}
+	} else {
+		one, err := mapping(p, "source", nil)
+		if err != nil {
+			return nil, err
+		}
+		values = []any{one}
+	}
+	paths := make([]string, 0, len(values))
+	seen := make(map[string]bool)
+	for _, value := range values {
+		source, ok := value.(map[string]any)
+		if !ok {
+			return nil, berror.Validation("Each backup source must be an object", nil)
+		}
+		if plural {
+			// Never interpret conflicting aliases or a non-string alias as a different source.
+			primary, hasPrimary := source["path"]
+			legacy, hasLegacy := source["staged_path"]
+			if hasPrimary && hasLegacy && (optionalString(primary) == "" || optionalString(primary) != optionalString(legacy)) {
+				return nil, berror.Validation("Conflicting backup source paths", nil)
+			}
+			for _, alias := range []string{"path", "staged_path"} {
+				if v, exists := source[alias]; exists {
+					if path, ok := v.(string); !ok || path == "" || strings.TrimSpace(path) != path {
+						return nil, berror.Validation("Invalid backup source path", nil)
+					}
+				}
+			}
+		}
+		path, err := stringAlias(source, "path", "staged_path")
+		if err != nil {
+			return nil, err
+		}
+		if plural && (!filepath.IsAbs(path) || strings.ContainsRune(path, 0)) {
+			return nil, berror.Validation("Backup sources require absolute filesystem paths", nil)
+		}
+		key := filepath.Clean(path)
+		if seen[key] {
+			return nil, berror.Validation("Duplicate backup source path", nil)
+		}
+		seen[key] = true
+		paths = append(paths, path)
+	}
+	return paths, nil
+}
+
 func backupSpecFromBridge(p map[string]any, dry bool) (models.BackupSpec, error) {
-	source, err := mapping(p, "source", nil)
+	sources, err := backupBridgeSources(p)
 	if err != nil {
 		return models.BackupSpec{}, err
 	}
@@ -1453,10 +1563,6 @@ func backupSpecFromBridge(p map[string]any, dry bool) (models.BackupSpec, error)
 	}
 	if follow {
 		return models.BackupSpec{}, berror.Validation("BKX Android does not follow symbolic links; root backups skip links to stay inside the selected source tree", nil)
-	}
-	src, err := stringAlias(source, "path", "staged_path")
-	if err != nil {
-		return models.BackupSpec{}, err
 	}
 	dst, err := stringAlias(dest, "path", "staged_directory_path")
 	if err != nil {
@@ -1493,7 +1599,7 @@ func backupSpecFromBridge(p map[string]any, dry bool) (models.BackupSpec, error)
 	if name != "" {
 		namePtr = &name
 	}
-	return models.BackupSpec{Sources: []string{src}, Destination: &dst, ArchiveName: namePtr, Excludes: excludes, Includes: includes, SplitSize: splitSize, Compression: models.CompressionProfile{Algorithm: strings.ToLower(algorithm), Level: level}, Verify: verify, DryRun: dry, SkipSymlinks: true}, nil
+	return models.BackupSpec{Sources: sources, Destination: &dst, ArchiveName: namePtr, Excludes: excludes, Includes: includes, SplitSize: splitSize, Compression: models.CompressionProfile{Algorithm: strings.ToLower(algorithm), Level: level}, Verify: verify, DryRun: dry, SkipSymlinks: true}, nil
 }
 func restoreSpecFromBridge(p map[string]any, dry bool) (models.RestoreSpec, error) {
 	archive, err := requiredString(p, "archive")

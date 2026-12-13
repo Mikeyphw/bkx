@@ -369,13 +369,18 @@ private fun BackupSourceSection(
     BkxSurfaceCard {
         val source = draft.source
         if (source != null) {
-            if (source.kind == com.mikeyphw.bkx.android.core.backup.BackupSourceKind.Chroot) {
-                LocationSummary(source.label, "Managed by chrootctl", "Chroot")
-            } else {
-                val path = requireNotNull(source.filesystemPath)
-                LocationSummary(source.label, path, if (source.originalUri != null) "Files & other apps" else locationKind(path, state.rootAvailable))
+            draft.sources.forEach { item ->
+                if (item.kind == com.mikeyphw.bkx.android.core.backup.BackupSourceKind.Chroot) {
+                    LocationSummary(item.label, "Managed by chrootctl", "Chroot")
+                } else {
+                    val path = requireNotNull(item.filesystemPath)
+                    val provider = item.originalUri != null
+                    val access = if (item.providerGrant?.state == com.mikeyphw.bkx.android.core.files.UriGrantState.Active) "Retained read grant" else "Session import only"
+                    LocationSummary(item.label, if (provider) access else path, if (provider) "Android SAF · staged" else locationKind(path, state.rootAvailable))
+                }
+                TextButton(onClick = { onEvent(BkxHomeEvent.RemoveBackupSource(item.identity)) }, enabled = !state.providerImportInProgress) { Text("Remove ${item.label}") }
             }
-            TextButton(onClick = { onExpandedChange(!expanded) }) { Text(if (expanded) "Close choices" else "Change") }
+            TextButton(onClick = { onExpandedChange(!expanded) }, enabled = !state.providerImportInProgress) { Text(if (expanded) "Close choices" else "Add or change sources") }
         } else {
             Text("Choose what to back up", style = MaterialTheme.typography.titleMedium)
             Text("Pick files and folders, or back up a managed chroot with chrootctl.", color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -384,16 +389,16 @@ private fun BackupSourceSection(
         if (expanded) {
             BkxDivider()
             LocationChoice("Internal storage", BkxStorageLocations.SHARED_STORAGE, "Shared storage") {
-                onEvent(BkxHomeEvent.UpdateBackupDraft(draft.copy(source = source(BkxStorageLocations.SHARED_STORAGE, "Internal storage"))))
+                onEvent(BkxHomeEvent.AddBackupSource(source(BkxStorageLocations.SHARED_STORAGE, "Internal storage")))
                 onExpandedChange(false)
             }
             if (state.rootAvailable) {
                 LocationChoice("Termux home", BkxStorageLocations.TERMUX_HOME, "Root") {
-                    onEvent(BkxHomeEvent.UpdateBackupDraft(draft.copy(source = source(BkxStorageLocations.TERMUX_HOME, "Termux home"))))
+                    onEvent(BkxHomeEvent.AddBackupSource(source(BkxStorageLocations.TERMUX_HOME, "Termux home")))
                     onExpandedChange(false)
                 }
                 LocationChoice("Termux prefix", BkxStorageLocations.TERMUX_PREFIX, "Root") {
-                    onEvent(BkxHomeEvent.UpdateBackupDraft(draft.copy(source = source(BkxStorageLocations.TERMUX_PREFIX, "Termux prefix"))))
+                    onEvent(BkxHomeEvent.AddBackupSource(source(BkxStorageLocations.TERMUX_PREFIX, "Termux prefix")))
                     onExpandedChange(false)
                 }
             }
@@ -423,7 +428,7 @@ private fun BackupSourceSection(
             BkxDivider()
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
-                    onClick = { onEvent(BkxHomeEvent.OpenFilesystemBrowser(FilesystemSelectionTarget.BackupSource, draft.source?.filesystemPath ?: BkxStorageLocations.SHARED_STORAGE)) },
+                    onClick = { onEvent(BkxHomeEvent.OpenFilesystemBrowser(FilesystemSelectionTarget.BackupSource, draft.source?.takeIf { it.originalUri == null }?.filesystemPath ?: BkxStorageLocations.SHARED_STORAGE)) },
                     modifier = Modifier.weight(1f),
                 ) { Text("Browse device") }
                 OutlinedButton(onClick = onProvider, enabled = !state.providerImportInProgress, modifier = Modifier.weight(1f)) {
@@ -433,15 +438,15 @@ private fun BackupSourceSection(
             TextButton(onClick = { onAdvancedChange(!advanced) }) { Text(if (advanced) "Hide manual path" else "Manual path · Advanced") }
             if (advanced) {
                 OutlinedTextField(
-                    value = draft.source?.filesystemPath.orEmpty(),
+                    value = draft.source?.takeIf { it.originalUri == null }?.filesystemPath.orEmpty(),
                     onValueChange = { path ->
                         onEvent(
                             BkxHomeEvent.UpdateBackupDraft(
-                                draft.copy(source = path.trim().takeIf { it.startsWith("/") }?.let { source(it, it.substringAfterLast('/').ifBlank { "Source" }) }),
+                                draft.copy(source = path.trim().takeIf { it.startsWith("/") }?.let { source(it, it.substringAfterLast('/').ifBlank { "Source" }) }, additionalSources = emptyList()),
                             ),
                         )
                     },
-                    label = { Text("Filesystem path") },
+                    label = { Text("Replace all sources with filesystem path") },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                 )
@@ -519,7 +524,7 @@ private fun BackupDestinationSection(
         }
         val destination = draft.destination
         if (destination != null) {
-            LocationSummary(destination.label, destination.stagedDirectoryPath, locationKind(destination.stagedDirectoryPath, false))
+            LocationSummary(destination.label, if (destination.providerDestination != null) "New verified backup folder" else destination.stagedDirectoryPath, if (destination.providerDestination != null) "Android SAF · staged publication" else locationKind(destination.stagedDirectoryPath, false))
             TextButton(onClick = { onExpandedChange(!expanded) }) { Text(if (expanded) "Close choices" else "Change") }
         } else {
             Text("Choose where to save the archive", style = MaterialTheme.typography.titleMedium)
@@ -591,17 +596,17 @@ private fun BackupDestinationSection(
             }
             OutlinedButton(
                 onClick = {
-                    val start = draft.destination?.stagedDirectoryPath
+                    val start = draft.destination?.takeIf { it.providerDestination == null }?.stagedDirectoryPath
                         ?.takeIf { it.startsWith("/") || it.startsWith("rclone://", ignoreCase = true) }
                         ?: BkxStorageLocations.SHARED_STORAGE
-                    onEvent(BkxHomeEvent.OpenFilesystemBrowser(FilesystemSelectionTarget.BackupDestination, start))
+                    onEvent(BkxHomeEvent.OpenFilesystemBrowser(if (draft.engine == BackupEngineKind.Bakery) FilesystemSelectionTarget.BackupArchiveDestination else FilesystemSelectionTarget.BackupDestination, start))
                 },
                 modifier = Modifier.fillMaxWidth(),
             ) { Text(if (state.googleDrive.connected) "Browse device or remote" else "Browse device") }
             TextButton(onClick = { onAdvancedChange(!advanced) }) { Text(if (advanced) "Hide manual path" else "Manual path · Advanced") }
             if (advanced) {
                 OutlinedTextField(
-                    value = draft.destination?.stagedDirectoryPath.orEmpty(),
+                    value = draft.destination?.takeIf { it.providerDestination == null }?.stagedDirectoryPath.orEmpty(),
                     onValueChange = { path ->
                         onEvent(
                             BkxHomeEvent.UpdateBackupDraft(
@@ -669,8 +674,9 @@ private fun BackupOptionsSection(
             }
             BkxSettingSwitch(
                 title = "Verify after backup",
-                summary = if (draft.engine == BackupEngineKind.Restic) "Verify the new Restic snapshot before reporting success." else "Check the completed archive before reporting success.",
-                checked = draft.verification.verifyAfterCreate,
+                summary = if (draft.destination?.providerDestination != null) "Required: verify the archive and reopen the published provider copy." else if (draft.engine == BackupEngineKind.Restic) "Verify the new Restic snapshot before reporting success." else "Check the completed archive before reporting success.",
+                checked = draft.verification.verifyAfterCreate || draft.destination?.providerDestination != null,
+                enabled = draft.destination?.providerDestination == null,
                 onCheckedChange = { enabled -> onEvent(BkxHomeEvent.UpdateBackupDraft(draft.copy(verification = draft.verification.copy(verifyAfterCreate = enabled)))) },
             )
             BkxSettingSwitch(
@@ -682,9 +688,9 @@ private fun BackupOptionsSection(
             if (draft.engine == BackupEngineKind.Bakery) {
             BkxSettingSwitch(
                 title = "Split large backups",
-                summary = if (splitSupported) "Create 1 GB parts for constrained filesystems." else "This BKX engine does not support split archives.",
+                summary = if (draft.destination?.providerDestination != null) "SAF archive destinations require an unsplit archive until multipart provider restore is supported." else if (splitSupported) "Create 1 GB parts for constrained filesystems." else "This BKX engine does not support split archives.",
                 checked = draft.split.enabled,
-                enabled = splitSupported,
+                enabled = splitSupported && draft.destination?.providerDestination == null,
                 onCheckedChange = { enabled ->
                     onEvent(BkxHomeEvent.UpdateBackupDraft(draft.copy(split = if (enabled) BackupSplitPolicy(true, 1024L * 1024L * 1024L) else BackupSplitPolicy())))
                 },
@@ -710,7 +716,7 @@ private fun BackupReviewSection(
     val startGate = state.actionGate(BkxProductAction.StartBackup)
     BkxSectionHeader("Review")
     BkxSurfaceCard {
-        BkxKeyValue("Source", draft.source?.label ?: "Not selected")
+        BkxKeyValue("Sources", draft.sources.joinToString { it.label }.ifBlank { "Not selected" })
         BkxKeyValue("Engine", when (draft.engine) { BackupEngineKind.Restic -> "Restic snapshot"; BackupEngineKind.Chrootctl -> "chrootctl native export"; else -> "BKX archive" })
         BkxKeyValue("Destination", if (draft.engine == BackupEngineKind.Restic) state.repositories.items.firstOrNull { it.repositoryId == draft.repositoryId }?.name ?: "No repository selected" else draft.destination?.label ?: "Not selected")
         if (draft.engine == BackupEngineKind.Bakery) BkxKeyValue("Compression", draft.compression.displayLabel())
@@ -722,11 +728,11 @@ private fun BackupReviewSection(
             if (draft.destination?.stagedDirectoryPath?.startsWith("rclone://", ignoreCase = true) == true) {
                 BkxKeyValue("Destination storage", "Managed by Google Drive")
             } else {
-                BkxKeyValue("Free at destination", formatBytes(destinationFreeBytes))
+                BkxKeyValue(if (draft.destination?.providerDestination != null) "Free in temporary storage" else "Free at destination", formatBytes(destinationFreeBytes))
             }
             if (preview.bytesTotal != null && destinationFreeBytes != null && draft.destination?.stagedDirectoryPath?.startsWith("rclone://", ignoreCase = true) != true) {
                 val enough = destinationFreeBytes > preview.bytesTotal
-                BkxStatusPill(if (enough) "SPACE AVAILABLE" else "LOW SPACE", if (enough) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
+                BkxStatusPill(if (draft.destination?.providerDestination != null) { if (enough) "STAGING SPACE" else "LOW STAGING SPACE" } else if (enough) "SPACE AVAILABLE" else "LOW SPACE", if (enough) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
             }
             preview.warnings.forEach { Text(it.message, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         }

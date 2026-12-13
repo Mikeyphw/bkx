@@ -30,6 +30,7 @@ class RootAwareGateway(
     private val localGateway: EmbeddedRuntimeGateway,
     private val rootClient: RootBkxServiceClient,
     private val modeProvider: () -> RootAccessMode = { RootAccessMode.Preferred },
+    private val appProviderStagingRoot: String? = null,
 ) : EmbeddedRuntimeGateway {
     private val requestRoutes = ConcurrentHashMap<String, RootExecutionRoute>()
 
@@ -43,6 +44,7 @@ class RootAwareGateway(
         val parsed = parseRequest(requestJson)
         val selectedRoute = route(parsed.request)
         if (selectedRoute == RootExecutionRoute.Blocked) throw RootAccessRequiredException()
+        check(!parsed.safStageOnly || selectedRoute == RootExecutionRoute.Local) { "SAF output staging requires the app-owned local engine route; privileged output publication is not available yet." }
         requestRoutes[parsed.requestId] = selectedRoute
         return try {
             when (selectedRoute) {
@@ -76,7 +78,8 @@ class RootAwareGateway(
             ?: throw IllegalArgumentException("Embedded BKX request is missing request_id.")
         val operation = root["operation"]?.jsonPrimitive?.contentOrNull.orEmpty()
         val paths = candidatePathsFrom(root["payload"]).distinct()
-        return ParsedRootRequest(requestId, RootExecutionRequest(operation = operation, candidatePaths = paths))
+        val safStageOnly = (root["payload"] as? JsonObject)?.get("saf_stage_only")?.jsonPrimitive?.contentOrNull == "true"
+        return ParsedRootRequest(requestId, RootExecutionRequest(operation = operation, candidatePaths = paths, appProviderStagingRoot = appProviderStagingRoot), safStageOnly)
     }
 
     private fun candidatePathsFrom(element: JsonElement?): List<String> = when (element) {
@@ -109,9 +112,9 @@ class RootAwareGateway(
         request = request,
     )
 
-    private data class ParsedRootRequest(val requestId: String, val request: RootExecutionRequest)
+    private data class ParsedRootRequest(val requestId: String, val request: RootExecutionRequest, val safStageOnly: Boolean)
 
     private companion object {
-        val PATH_KEYS = setOf("path", "staged_path", "staged_directory_path", "destination_path", "archive", "location", "repository")
+        val PATH_KEYS = setOf("path", "staged_path", "staged_directory_path", "destination_path", "archive", "location", "repository", "sources")
     }
 }

@@ -201,9 +201,15 @@ object StorageCapabilityDiscovery {
     ): StorageCapabilityReport {
         require(endpoint is StorageEndpoint.SafDocument || endpoint is StorageEndpoint.SafTree)
         val values = mutableMapOf<StorageCapability, CapabilityAssessment>()
-        val reason = if (writeGrant == false) "No current provider write grant."
-        else "SAF destination publication is not implemented in this storage milestone."
-        writeOperations.forEach { values[it] = unavailable(reason) }
+        if (endpoint !is StorageEndpoint.SafTree || readGrant != true || writeGrant != true) {
+            val reason = "A provider destination requires a tree and current read/write grants."
+            writeOperations.forEach { values[it] = unavailable(reason) }
+        } else {
+            values[StorageCapability.Write] = unknown("Provider creation and write access must be verified during publication.")
+            values[StorageCapability.Rename] = unknown("Provider rename support must be observed on a newly created folder.")
+            values[StorageCapability.Delete] = unknown("Provider cleanup support must be observed on the transaction folder.")
+            values[StorageCapability.AtomicPublication] = unavailable("DocumentsProvider does not guarantee atomic rename semantics.")
+        }
         if (readGrant == false) {
             values[StorageCapability.Read] = unavailable("No current provider read grant.")
             values[StorageCapability.Metadata] = unavailable("No current provider read grant.")

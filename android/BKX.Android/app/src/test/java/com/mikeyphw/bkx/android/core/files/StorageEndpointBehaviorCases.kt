@@ -87,7 +87,7 @@ object StorageEndpointBehaviorCases {
         check(denied[StorageCapability.Write].reason.contains("grant"))
         val granted = StorageCapabilityDiscovery.saf(tree, true, writeGrant = true)
         check(granted[StorageCapability.Read].state == CapabilityState.Unknown)
-        check(granted[StorageCapability.Write].state == CapabilityState.Unavailable)
+        check(granted[StorageCapability.Write].state == CapabilityState.Unknown)
         val staged = StorageCapabilityDiscovery.saf(tree, null, stagedReadObserved = true)
         check(staged[StorageCapability.Read].state == CapabilityState.Available && staged[StorageCapability.List].state == CapabilityState.Available)
         check(StorageCapabilityDiscovery.saf(doc, true, true)[StorageCapability.List].state == CapabilityState.Unavailable)

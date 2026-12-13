@@ -1,6 +1,7 @@
 package com.mikeyphw.bkx.android.core.backup
 
 import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
@@ -64,6 +65,35 @@ class BackupPlanningContractTest {
         assertEquals("backup.create", create.operation)
         assertEquals("req-plan", create.payload["plan_request_id"]?.jsonPrimitive?.content)
         assertEquals("token-1", create.payload["plan_token"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun mixedSourcesUseOnlyPluralWireContractAndInvalidatePriorPreview() {
+        val added = BackupSourceSelection("native", "Native document", "/storage/emulated/0/report.txt")
+        val mixed = draft.addSources(listOf(added))
+        val payload = BackupRequestBuilder().buildPlanRequest("req-mixed", mixed).payload
+        assertFalse(payload.containsKey("source"))
+        assertEquals(mixed.filesystemSources, payload.getValue("sources").jsonArray.map { it.jsonObject.getValue("staged_path").jsonPrimitive.content })
+        assertTrue(BackupRequestBuilder().buildPlanRequest("req-single", draft).payload.containsKey("source"))
+        assertFalse(BackupRequestBuilder().buildPlanRequest("req-single", draft).payload.containsKey("sources"))
+        val preview = BackupPlanPreview("req-single", "token", draft.fingerprint())
+        assertTrue(runCatching { BackupRequestBuilder().buildCreateRequest("req-create", mixed, preview) }.isFailure)
+    }
+
+    @Test fun safOutputIsBoundToStageAndAlwaysVerified() {
+        val uri = "content://documents/tree/USB%3A"
+        val grant = com.mikeyphw.bkx.android.core.files.PersistedUriGrantRecord(uri, com.mikeyphw.bkx.android.core.files.UserSelectionKind.Tree, true, true, com.mikeyphw.bkx.android.core.files.UriGrantState.Active, 1L)
+        val id = "export-" + "a".repeat(32)
+        val stage = "/private/$id"
+        val selected = com.mikeyphw.bkx.android.core.files.ProviderDestinationSelection(uri, "USB", grant, id, stage)
+        val saf = draft.copy(destination = BackupDestinationSelection(id, "USB", stage, selected), split = BackupSplitPolicy(), verification = BackupVerificationPolicy(verifyAfterCreate = false))
+        val payload = BackupRequestBuilder().buildPlanRequest("req-saf", saf).payload
+        assertTrue(payload.getValue("saf_stage_only").jsonPrimitive.boolean)
+        assertEquals(stage, payload.getValue("destination").jsonObject.getValue("staged_directory_path").jsonPrimitive.content)
+        assertTrue(payload.getValue("archive").jsonObject.getValue("verification").jsonObject.getValue("verify_after_create").jsonPrimitive.boolean)
+        assertFalse(payload.toString().contains(uri))
+        assertTrue(saf.copy(split = draft.split).validationIssues().contains(BackupPlanIssue.ProviderDestinationSplitUnsupported))
+        assertFalse(BackupRequestBuilder().buildPlanRequest("req-native", draft).payload.containsKey("saf_stage_only"))
     }
 
     @Test(expected = IllegalArgumentException::class)

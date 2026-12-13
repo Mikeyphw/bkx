@@ -2,8 +2,14 @@ package com.mikeyphw.bkx.android.core.backup
 
 import com.mikeyphw.bkx.android.core.files.AndroidPathPolicy
 import com.mikeyphw.bkx.android.core.files.StorageEndpoint
+import com.mikeyphw.bkx.android.core.files.ProviderDestinationSelection
+import com.mikeyphw.bkx.android.core.files.ProviderStagedItem
+import com.mikeyphw.bkx.android.core.files.UserSelectionKind
+import com.mikeyphw.bkx.android.core.files.PersistedUriGrantRecord
 
 import com.mikeyphw.bkx.android.core.files.ContentUriPathPolicy
+
+const val MAX_BACKUP_SOURCES = 128
 
 private const val MIN_SPLIT_SIZE_BYTES = 1024L * 1024L
 
@@ -16,6 +22,10 @@ data class BackupSourceSelection(
     val originalUri: String? = null,
     val kind: BackupSourceKind = BackupSourceKind.Filesystem,
     val chrootName: String? = null,
+    val providerKind: UserSelectionKind? = null,
+    val providerGrant: PersistedUriGrantRecord? = null,
+    val stagingLeaseId: String? = null,
+    val stagingExpiresAt: Long? = null,
 ) {
     init {
         require(sourceId.isNotBlank()) { "Backup source id must not be blank." }
@@ -25,10 +35,14 @@ data class BackupSourceSelection(
                 require(!stagedPath.isNullOrBlank()) { "Filesystem backup source staged path must not be blank." }
                 require(chrootName == null) { "Filesystem backup source must not carry a chroot name." }
                 ContentUriPathPolicy.requireNotContentUriPath(requireNotNull(stagedPath))
+                require(providerGrant == null || (providerGrant.uri == originalUri && providerGrant.kind == providerKind && providerGrant.read))
+                require((stagingLeaseId == null) == (stagingExpiresAt == null))
+                require(stagingLeaseId == null || (originalUri != null && providerKind != null && stagingLeaseId.isNotBlank() && requireNotNull(stagingExpiresAt) > 0))
+                require(originalUri != null || (providerKind == null && providerGrant == null))
             }
             BackupSourceKind.Chroot -> {
                 require(stagedPath == null) { "Chroot backup source must not masquerade as a filesystem path." }
-                require(originalUri == null) { "Chroot backup source must not carry a provider URI." }
+                require(originalUri == null && providerKind == null && providerGrant == null && stagingLeaseId == null) { "Chroot backup source must not carry a provider URI or staging lease." }
                 require(!chrootName.isNullOrBlank()) { "Chroot backup source requires a chroot name." }
                 require(sourceId == "chroot:$chrootName") { "Chroot backup source id must be derived from its chroot name." }
             }
@@ -39,11 +53,19 @@ data class BackupSourceSelection(
 
     /** The user-selected origin and the engine-visible staging path are distinct. */
     val storageEndpoint: StorageEndpoint? get() = originalUri?.let {
-        runCatching { StorageEndpoint.SafTree(it) }.getOrNull()
+        runCatching { if (providerKind == UserSelectionKind.Document) StorageEndpoint.SafDocument(it) else StorageEndpoint.SafTree(it) }.getOrNull()
     } ?: if (originalUri == null) engineEndpoint else null
     val engineEndpoint: StorageEndpoint? get() = filesystemPath?.let(AndroidPathPolicy::storageEndpoint)
 
+    val identity: String get() = originalUri?.let { "provider:$it" } ?: filesystemPath?.let { "path:${AndroidPathPolicy.canonicalize(it)}" } ?: sourceId
+
     companion object {
+        fun provider(item: ProviderStagedItem): BackupSourceSelection = BackupSourceSelection(
+            sourceId = "provider:${item.leaseId}", label = item.displayName, stagedPath = item.stagedPath,
+            originalUri = item.sourceUri, providerKind = item.kind, providerGrant = item.grant,
+            stagingLeaseId = item.leaseId, stagingExpiresAt = item.leaseExpiresAtEpochMillis,
+        )
+
         fun chroot(name: String, label: String = name): BackupSourceSelection = BackupSourceSelection(
             sourceId = "chroot:$name",
             label = label,
@@ -57,13 +79,15 @@ data class BackupDestinationSelection(
     val destinationId: String,
     val label: String,
     val stagedDirectoryPath: String,
+    val providerDestination: ProviderDestinationSelection? = null,
 ) {
-    val storageEndpoint: StorageEndpoint? get() = AndroidPathPolicy.storageEndpoint(stagedDirectoryPath)
+    val storageEndpoint: StorageEndpoint? get() = providerDestination?.endpoint ?: AndroidPathPolicy.storageEndpoint(stagedDirectoryPath)
     init {
         require(destinationId.isNotBlank()) { "Backup destination id must not be blank." }
         require(label.isNotBlank()) { "Backup destination label must not be blank." }
         require(stagedDirectoryPath.isNotBlank()) { "Backup destination path must not be blank." }
         ContentUriPathPolicy.requireNotContentUriPath(stagedDirectoryPath)
+        require(providerDestination == null || (providerDestination.stagingDirectory == stagedDirectoryPath && providerDestination.leaseId == destinationId))
     }
 }
 
@@ -122,16 +146,37 @@ data class BackupPlanDraft(
     val compression: BackupCompression = BackupCompression.Gzip,
     val split: BackupSplitPolicy = BackupSplitPolicy(),
     val verification: BackupVerificationPolicy = BackupVerificationPolicy(),
+    val additionalSources: List<BackupSourceSelection> = emptyList(),
 ) {
+    val sources: List<BackupSourceSelection> get() = listOfNotNull(source) + additionalSources
+    val filesystemSources: List<String> get() = sources.mapNotNull { it.filesystemPath }
+
+    fun addSources(items: List<BackupSourceSelection>): BackupPlanDraft {
+        require(items.isNotEmpty() && items.all { it.kind == BackupSourceKind.Filesystem })
+        val combined = sources.filter { it.kind == BackupSourceKind.Filesystem } + items
+        require(combined.size <= MAX_BACKUP_SOURCES) { "Choose no more than $MAX_BACKUP_SOURCES sources." }
+        require(combined.distinctBy { it.identity }.size == combined.size) { "A source was already selected." }
+        return copy(source = combined.first(), additionalSources = combined.drop(1))
+    }
+
+    fun removeSource(identity: String): BackupPlanDraft {
+        val remaining = sources.filterNot { it.identity == identity }
+        return copy(source = remaining.firstOrNull(), additionalSources = remaining.drop(1))
+    }
+
     fun validationIssues(): List<BackupPlanIssue> = buildList {
         if (source == null) add(BackupPlanIssue.MissingSource)
+        if (sources.size > MAX_BACKUP_SOURCES || sources.distinctBy { it.identity }.size != sources.size ||
+            (sources.size > 1 && sources.any { it.kind == BackupSourceKind.Chroot })) add(BackupPlanIssue.InvalidSourceSet)
         if (engine == BackupEngineKind.Bakery && destination == null) add(BackupPlanIssue.MissingDestination)
         if (engine == BackupEngineKind.Restic && repositoryId.isNullOrBlank()) add(BackupPlanIssue.MissingRepository)
         if (source?.kind == BackupSourceKind.Chroot && engine != BackupEngineKind.Chrootctl) add(BackupPlanIssue.ChrootRequiresNativeExport)
         if (engine == BackupEngineKind.Chrootctl && source?.kind != BackupSourceKind.Chroot) add(BackupPlanIssue.ChrootctlRequiresChrootSource)
         if (engine == BackupEngineKind.Chrootctl && destination == null) add(BackupPlanIssue.MissingDestination)
-        if (engine == BackupEngineKind.Bakery && source?.kind == BackupSourceKind.Filesystem && destination != null && source.stagedPath == destination.stagedDirectoryPath) add(BackupPlanIssue.SourceEqualsDestination)
+        if (engine == BackupEngineKind.Bakery && destination != null && filesystemSources.any { AndroidPathPolicy.canonicalize(it) == AndroidPathPolicy.canonicalize(destination.stagedDirectoryPath) }) add(BackupPlanIssue.SourceEqualsDestination)
         if (engine == BackupEngineKind.Bakery && archiveName.isNotBlank() && normalizedArchiveName() == null) add(BackupPlanIssue.InvalidArchiveName)
+        if (destination?.providerDestination != null && engine != BackupEngineKind.Bakery) add(BackupPlanIssue.ProviderDestinationRequiresBakery)
+        if (destination?.providerDestination != null && split.enabled) add(BackupPlanIssue.ProviderDestinationSplitUnsupported)
         if (filters.followSymlinks) add(BackupPlanIssue.FollowSymlinksUnsupported)
     }
 
@@ -147,8 +192,15 @@ data class BackupPlanDraft(
         source?.kind?.name.orEmpty(),
         source?.stagedPath.orEmpty(),
         source?.chrootName.orEmpty(),
+        // Length-prefix every field: URI, source order, grant and lease changes invalidate a preview.
+        sources.joinToString("") { item ->
+            listOf(item.sourceId, item.label, item.kind.name, item.filesystemPath.orEmpty(), item.chrootName.orEmpty(),
+                item.originalUri.orEmpty(), item.providerKind?.name.orEmpty(), item.providerGrant?.state?.name.orEmpty(),
+                item.stagingLeaseId.orEmpty(), item.stagingExpiresAt?.toString().orEmpty()).joinToString("") { "${it.length}:$it" }
+        },
         destination?.destinationId.orEmpty(),
         destination?.stagedDirectoryPath.orEmpty(),
+        destination?.providerDestination?.uri?.let { "${it.length}:$it" }.orEmpty(),
         normalizedArchiveName() ?: archiveName.trim(),
         filters.includePatterns.joinToString("\u001f"),
         filters.excludePatterns.joinToString("\u001f"),
@@ -220,6 +272,11 @@ sealed interface BackupPlanIssue {
     val code: String
     val message: String
 
+    data object InvalidSourceSet : BackupPlanIssue {
+        override val code = "invalid_source_set"
+        override val message = "Select distinct filesystem sources, or one chroot, up to $MAX_BACKUP_SOURCES sources."
+    }
+
     data object MissingSource : BackupPlanIssue {
         override val code: String = "missing_source"
         override val message: String = "Choose a backup source before planning."
@@ -238,6 +295,16 @@ sealed interface BackupPlanIssue {
     data object MissingRepository : BackupPlanIssue {
         override val code = "missing_repository"
         override val message = "Choose a Restic repository before planning."
+    }
+
+    data object ProviderDestinationRequiresBakery : BackupPlanIssue {
+        override val code = "provider_destination_requires_bakery"
+        override val message = "Android provider destinations currently support Bakery archive backups only."
+    }
+
+    data object ProviderDestinationSplitUnsupported : BackupPlanIssue {
+        override val code = "provider_destination_split_unsupported"
+        override val message = "Choose an unsplit archive for Android provider destinations. Provider multipart restore is not yet supported."
     }
 
     data object MissingDestination : BackupPlanIssue {

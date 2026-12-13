@@ -2,22 +2,36 @@ package com.mikeyphw.bkx.android.files
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Process
+import com.mikeyphw.bkx.android.core.files.MAX_PROVIDER_STAGED_BYTES
+import com.mikeyphw.bkx.android.core.files.PROVIDER_LEASE_MARKER
+import com.mikeyphw.bkx.android.core.files.ProviderStreamCopy
+import com.mikeyphw.bkx.android.core.files.copyBoundedProviderStream
+import com.mikeyphw.bkx.android.core.files.providerLeaseDirectory
+import com.mikeyphw.bkx.android.core.files.validProviderLease
+import com.mikeyphw.bkx.android.core.files.ProviderReadSelection
+import com.mikeyphw.bkx.android.core.files.PersistedUriGrantRecord
+import com.mikeyphw.bkx.android.core.files.SafGrantRequest
+import com.mikeyphw.bkx.android.core.files.UriGrantState
 import android.net.Uri
 import android.os.StatFs
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import com.mikeyphw.bkx.android.core.files.isProviderTreeRoot
 import androidx.core.net.toUri
-import com.mikeyphw.bkx.android.core.files.CONTENT_URI_PREFIX
 import com.mikeyphw.bkx.android.core.files.ContentUriPathPolicy
 import com.mikeyphw.bkx.android.core.files.ProviderStagedItem
 import com.mikeyphw.bkx.android.core.files.ProviderStagingPort
 import com.mikeyphw.bkx.android.core.files.UserSelectionKind
 import java.io.File
 import java.io.FileOutputStream
-import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
+import kotlin.coroutines.coroutineContext
 
 /**
  * Streams content:// resources into app-private cache paths for the exceptional
@@ -31,16 +45,66 @@ class AndroidProviderStagingManager(
     private val resolver = appContext.contentResolver
     private val stagingRoot = File(appContext.cacheDir, "bkx/provider-staging")
     private val activeLeaseIds = ConcurrentHashMap.newKeySet<String>()
+    private val safAccess = AndroidSafFileAccessAdapter(appContext)
 
-    override suspend fun stageDocument(uri: String): ProviderStagedItem = withContext(Dispatchers.IO) {
+    override fun hasPersistedReadGrant(uri: String): Boolean = runCatching {
+        resolver.persistedUriPermissions.any { it.uri.toString() == uri && it.isReadPermission }
+    }.getOrDefault(false)
+
+    private fun actualReadGrant(uri: String, kind: UserSelectionKind): PersistedUriGrantRecord? =
+        resolver.persistedUriPermissions.firstOrNull { it.uri.toString() == uri && it.isReadPermission }?.let {
+            PersistedUriGrantRecord(uri, kind, read = true, write = false, state = UriGrantState.Active, persistedAtEpochMillis = it.persistedTime)
+        }
+
+    override fun prepareReadSelection(selection: ProviderReadSelection): PersistedUriGrantRecord? {
+        val parsed = requireContentUri(selection.uri)
+        require(isProviderTreeRoot(selection.uri) == (selection.kind == UserSelectionKind.Tree)) { "Provider kind does not match selected URI." }
+        actualReadGrant(selection.uri, selection.kind)?.let { return it }
+        check(appContext.checkUriPermission(parsed, Process.myPid(), Process.myUid(), Intent.FLAG_GRANT_READ_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED) {
+            "Android read permission was not granted. Pick the content again."
+        }
+        // A provider may permit only a transient grant. Keep that distinction visible.
+        if (selection.persistable) {
+            try {
+                safAccess.persistGrant(SafGrantRequest(selection.uri, selection.kind, read = true, write = false, persistedAtEpochMillis = System.currentTimeMillis()))
+            } catch (_: SecurityException) {
+                return null
+            }
+        }
+        return actualReadGrant(selection.uri, selection.kind)
+    }
+
+    override fun validateStagedSource(leaseId: String, path: String, expiresAt: Long): Boolean =
+        validProviderLease(stagingRoot, leaseId, path, expiresAt, System.currentTimeMillis())
+
+    // Retain the lease identity outside withContext: prompt cancellation during dispatcher
+    // return must not leak the staging directory after a successful copy.
+    private suspend fun stage(block: suspend (onLease: (StagingLease) -> Unit) -> ProviderStagedItem): ProviderStagedItem {
+        var lease: StagingLease? = null
+        try {
+            return withContext(Dispatchers.IO) { block { lease = it } }
+        } catch (error: Throwable) {
+            withContext(NonCancellable + Dispatchers.IO) {
+                lease?.let { if (!releaseStagingLease(it.id)) error.addSuppressed(IllegalStateException("Could not release staging lease")) }
+            }
+            throw error
+        }
+    }
+
+    override suspend fun stageDocument(uri: String, maxBytes: Long): ProviderStagedItem = stage { onLease ->
+        require(maxBytes in 0..MAX_PROVIDER_STAGED_BYTES)
         val parsed = requireContentUri(uri)
-        persistReadGrant(parsed)
+        require(!isProviderTreeRoot(uri)) { "Choose a document, not a tree." }
+        val grant = prepareReadSelection(ProviderReadSelection(uri, UserSelectionKind.Document))
+        check(resolver.getType(parsed) != DocumentsContract.Document.MIME_TYPE_DIR) { "Choose a file, not a directory document." }
         val name = queryDisplayName(parsed).safeName("provider-file")
         val expectedSize = querySize(parsed)
-        reserveCapacity(expectedSize ?: MIN_UNKNOWN_STREAM_RESERVE_BYTES)
-        val lease = newRequestDirectory()
+        check(expectedSize == null || expectedSize <= maxBytes) { "Provider selection exceeds the remaining batch budget." }
+        reserveCapacity(expectedSize ?: minOf(maxBytes, MIN_UNKNOWN_STREAM_RESERVE_BYTES))
+        val lease = newRequestDirectory().also(onLease)
         val target = File(lease.directory, name)
-        val copy = runCatching { copyDocument(parsed, target) }.getOrElse { error -> releaseStagingLease(lease.id); throw error }
+        val copy = copyDocument(parsed, target, maxBytes)
+        check(expectedSize == null || expectedSize == copy.bytes) { "Provider document size changed during staging." }
         ProviderStagedItem(
             sourceUri = uri,
             displayName = name,
@@ -51,20 +115,24 @@ class AndroidProviderStagingManager(
             sha256 = copy.sha256,
             leaseId = lease.id,
             leaseExpiresAtEpochMillis = lease.expiresAtEpochMillis,
+            grant = grant,
         )
     }
 
-    override suspend fun stageTree(uri: String): ProviderStagedItem = withContext(Dispatchers.IO) {
+    override suspend fun stageTree(uri: String, maxBytes: Long): ProviderStagedItem = stage { onLease ->
+        require(maxBytes in 0..MAX_PROVIDER_STAGED_BYTES)
         val treeUri = requireContentUri(uri)
-        persistReadGrant(treeUri)
-        reserveCapacity(MIN_UNKNOWN_TREE_RESERVE_BYTES)
+        require(isProviderTreeRoot(uri)) { "Choose a provider tree." }
+        val grant = prepareReadSelection(ProviderReadSelection(uri, UserSelectionKind.Tree))
+        reserveCapacity(minOf(maxBytes, MIN_UNKNOWN_TREE_RESERVE_BYTES))
         val treeId = DocumentsContract.getTreeDocumentId(treeUri)
         val rootDocument = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeId)
+        check(resolver.getType(rootDocument) == DocumentsContract.Document.MIME_TYPE_DIR) { "Provider tree root is not a directory." }
         val rootName = queryDisplayName(rootDocument).safeName("provider-folder")
-        val lease = newRequestDirectory()
+        val lease = newRequestDirectory().also(onLease)
         val targetRoot = File(lease.directory, rootName).also { check(it.mkdirs()) { "Could not create provider staging folder." } }
         val totals = CopyTotals()
-        runCatching { copyTree(treeUri, treeId, targetRoot, totals, depth = 0) }.getOrElse { error -> releaseStagingLease(lease.id); throw error }
+        copyTree(treeUri, treeId, targetRoot, totals, maxBytes, depth = 0)
         ProviderStagedItem(
             sourceUri = uri,
             displayName = rootName,
@@ -75,25 +143,28 @@ class AndroidProviderStagingManager(
             sha256 = null,
             leaseId = lease.id,
             leaseExpiresAtEpochMillis = lease.expiresAtEpochMillis,
+            grant = grant,
         )
     }
 
     override fun releaseStagingLease(leaseId: String): Boolean {
         val id = leaseId.trim()
-        if (!LEASE_ID_PATTERN.matches(id)) return false
+        val dir = providerLeaseDirectory(stagingRoot, id) ?: return false
         activeLeaseIds.remove(id)
-        val dir = File(stagingRoot, id)
-        File(dir, ACTIVE_LEASE_MARKER).delete()
+        File(dir, PROVIDER_LEASE_MARKER).delete()
         return dir.deleteRecursively()
     }
 
     override fun isStagingLeaseActive(leaseId: String): Boolean {
         val id = leaseId.trim()
-        return id.isNotBlank() && (id in activeLeaseIds || File(File(stagingRoot, id), ACTIVE_LEASE_MARKER).exists())
+        val dir = providerLeaseDirectory(stagingRoot, id) ?: return false
+        return runCatching { File(dir, PROVIDER_LEASE_MARKER).readText().toLong() > System.currentTimeMillis() }.getOrDefault(false)
     }
 
-    private fun copyTree(treeUri: Uri, documentId: String, destination: File, totals: CopyTotals, depth: Int) {
+    private suspend fun copyTree(treeUri: Uri, documentId: String, destination: File, totals: CopyTotals, maxBytes: Long, depth: Int) {
+        coroutineContext.ensureActive()
         check(depth <= MAX_TREE_DEPTH) { "Provider tree exceeds the BKX staging depth limit." }
+        check(totals.visitedDirectories.add(documentId)) { "Provider tree contains a repeated directory identity." }
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, documentId)
         resolver.query(
             childrenUri,
@@ -106,56 +177,53 @@ class AndroidProviderStagingManager(
             null,
             null,
         ).use { cursor ->
-            if (cursor == null) return
+            checkNotNull(cursor) { "Provider did not return a directory listing." }
             val idIndex = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
             val nameIndex = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
             val mimeIndex = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
             while (cursor.moveToNext()) {
+                coroutineContext.ensureActive()
                 check(totals.entries < MAX_TREE_ENTRIES) { "Provider tree exceeds the BKX staging entry limit." }
                 totals.entries += 1
-                val childId = cursor.getString(idIndex)
+                val childId = requireNotNull(cursor.getString(idIndex)) { "Provider child has no identity." }
                 val childName = cursor.getString(nameIndex).safeName("item-${totals.entries}")
-                val mime = cursor.getString(mimeIndex)
+                val mime = requireNotNull(cursor.getString(mimeIndex)) { "Provider child has no MIME type." }
                 val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
                 val childTarget = File(destination, childName)
                 check(childTarget.canonicalPath.startsWith(destination.canonicalPath + File.separator)) {
                     "Provider child escaped the staging directory."
                 }
+                check(!childTarget.exists()) { "Provider names collide after safe-name normalization." }
                 if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
                     check(childTarget.mkdir()) { "Could not create provider staging directory $childName." }
-                    copyTree(treeUri, childId, childTarget, totals, depth + 1)
+                    copyTree(treeUri, childId, childTarget, totals, maxBytes, depth + 1)
                 } else {
-                    val copied = copyDocument(childUri, childTarget)
+                    val expected = querySize(childUri)
+                    val remaining = maxBytes - totals.bytes
+                    check(expected == null || expected <= remaining) { "Provider tree exceeds the staging size limit." }
+                    val copied = copyDocument(childUri, childTarget, remaining)
+                    check(expected == null || expected == copied.bytes) { "Provider child size changed during staging." }
                     totals.files += 1
                     totals.bytes += copied.bytes
-                    check(totals.bytes <= MAX_STAGED_BYTES) { "Provider tree exceeds the staging size limit." }
+                    check(totals.bytes <= maxBytes) { "Provider tree exceeds the staging size limit." }
                 }
             }
         }
     }
 
-    private fun copyDocument(uri: Uri, target: File): CopyResult {
-        target.parentFile?.mkdirs()
-        val digest = MessageDigest.getInstance("SHA-256")
-        var bytes = 0L
-        val input = resolver.openInputStream(uri) ?: error("Provider did not expose a readable stream for $uri")
-        input.use { source ->
+    private suspend fun copyDocument(uri: Uri, target: File, maxBytes: Long): ProviderStreamCopy {
+        check(target.parentFile?.isDirectory == true && target.createNewFile()) { "Could not exclusively create staged file." }
+        val context = coroutineContext
+        val input = resolver.openInputStream(uri) ?: error("Provider did not expose a readable stream.")
+        return input.use { source ->
             FileOutputStream(target).use { output ->
-                val buffer = ByteArray(COPY_BUFFER_BYTES)
-                while (true) {
-                    val count = source.read(buffer)
-                    if (count < 0) break
-                    if (count == 0) continue
-                    output.write(buffer, 0, count)
-                    digest.update(buffer, 0, count)
-                    bytes += count
-                    check(bytes <= MAX_STAGED_BYTES) { "Provider document exceeds the staging size limit." }
-                    checkStagingCapacity()
-                }
+                val copied = copyBoundedProviderStream(source, output, maxBytes, checkpoint = { context.ensureActive() }, beforeWrite = { count ->
+                    checkStagingCapacity(count.toLong())
+                })
                 output.fd.sync()
+                copied
             }
         }
-        return CopyResult(bytes, digest.digest().joinToString("") { "%02x".format(it) })
     }
 
     private fun queryDisplayName(uri: Uri): String? = resolver.query(
@@ -184,21 +252,20 @@ class AndroidProviderStagingManager(
         } else null
     }
 
-    private fun persistReadGrant(uri: Uri) {
-        runCatching {
-            resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-    }
-
     private fun newRequestDirectory(): StagingLease {
         stagingRoot.mkdirs()
         pruneOldStaging()
-        val id = "item-${System.currentTimeMillis()}-${System.nanoTime().toString(16)}"
+        val id = "item-${System.currentTimeMillis()}-${java.util.UUID.randomUUID().toString().replace("-", "")}"
         val expiresAt = System.currentTimeMillis() + STAGING_MAX_AGE_MS
         val dir = File(stagingRoot, id).also {
             check(it.mkdirs()) { "Could not create provider staging directory." }
         }
-        File(dir, ACTIVE_LEASE_MARKER).writeText(expiresAt.toString())
+        try {
+            File(dir, PROVIDER_LEASE_MARKER).writeText(expiresAt.toString())
+        } catch (error: Throwable) {
+            if (!dir.deleteRecursively()) error.addSuppressed(IllegalStateException("Could not remove incomplete staging lease"))
+            throw error
+        }
         activeLeaseIds += id
         return StagingLease(id, dir, expiresAt)
     }
@@ -207,14 +274,14 @@ class AndroidProviderStagingManager(
         val cutoff = System.currentTimeMillis() - STAGING_MAX_AGE_MS
         stagingRoot.listFiles().orEmpty()
             .filter { file ->
-                file.lastModified() in 1 until cutoff &&
-                    File(file, ACTIVE_LEASE_MARKER).lastModified().let { markerTime -> markerTime == 0L || markerTime < cutoff }
+                providerLeaseDirectory(stagingRoot, file.name) != null && file.name !in activeLeaseIds && file.lastModified() in 1 until cutoff &&
+                    File(file, PROVIDER_LEASE_MARKER).lastModified().let { markerTime -> markerTime == 0L || markerTime < cutoff }
             }
             .forEach { it.deleteRecursively() }
     }
 
-    private fun checkStagingCapacity() {
-        check(StatFs(stagingRoot.absolutePath).availableBytes >= STAGING_HEADROOM_BYTES) {
+    private fun checkStagingCapacity(nextBytes: Long) {
+        check(StatFs(stagingRoot.absolutePath).availableBytes >= STAGING_HEADROOM_BYTES + nextBytes) {
             "Provider staging ran out of safe free space; import stopped."
         }
     }
@@ -222,6 +289,7 @@ class AndroidProviderStagingManager(
     private fun reserveCapacity(requiredBytes: Long) {
         stagingRoot.mkdirs()
         val stat = StatFs(stagingRoot.absolutePath)
+        check(requiredBytes in 0..MAX_PROVIDER_STAGED_BYTES) { "Provider selection exceeds the staging size limit." }
         val requiredWithHeadroom = requiredBytes + STAGING_HEADROOM_BYTES
         check(stat.availableBytes >= requiredWithHeadroom) {
             "Provider staging needs at least $requiredWithHeadroom bytes free, but only ${stat.availableBytes} bytes are available."
@@ -237,28 +305,23 @@ class AndroidProviderStagingManager(
         val candidate = this.orEmpty()
             .trim()
             .map { char ->
-                if (char == '/' || char == '\\' || char.code in 0..0x1F) '_' else char
+                if (char == '/' || char == '\\' || char.isISOControl()) '_' else char
             }
             .joinToString("")
             .trim('.', ' ')
         return candidate.take(MAX_NAME_CHARS).ifBlank { fallback }
     }
 
-    private data class CopyResult(val bytes: Long, val sha256: String)
-    private data class CopyTotals(var entries: Long = 0L, var files: Long = 0L, var bytes: Long = 0L)
+    private data class CopyTotals(var entries: Long = 0L, var files: Long = 0L, var bytes: Long = 0L, val visitedDirectories: MutableSet<String> = mutableSetOf())
     private data class StagingLease(val id: String, val directory: File, val expiresAtEpochMillis: Long)
 
     private companion object {
-        const val COPY_BUFFER_BYTES = 1024 * 1024
         const val MAX_TREE_DEPTH = 64
         const val MAX_TREE_ENTRIES = 100_000L
-        const val MAX_STAGED_BYTES = 8L * 1024L * 1024L * 1024L
-        val LEASE_ID_PATTERN = Regex("item-[0-9]+-[0-9a-f]+")
         const val MAX_NAME_CHARS = 180
         const val STAGING_MAX_AGE_MS = 24L * 60L * 60L * 1000L
         const val STAGING_HEADROOM_BYTES = 32L * 1024L * 1024L
         const val MIN_UNKNOWN_STREAM_RESERVE_BYTES = 64L * 1024L * 1024L
         const val MIN_UNKNOWN_TREE_RESERVE_BYTES = 512L * 1024L * 1024L
-        const val ACTIVE_LEASE_MARKER = ".bkx-active-lease"
     }
 }

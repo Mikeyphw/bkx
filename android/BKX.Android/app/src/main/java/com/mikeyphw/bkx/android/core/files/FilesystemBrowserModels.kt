@@ -15,6 +15,7 @@ enum class FilesystemSelectionTarget(
 ) {
     BackupSource(false, true, providerKind = PickerProviderKind.Tree),
     BackupDestination(true, true, allowRemote = true, destination = true),
+    BackupArchiveDestination(true, true, allowRemote = true, destination = true, providerKind = PickerProviderKind.Tree),
     Archive(false, false, allowRemote = true, providerKind = PickerProviderKind.Document),
     ChrootImportArchive(false, false, allowRemote = true),
     RestoreDestination(true, true, destination = true),
@@ -49,9 +50,9 @@ data class FilesystemBrowserEntry(
 /** An editor result belongs only to the editor instance that opened it. Never persisted as a grant. */
 data class EditorStorageSelection(val ownerKey: String, val target: FilesystemSelectionTarget, val path: String)
 
-data class StoragePickerChoice(val label: String, val endpoint: StorageEndpoint, val path: String, val unavailableReason: String?) {
+data class StoragePickerChoice(val label: String, val endpoint: StorageEndpoint, val path: String, val unavailableReason: String?, val destination: Boolean = false) {
     val enabled: Boolean get() = unavailableReason == null
-    val routeLabel: String get() = StoragePickerPolicy.routeLabel(endpoint)
+    val routeLabel: String get() = if (destination && endpoint is StorageEndpoint.SafTree) "Android SAF · staged publication" else StoragePickerPolicy.routeLabel(endpoint)
 }
 
 object StoragePickerPolicy {
@@ -100,12 +101,13 @@ object StoragePickerPolicy {
         return true
     }
 
+    fun providerKinds(target: FilesystemSelectionTarget): List<PickerProviderKind> =
+        if (target == FilesystemSelectionTarget.BackupSource) listOf(PickerProviderKind.Document, PickerProviderKind.Tree)
+        else listOfNotNull(target.providerKind)
+
     fun acceptsProvider(target: FilesystemSelectionTarget, kind: PickerProviderKind, uri: String): Boolean =
-        target.providerKind == kind && runCatching {
-            when (kind) {
-                PickerProviderKind.Document -> StorageEndpoint.SafDocument(uri)
-                PickerProviderKind.Tree -> StorageEndpoint.SafTree(uri)
-            }
+        kind in providerKinds(target) && runCatching {
+            ProviderReadSelection(uri, if (kind == PickerProviderKind.Tree) UserSelectionKind.Tree else UserSelectionKind.Document)
         }.isSuccess
 
     fun catalogChoices(target: FilesystemSelectionTarget, catalog: List<StorageCatalogEntry>, boundary: String?): List<StoragePickerChoice> =
@@ -120,10 +122,10 @@ object StoragePickerPolicy {
             if (provider != null) {
                 if (!acceptsProvider(target, provider, path)) return@mapNotNull null
             } else if (!acceptsPath(target, path, boundary)) return@mapNotNull null
-            val required = if (provider == null) StorageCapability.List else StorageCapability.Read
+            val required = if (provider == null) StorageCapability.List else if (target.destination) StorageCapability.Write else StorageCapability.Read
             val assessment = entry.capabilities[required]
             val reason = assessment.takeIf { it.state == CapabilityState.Unavailable }?.reason
-            StoragePickerChoice(entry.label, endpoint, path, reason)
+            StoragePickerChoice(entry.label, endpoint, path, reason, target.destination)
         }.distinctBy { it.endpoint }
 
     fun selectionIssue(target: FilesystemSelectionTarget, path: String, boundary: String?, catalog: List<StorageCatalogEntry>): String? {

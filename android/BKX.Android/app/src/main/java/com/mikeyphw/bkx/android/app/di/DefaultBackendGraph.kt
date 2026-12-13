@@ -27,6 +27,7 @@ import com.mikeyphw.bkx.android.app.store.SharedPreferencesSavedJobStore
 import com.mikeyphw.bkx.android.core.backend.BackendPort
 import com.mikeyphw.bkx.android.core.chrootctl.ChrootctlBridgePort
 import com.mikeyphw.bkx.android.core.chrootctl.ChrootctlReadinessPort
+import com.mikeyphw.bkx.android.core.files.ProviderDestinationPort
 import com.mikeyphw.bkx.android.core.files.ProviderStagingPort
 import com.mikeyphw.bkx.android.core.operations.OperationStateStore
 import com.mikeyphw.bkx.android.core.jobs.SavedJobStore
@@ -37,6 +38,7 @@ import com.mikeyphw.bkx.android.core.state.BkxControlPlaneRootResolver
 import com.mikeyphw.bkx.android.embedded.EmbeddedBkxBackend
 import com.mikeyphw.bkx.android.embedded.GoNativeGateway
 import com.mikeyphw.bkx.android.embedded.RootAwareGateway
+import com.mikeyphw.bkx.android.files.AndroidProviderDestinationManager
 import com.mikeyphw.bkx.android.files.AndroidProviderStagingManager
 import com.mikeyphw.bkx.android.root.ChrootctlArtifactHandoff
 import com.mikeyphw.bkx.android.root.ChrootctlImportHandoff
@@ -64,6 +66,7 @@ object DefaultBackendGraph {
     @Volatile private var savedJobStoreInstance: SavedJobStore? = null
     @Volatile private var coordinatorInstance: BkxOperationCoordinator? = null
     @Volatile private var providerStagingInstance: ProviderStagingPort? = null
+    @Volatile private var providerDestinationInstance: ProviderDestinationPort? = null
     @Volatile private var googleDriveManagerInstance: GoogleDriveAuthorizationManager? = null
     @Volatile private var automationEngineInstance: BkxAutomationEngine? = null
     @Volatile private var taskerConditionStoreInstance: BkxTaskerConditionStore? = null
@@ -92,6 +95,7 @@ object DefaultBackendGraph {
                     localGateway = local,
                     rootClient = root,
                     modeProvider = { settings.readNow().rootAccessMode },
+                    appProviderStagingRoot = java.io.File(appContext.cacheDir, "bkx/provider-staging").absolutePath,
                 ),
             ).also { backendInstance = it }
         }
@@ -170,6 +174,10 @@ object DefaultBackendGraph {
         savedJobStoreInstance ?: SharedPreferencesSavedJobStore(context.stableApplicationContext()).also { savedJobStoreInstance = it }
     }
 
+    fun providerDestination(context: Context): ProviderDestinationPort = providerDestinationInstance ?: synchronized(this) {
+        providerDestinationInstance ?: AndroidProviderDestinationManager(context.stableApplicationContext()).also { providerDestinationInstance = it }
+    }
+
     fun providerStaging(context: Context): ProviderStagingPort = providerStagingInstance ?: synchronized(this) {
         providerStagingInstance ?: AndroidProviderStagingManager(context.stableApplicationContext()).also { providerStagingInstance = it }
     }
@@ -215,6 +223,7 @@ object DefaultBackendGraph {
             operationStateStore = operationStateStore(context),
             requestBaseDirectoryPath = context.stableApplicationContext().filesDir.resolve("bkx/requests").absolutePath,
             progressPreferenceProvider = { sharedSettingsStore(context.stableApplicationContext()).readNow().progressPreference },
+            providerDestinationPort = providerDestination(context),
             taskerConditionPublisher = taskerConditionPublisher(context),
         ).also { coordinatorInstance = it }
     }

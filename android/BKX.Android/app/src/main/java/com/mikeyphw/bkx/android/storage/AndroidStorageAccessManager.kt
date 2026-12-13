@@ -1,6 +1,5 @@
 package com.mikeyphw.bkx.android.storage
 
-import android.provider.DocumentsContract
 import com.mikeyphw.bkx.android.core.files.LocalStorageObservation
 import com.mikeyphw.bkx.android.core.files.StorageCapabilityDiscovery
 import com.mikeyphw.bkx.android.core.files.StorageCatalogEntry
@@ -155,7 +154,7 @@ class AndroidStorageAccessManager(
         // URI grants are owned by Android; a grant is not proof of provider reachability.
         runCatching { appContext.contentResolver.persistedUriPermissions }.getOrDefault(emptyList()).forEach { grant ->
             val endpoint = runCatching {
-                if (DocumentsContract.isTreeUri(grant.uri)) StorageEndpoint.SafTree(grant.uri.toString())
+                if (com.mikeyphw.bkx.android.core.files.isProviderTreeRoot(grant.uri.toString())) StorageEndpoint.SafTree(grant.uri.toString())
                 else StorageEndpoint.SafDocument(grant.uri.toString())
             }.getOrNull() ?: return@forEach
             // Keep opaque provider identity distinct. Actual display names are obtained during staging.

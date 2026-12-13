@@ -52,17 +52,19 @@ class BackupRequestBuilder {
 fun BackupPlanDraft.toPlanPayload(extra: JsonObject = buildJsonObject { }): JsonObject {
     requireValid()
     require(engine != BackupEngineKind.Chrootctl) { "chrootctl backup plans must not be serialized as filesystem backup payloads." }
-    val safeSource = requireNotNull(source)
-    val safeSourcePath = requireNotNull(safeSource.filesystemPath) { "Go backup payload requires a filesystem source." }
+    val safeSources = sources.map { item -> buildJsonObject {
+        put("source_id", item.sourceId)
+        put("label", item.label)
+        put("staged_path", requireNotNull(item.filesystemPath) { "Go backup payload requires a filesystem source." })
+        item.originalUri?.let { put("original_uri", it) }
+    } }
     val safeDestination = requireNotNull(destination)
     return buildJsonObject {
         put("operation_mode", "plan_then_create")
-        putJsonObject("source") {
-            put("source_id", safeSource.sourceId)
-            put("label", safeSource.label)
-            put("staged_path", safeSourcePath)
-            safeSource.originalUri?.let { put("original_uri", it) }
-        }
+        if (safeDestination.providerDestination != null) put("saf_stage_only", true)
+        // Single-source wire compatibility; old runtimes must refuse multi-source requests, not silently truncate.
+        if (safeSources.size == 1) put("source", safeSources.single())
+        else put("sources", buildJsonArray { safeSources.forEach { add(it) } })
         putJsonObject("destination") {
             put("destination_id", safeDestination.destinationId)
             put("label", safeDestination.label)
@@ -82,7 +84,7 @@ fun BackupPlanDraft.toPlanPayload(extra: JsonObject = buildJsonObject { }): Json
                 split.chunkSizeBytes?.let { put("chunk_size_bytes", it) }
             }
             putJsonObject("verification") {
-                put("verify_after_create", verification.verifyAfterCreate)
+                put("verify_after_create", verification.verifyAfterCreate || safeDestination.providerDestination != null)
                 put("expected_hash_algorithm", verification.expectedHashAlgorithm)
             }
         }

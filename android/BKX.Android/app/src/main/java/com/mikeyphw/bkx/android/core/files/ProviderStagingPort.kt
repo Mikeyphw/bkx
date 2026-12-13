@@ -1,5 +1,22 @@
 package com.mikeyphw.bkx.android.core.files
 
+/** Picker results carry only read permission; destination permissions are a separate contract. */
+data class ProviderReadSelection(val uri: String, val kind: UserSelectionKind, val persistable: Boolean = false) {
+    init {
+        require(ContentUriPathPolicy.isContentUri(uri))
+        require(isProviderTreeRoot(uri) == (kind == UserSelectionKind.Tree)) { "Provider selection kind must match its URI." }
+        if (kind == UserSelectionKind.Tree) StorageEndpoint.SafTree(uri) else StorageEndpoint.SafDocument(uri)
+    }
+}
+
+/** A tree-scoped document URI is still a document, not a tree root. IDs remain opaque. */
+fun isProviderTreeRoot(uri: String): Boolean = runCatching {
+    val parsed = java.net.URI(uri)
+    val parts = parsed.rawPath.orEmpty().split('/')
+    parsed.scheme == "content" && !parsed.rawAuthority.isNullOrBlank() &&
+        parsed.rawFragment == null && parts.size == 3 && parts[0].isEmpty() && parts[1] == "tree" && parts[2].isNotEmpty()
+}.getOrDefault(false)
+
 /** Result of materializing provider-only content into BKX's private filesystem. */
 data class ProviderStagedItem(
     val sourceUri: String,
@@ -11,6 +28,7 @@ data class ProviderStagedItem(
     val sha256: String? = null,
     val leaseId: String,
     val leaseExpiresAtEpochMillis: Long,
+    val grant: PersistedUriGrantRecord? = null,
 ) {
     val storageEndpoint: StorageEndpoint get() = when (kind) {
         UserSelectionKind.Document -> StorageEndpoint.SafDocument(sourceUri)
@@ -18,7 +36,7 @@ data class ProviderStagedItem(
     }
     val engineEndpoint: StorageEndpoint get() = StorageEndpoint.NativePath(stagedPath)
     val stagingCapabilities: StorageCapabilityReport get() = StorageCapabilityDiscovery.saf(
-        storageEndpoint, readGrant = null, stagedReadObserved = true,
+        storageEndpoint, readGrant = grant?.let { it.state == UriGrantState.Active && it.read }, stagedReadObserved = true,
     )
 
     init {
@@ -30,13 +48,18 @@ data class ProviderStagedItem(
         require(bytesCopied >= 0L)
         require(leaseId.isNotBlank())
         require(leaseExpiresAtEpochMillis > 0L)
+        require(grant == null || (grant.uri == sourceUri && grant.kind == kind && grant.read))
     }
 }
 
 /** Secondary fallback for DocumentsProvider resources which have no real path. */
 interface ProviderStagingPort {
-    suspend fun stageDocument(uri: String): ProviderStagedItem
-    suspend fun stageTree(uri: String): ProviderStagedItem
+    /** Reuse only an actual persisted read grant; acquire only on a fresh explicit picker result. */
+    fun prepareReadSelection(selection: ProviderReadSelection): PersistedUriGrantRecord? = null
+    fun hasPersistedReadGrant(uri: String): Boolean = false
+    fun validateStagedSource(leaseId: String, path: String, expiresAt: Long): Boolean = false
+    suspend fun stageDocument(uri: String, maxBytes: Long = MAX_PROVIDER_STAGED_BYTES): ProviderStagedItem
+    suspend fun stageTree(uri: String, maxBytes: Long = MAX_PROVIDER_STAGED_BYTES): ProviderStagedItem
     fun releaseStagingLease(leaseId: String): Boolean = false
     fun isStagingLeaseActive(leaseId: String): Boolean = false
 }

@@ -4,6 +4,15 @@ import com.mikeyphw.bkx.android.core.files.StorageCatalogEntry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.NonCancellable
+import com.mikeyphw.bkx.android.core.files.MAX_PROVIDER_STAGED_BYTES
+import com.mikeyphw.bkx.android.core.files.ProviderDestinationPort
+import com.mikeyphw.bkx.android.core.files.ProviderDestinationSelection
+import com.mikeyphw.bkx.android.core.files.ProviderReadSelection
+import com.mikeyphw.bkx.android.core.files.ProviderStagedItem
+import com.mikeyphw.bkx.android.core.files.UserSelectionKind
+import com.mikeyphw.bkx.android.core.files.UriGrantState
+import com.mikeyphw.bkx.android.core.backup.MAX_BACKUP_SOURCES
 
 import android.content.Intent
 import androidx.core.net.toUri
@@ -337,6 +346,9 @@ sealed interface BkxHomeEvent {
 
     data class OpenFilesystemBrowser(val target: FilesystemSelectionTarget, val initialPath: String, val editorKey: String? = null) : BkxHomeEvent
     data class CompleteFilesystemProviderSelection(val requestId: String, val kind: PickerProviderKind, val uri: String) : BkxHomeEvent
+    data class CompleteFilesystemProviderBatch(val requestId: String, val kind: PickerProviderKind, val uris: List<String>, val flags: Int) : BkxHomeEvent
+    data class AddBackupSource(val source: BackupSourceSelection) : BkxHomeEvent
+    data class RemoveBackupSource(val identity: String) : BkxHomeEvent
     data class FilesystemPickerError(val requestId: String, val message: String) : BkxHomeEvent
     data class ConsumeEditorStorageSelection(val ownerKey: String) : BkxHomeEvent
     data object LoadMoreFilesystemEntries : BkxHomeEvent
@@ -384,6 +396,7 @@ class BkxAppViewModel(
     private val operationStateStore: OperationStateStore,
     private val settingsStore: SettingsStore,
     private val providerStagingPort: ProviderStagingPort? = null,
+    private val providerDestinationPort: ProviderDestinationPort? = null,
     private val googleDriveAuthorizationManager: GoogleDriveAuthorizationManager? = null,
     private val archiveRootsProvider: (Boolean) -> List<String> = { emptyList() },
     private val requestBaseDirectoryPath: String = defaultRequestBaseDirectory(),
@@ -398,6 +411,7 @@ class BkxAppViewModel(
         runSummaryStore = runSummaryStore,
         operationStateStore = operationStateStore,
         requestBaseDirectoryPath = requestBaseDirectoryPath,
+        providerDestinationPort = providerDestinationPort,
     ),
     private val storageCatalogProvider: suspend (BackendReadiness) -> List<StorageCatalogEntry> = { emptyList() },
 ) : ViewModel() {
@@ -513,6 +527,8 @@ class BkxAppViewModel(
             BkxHomeEvent.ExecuteSnapshotRestore -> runSnapshotRestore(dryRun = false)
             is BkxHomeEvent.ForgetSnapshot -> forgetSnapshot(event.snapshotId)
 
+            is BkxHomeEvent.AddBackupSource -> addBackupSources(listOf(event.source))
+            is BkxHomeEvent.RemoveBackupSource -> onEvent(BkxHomeEvent.UpdateBackupDraft(_state.value.backupPlanning.draft.removeSource(event.identity)))
             is BkxHomeEvent.UpdateBackupDraft -> {
                 nativeChrootPreview = null
                 val normalizedDraft = when {
@@ -522,7 +538,10 @@ class BkxAppViewModel(
                         event.draft.copy(engine = BackupEngineKind.Bakery, repositoryId = null)
                     else -> event.draft
                 }
-                _state.update { current -> current.copy(backupPlanning = BackupPlanningUiState(draft = normalizedDraft)) }
+                val oldOutput = _state.value.backupPlanning.draft.destination?.providerDestination
+                val next = if (normalizedDraft.engine != BackupEngineKind.Bakery && normalizedDraft.destination?.providerDestination != null) normalizedDraft.copy(destination = null) else normalizedDraft
+                if (oldOutput != null && oldOutput != next.destination?.providerDestination) providerDestinationPort?.discard(oldOutput)
+                _state.update { current -> current.copy(backupPlanning = BackupPlanningUiState(draft = next)) }
             }
             BkxHomeEvent.RefreshChrootctlSources -> refreshChrootctlSources()
             is BkxHomeEvent.SelectChrootBackupSource -> selectChrootBackupSource(event.name)
@@ -599,7 +618,8 @@ class BkxAppViewModel(
             BkxHomeEvent.RunTransfer -> runTransfer()
 
             is BkxHomeEvent.OpenFilesystemBrowser -> openFilesystemBrowser(event.target, event.initialPath, event.editorKey)
-            is BkxHomeEvent.CompleteFilesystemProviderSelection -> completeFilesystemProviderSelection(event)
+            is BkxHomeEvent.CompleteFilesystemProviderSelection -> completeFilesystemProviderSelection(event.requestId, event.kind, listOf(event.uri), null)
+            is BkxHomeEvent.CompleteFilesystemProviderBatch -> completeFilesystemProviderSelection(event.requestId, event.kind, event.uris, event.flags)
             is BkxHomeEvent.FilesystemPickerError -> _state.update { current ->
                 if (current.filesystemBrowser.requestId != event.requestId || !current.filesystemBrowser.open) current
                 else current.copy(filesystemBrowser = current.filesystemBrowser.copy(error = event.message, loading = false, listedPath = null))
@@ -811,7 +831,7 @@ class BkxAppViewModel(
 
     private fun requestBackupPlan() {
         val draft = _state.value.backupPlanning.draft
-        if (draft.validationIssues().isNotEmpty()) return
+        if (draft.validationIssues().isNotEmpty() || !providerSourcesReady(draft) || !providerDestinationReady(draft)) return
         val draftFingerprint = draft.fingerprint()
         if (draft.engine == BackupEngineKind.Chrootctl) {
             requestChrootBackupPlan(draft, draftFingerprint)
@@ -822,7 +842,7 @@ class BkxAppViewModel(
                 ?: return
             RepositoryRequestBuilder.snapshot(
                 requestId = nextRequestId("backup-plan"), repository = repository,
-                sources = listOfNotNull(draft.source?.filesystemPath), excludes = draft.filters.excludePatterns,
+                sources = draft.filesystemSources, excludes = draft.filters.excludePatterns,
                 verify = draft.verification.verifyAfterCreate, dryRun = true,
             )
         } else backupRequestBuilder.buildPlanRequest(nextRequestId("backup-plan"), draft)
@@ -832,6 +852,7 @@ class BkxAppViewModel(
             request = request,
             recordInHistory = false,
             onFailure = { failure -> clearBackupPreviewIfCurrent(draftFingerprint, failure.message) },
+            beforeDispatch = { currentBackupFingerprint() == draftFingerprint && providerSourcesReady(draft) && providerDestinationReady(draft) },
         ) { result ->
             if (!acceptActiveBinding(result.requestId, BkxBoundEntityKind.BackupDraft, draftFingerprint, _state.value.backupPlanning.draft.fingerprint())) return@executeRequest
             if (result.status == BridgeResultStatus.Success) {
@@ -845,7 +866,9 @@ class BkxAppViewModel(
                     warnings = result.errors.map {
                         BackupPlanWarning(it.code, it.message, BackupWarningSeverity.Warning)
                     },
-                    verificationExpectations = if (draft.verification.verifyAfterCreate) {
+                    verificationExpectations = if (draft.destination?.providerDestination != null) {
+                        listOf(BackupVerificationExpectation("saf_sha256", "Reopen every published provider document and verify its exact bytes before reporting success."))
+                    } else if (draft.verification.verifyAfterCreate) {
                         listOf(BackupVerificationExpectation("sha256", "Verify the completed archive before reporting success."))
                     } else {
                         emptyList()
@@ -876,6 +899,7 @@ class BkxAppViewModel(
         val planning = _state.value.backupPlanning
         if (!planning.canCreateBackup) return
         val draft = planning.draft
+        if (!providerSourcesReady(draft) || !providerDestinationReady(draft)) return
         if (draft.engine == BackupEngineKind.Chrootctl) {
             createChrootBackup(draft)
             return
@@ -885,16 +909,25 @@ class BkxAppViewModel(
                 ?: return
             RepositoryRequestBuilder.snapshot(
                 requestId = nextRequestId("backup-snapshot"), repository = repository,
-                sources = listOfNotNull(draft.source?.filesystemPath), excludes = draft.filters.excludePatterns,
+                sources = draft.filesystemSources, excludes = draft.filters.excludePatterns,
                 verify = draft.verification.verifyAfterCreate,
             )
         } else backupRequestBuilder.buildCreateRequest(nextRequestId("backup-create"), draft, planning.preview)
-        executeRequest(request, recordInHistory = true, feedbackDestination = BkxDestination.Backup) { result ->
+        val output = draft.destination?.providerDestination
+        executeRequest(request, recordInHistory = true, feedbackDestination = BkxDestination.Backup,
+            publication = output,
+            onFailure = { failure -> if (output != null) clearBackupPreviewIfCurrent(draft.fingerprint(), failure.message) },
+            beforeDispatch = { currentBackupFingerprint() == draft.fingerprint() && providerSourcesReady(draft) && providerDestinationReady(draft) }) { result ->
             if (result.status == BridgeResultStatus.Success) {
                 if (draft.engine == com.mikeyphw.bkx.android.core.backup.BackupEngineKind.Restic) {
                     draft.repositoryId?.let { selectSnapshotRepository(it) }
                     refreshSnapshots()
-                } else refreshArchives()
+                } else {
+                    if (output != null && currentBackupFingerprint() == draft.fingerprint()) {
+                        onEvent(BkxHomeEvent.UpdateBackupDraft(draft.copy(destination = null)))
+                    }
+                    refreshArchives()
+                }
             }
         }
     }
@@ -924,9 +957,7 @@ class BkxAppViewModel(
         val record = _state.value.chrootctlInventory.firstOrNull { it.name == name && it.installed } ?: return
         nativeChrootPreview = null
         val source = ChrootBackupDomain.source(record)
-        _state.update { current ->
-            current.copy(backupPlanning = BackupPlanningUiState(draft = current.backupPlanning.draft.copy(source = source, engine = BackupEngineKind.Chrootctl, repositoryId = null)))
-        }
+        onEvent(BkxHomeEvent.UpdateBackupDraft(_state.value.backupPlanning.draft.copy(source = source, additionalSources = emptyList(), engine = BackupEngineKind.Chrootctl, repositoryId = null)))
     }
 
     private fun requestChrootBackupPlan(draft: BackupPlanDraft, draftFingerprint: String) {
@@ -1186,12 +1217,17 @@ class BkxAppViewModel(
         feedbackDestination: BkxDestination? = null,
         deliverFailureResults: Boolean = false,
         onFailure: (OperationFailureUiState) -> Unit = {},
+        beforeDispatch: () -> Boolean = { true },
+        publication: ProviderDestinationSelection? = null,
         onResult: (BridgeResultEnvelope) -> Unit = {},
     ) {
+        fun dispatch() {
+            if (beforeDispatch()) executePreparedRequest(request, recordInHistory, feedbackDestination, deliverFailureResults, onFailure, publication, onResult)
+        }
         if (requestUsesManagedGoogleDrive(request) && googleDriveAuthorizationManager != null) {
             authorizeGoogleDriveForOperation { authorized ->
                 if (authorized) {
-                    executePreparedRequest(request, recordInHistory, feedbackDestination, deliverFailureResults, onFailure, onResult)
+                    dispatch()
                 } else {
                     onFailure(
                         OperationFailureUiState(
@@ -1205,7 +1241,7 @@ class BkxAppViewModel(
             }
             return
         }
-        executePreparedRequest(request, recordInHistory, feedbackDestination, deliverFailureResults, onFailure, onResult)
+        dispatch()
     }
 
     private fun executePreparedRequest(
@@ -1214,6 +1250,7 @@ class BkxAppViewModel(
         feedbackDestination: BkxDestination? = null,
         deliverFailureResults: Boolean = false,
         onFailure: (OperationFailureUiState) -> Unit = {},
+        publication: ProviderDestinationSelection? = null,
         onResult: (BridgeResultEnvelope) -> Unit = {},
     ) {
         val startedAt = System.currentTimeMillis()
@@ -1239,7 +1276,7 @@ class BkxAppViewModel(
             }
         }
         viewModelScope.launch {
-            when (val outcome = operationCoordinator.execute(request, recordInHistory)) {
+            when (val outcome = operationCoordinator.execute(request, recordInHistory, publication = publication)) {
                 is OperationOutcome.Completed -> {
                     val result = outcome.result
                     val uiResult = result.toOperationResultUiState()
@@ -1364,18 +1401,59 @@ class BkxAppViewModel(
         if (path.isNotEmpty()) loadFilesystem(path)
     }
 
-    private fun completeFilesystemProviderSelection(event: BkxHomeEvent.CompleteFilesystemProviderSelection) {
+    private fun completeFilesystemProviderSelection(requestId: String, kind: PickerProviderKind, uris: List<String>, flags: Int?) {
         val browser = _state.value.filesystemBrowser
         val target = browser.target ?: return
-        if (!browser.open || browser.requestId != event.requestId || _state.value.providerImportInProgress) return
-        if (!StoragePickerPolicy.acceptsProvider(target, event.kind, event.uri)) return
-        if (android.provider.DocumentsContract.isTreeUri(event.uri.toUri()) != (event.kind == PickerProviderKind.Tree)) return
+        if (!browser.open || browser.requestId != requestId || _state.value.providerImportInProgress) return
+        fun reject(message: String) {
+            onEvent(BkxHomeEvent.FilesystemPickerError(requestId, message))
+        }
+        val multiple = target == FilesystemSelectionTarget.BackupSource && kind == PickerProviderKind.Document
+        if (uris.isEmpty() || uris.size > MAX_BACKUP_SOURCES || uris.distinct().size != uris.size || (!multiple && uris.size != 1) ||
+            uris.any { !StoragePickerPolicy.acceptsProvider(target, kind, it) }) {
+            reject("The returned file or folder selection does not match this operation.")
+            return
+        }
+        if (target == FilesystemSelectionTarget.BackupArchiveDestination) {
+            if (_state.value.backupPlanning.draft.engine != BackupEngineKind.Bakery || providerDestinationPort == null) {
+                reject("Provider destinations are available only for Bakery archive backups.")
+                return
+            }
+            val required = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+            if (flags != null && flags and required != required) { reject("Choose a folder that grants persistent read and write access."); return }
+            _state.update { it.copy(filesystemBrowser = FilesystemBrowserUiState()) }
+            filesystemListingSequence.incrementAndGet()
+            selectProviderDestination(uris.single(), flags != null)
+            return
+        }
+        val port = providerStagingPort ?: run { reject("Provider staging is unavailable."); return }
+        if (flags != null && flags and Intent.FLAG_GRANT_READ_URI_PERMISSION == 0) {
+            reject("Android did not grant read access to this selection.")
+            return
+        }
+        // A catalog entry must still have a real OS-owned grant. A fresh result is bound to this picker.
+        val persistable = flags != null && flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION != 0
+        val selectionKind = if (kind == PickerProviderKind.Tree) UserSelectionKind.Tree else UserSelectionKind.Document
+        if (flags == null && uris.any { !port.hasPersistedReadGrant(it) }) {
+            reject("Provider permission was lost. Pick the files or folder again.")
+            return
+        }
+        if (target == FilesystemSelectionTarget.BackupSource) {
+            val existing = _state.value.backupPlanning.draft.sources.filter { it.kind == BackupSourceKind.Filesystem }
+            if (existing.size + uris.size > MAX_BACKUP_SOURCES || existing.any { it.originalUri in uris }) {
+                reject("This selection contains an existing source or exceeds the source limit.")
+                return
+            }
+        }
+        // Persist immediately, while the picker grant is valid. No write permissions are acquired.
+        val prepared = runCatching { uris.map { port.prepareReadSelection(ProviderReadSelection(it, selectionKind, persistable)) } }
+        if (prepared.isFailure) { reject("Could not retain provider read access: ${prepared.exceptionOrNull()?.message.orEmpty()}"); return }
         _state.update { it.copy(filesystemBrowser = FilesystemBrowserUiState()) }
         filesystemListingSequence.incrementAndGet()
         when (target) {
-            FilesystemSelectionTarget.BackupSource -> importProviderBackupTree(event.uri)
-            FilesystemSelectionTarget.Archive -> importProviderArchive(event.uri)
-            FilesystemSelectionTarget.TransferSource, FilesystemSelectionTarget.TransferPushSource -> importProviderTransferTree(event.uri)
+            FilesystemSelectionTarget.BackupSource -> importProviderBackupSources(uris, selectionKind)
+            FilesystemSelectionTarget.Archive -> importProviderArchive(uris.single())
+            FilesystemSelectionTarget.TransferSource, FilesystemSelectionTarget.TransferPushSource -> importProviderTransferTree(uris.single())
             else -> Unit
         }
     }
@@ -1489,10 +1567,9 @@ class BkxAppViewModel(
         filesystemListingSequence.incrementAndGet()
         when (target) {
             FilesystemSelectionTarget.BackupSource -> {
-                val draft = _state.value.backupPlanning.draft
-                onEvent(BkxHomeEvent.UpdateBackupDraft(draft.copy(source = BackupSourceSelection("path-${path.hashCode()}", filesystemDisplayName(path), path))))
+                addBackupSources(listOf(BackupSourceSelection("path:$path", filesystemDisplayName(path), path)))
             }
-            FilesystemSelectionTarget.BackupDestination -> {
+            FilesystemSelectionTarget.BackupDestination, FilesystemSelectionTarget.BackupArchiveDestination -> {
                 val draft = _state.value.backupPlanning.draft
                 onEvent(BkxHomeEvent.UpdateBackupDraft(draft.copy(destination = BackupDestinationSelection("path-${path.hashCode()}", filesystemDisplayName(path), path))))
             }
@@ -1600,22 +1677,86 @@ class BkxAppViewModel(
         }
     }
 
-    private fun importProviderBackupTree(uri: String) = stageProvider("backup source", ::currentBackupFingerprint) { isCurrent ->
+    private fun addBackupSources(items: List<BackupSourceSelection>): Boolean {
+        val result = runCatching { _state.value.backupPlanning.draft.addSources(items) }
+        result.onSuccess { onEvent(BkxHomeEvent.UpdateBackupDraft(it)) }.onFailure { error ->
+            _state.update { it.copy(uiMessage = BkxUiMessage(messageSequence.incrementAndGet(), error.message ?: "Invalid backup sources.")) }
+        }
+        return result.isSuccess
+    }
+
+    private fun importProviderBackupTree(uri: String) = importProviderBackupSources(listOf(uri), UserSelectionKind.Tree)
+
+    private fun importProviderBackupSources(uris: List<String>, kind: UserSelectionKind) = stageProvider("backup sources", ::currentBackupFingerprint) { isCurrent ->
         val port = requireNotNull(providerStagingPort) { "Provider staging is unavailable." }
-        val staged = port.stageTree(uri)
-        if (!isCurrent()) {
-            val cleaned = withContext(Dispatchers.IO) { port.releaseStagingLease(staged.leaseId) }
-            if (!cleaned) error("Selection changed; BKX could not release the unused staging lease.")
-            return@stageProvider
+        val staged = mutableListOf<ProviderStagedItem>()
+        var accepted = false
+        try {
+            for (uri in uris) {
+                if (!isCurrent()) return@stageProvider
+                val remaining = MAX_PROVIDER_STAGED_BYTES - staged.sumOf { it.bytesCopied }
+                val item = if (kind == UserSelectionKind.Tree) port.stageTree(uri, remaining) else port.stageDocument(uri, remaining)
+                staged += item
+                check(item.bytesCopied <= remaining) { "Combined provider import exceeds the staging size limit." }
+            }
+            if (!isCurrent()) return@stageProvider
+            accepted = addBackupSources(staged.map { BackupSourceSelection.provider(it) })
+            check(accepted) { "The imported selections could not be added to this backup." }
+            val retained = staged.count { it.grant?.state == UriGrantState.Active }
+            _state.update { current -> current.copy(providerImportInProgress = false,
+                providerImportMessage = "Imported ${staged.sumOf { it.filesCopied }} provider files. $retained/${staged.size} read grants retained; staging is temporary.") }
+        } finally {
+            if (!accepted) withContext(NonCancellable + Dispatchers.IO) {
+                val failures = staged.filterNot { port.releaseStagingLease(it.leaseId) }
+                check(failures.isEmpty()) { "Could not release unused provider staging." }
+            }
         }
-        val draft = _state.value.backupPlanning.draft
-        onEvent(BkxHomeEvent.UpdateBackupDraft(draft.copy(source = BackupSourceSelection("provider-${staged.stagedPath.hashCode()}", staged.displayName, staged.stagedPath, staged.sourceUri))))
-        _state.update { current ->
-            current.copy(
-                providerImportInProgress = false,
-                providerImportMessage = "Imported ${staged.filesCopied} provider files into temporary BKX staging.",
-            )
+    }
+
+    private fun selectProviderDestination(uri: String, persistable: Boolean) = stageProvider("provider destination", ::currentBackupFingerprint) { isCurrent ->
+        val port = requireNotNull(providerDestinationPort)
+        val selection = port.select(uri, persistable)
+        var accepted = false
+        try {
+            if (!isCurrent()) return@stageProvider
+            val draft = _state.value.backupPlanning.draft
+            check(draft.engine == BackupEngineKind.Bakery)
+            onEvent(BkxHomeEvent.UpdateBackupDraft(draft.copy(destination = BackupDestinationSelection(selection.leaseId, selection.label, selection.stagingDirectory, selection), split = com.mikeyphw.bkx.android.core.backup.BackupSplitPolicy())))
+            accepted = true
+            _state.update { it.copy(providerImportInProgress = false, providerImportMessage = "Provider destination selected. The backup will be reopened and verified before success.") }
+        } finally {
+            if (!accepted) withContext(NonCancellable + Dispatchers.IO) { check(port.discard(selection)) { "Could not release unused output staging." } }
         }
+    }
+
+    private fun providerDestinationReady(draft: BackupPlanDraft): Boolean {
+        val output = draft.destination?.providerDestination ?: return true
+        if (_state.value.settings.rootAccessMode == com.mikeyphw.bkx.android.core.settings.RootAccessMode.Required ||
+            draft.sources.any { it.originalUri == null && it.storageEndpoint is com.mikeyphw.bkx.android.core.files.StorageEndpoint.PrivilegedPath }) {
+            clearBackupPreviewIfCurrent(draft.fingerprint(), "SAF archive destinations currently require the app-owned local engine route.")
+            return false
+        }
+        if (providerDestinationPort?.ready(output) == true) return true
+        clearBackupPreviewIfCurrent(draft.fingerprint(), "Provider permission or temporary output staging expired. Choose the destination again.")
+        return false
+    }
+
+    private fun providerSourcesReady(draft: BackupPlanDraft): Boolean {
+        if (_state.value.providerImportInProgress) return false
+        val port = providerStagingPort
+        val unavailable = draft.sources.firstOrNull { item ->
+            if (item.originalUri == null) false else {
+                val lease = item.stagingLeaseId
+                val path = item.filesystemPath
+                val expires = item.stagingExpiresAt
+                port == null || lease == null || path == null || expires == null ||
+                    !port.validateStagedSource(lease, path, expires) ||
+                    (item.providerGrant?.state == UriGrantState.Active && !port.hasPersistedReadGrant(item.originalUri))
+            }
+        }
+        if (unavailable == null) return true
+        clearBackupPreviewIfCurrent(draft.fingerprint(), "Provider access or temporary staging for ${unavailable.label} expired. Remove it and pick it again.")
+        return false
     }
 
     private fun importProviderArchive(uri: String) = stageProvider("archive", { currentArchiveId().orEmpty() }) { isCurrent ->
@@ -2496,6 +2637,7 @@ class BkxAppViewModelFactory(
     private val operationStateStore: OperationStateStore,
     private val settingsStore: SettingsStore,
     private val providerStagingPort: ProviderStagingPort? = null,
+    private val providerDestinationPort: ProviderDestinationPort? = null,
     private val googleDriveAuthorizationManager: GoogleDriveAuthorizationManager? = null,
     private val archiveRootsProvider: (Boolean) -> List<String> = { emptyList() },
     private val requestBaseDirectoryPath: String = defaultRequestBaseDirectory(),
@@ -2515,6 +2657,7 @@ class BkxAppViewModelFactory(
                 operationStateStore = operationStateStore,
                 settingsStore = settingsStore,
                 providerStagingPort = providerStagingPort,
+                providerDestinationPort = providerDestinationPort,
                 googleDriveAuthorizationManager = googleDriveAuthorizationManager,
                 archiveRootsProvider = archiveRootsProvider,
                 requestBaseDirectoryPath = requestBaseDirectoryPath,

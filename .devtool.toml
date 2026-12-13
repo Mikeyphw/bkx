@@ -22,6 +22,12 @@ inputs = [
     "internal/**",
     "pkg/**",
     "scripts/**",
+    ".github/workflows/**",
+    "config/**",
+    "migration/**",
+    "docs/release/**",
+    "docs/r1/**",
+    "build-logic/**",
 ]
 outputs = [
     ".devtool/build/go/**",
@@ -47,6 +53,14 @@ execution_environment = "native-termux"
 inputs = [
     ".devtool.toml",
     "android/BKX.Android/**",
+    "go.mod",
+    "go.sum",
+    "cmd/**",
+    "internal/**",
+    "scripts/**",
+    "config/bclone-android-source.lock",
+    "build-logic/**",
+    ".github/workflows/**",
 ]
 outputs = [
     "android/BKX.Android/**/build/**",
@@ -244,18 +258,26 @@ command = ["bash", "scripts/api03-source-check.sh"]
 inputs = ["internal/rcloneops/**", "scripts/api03-source-check.sh", "docs/r1/SKYBIND_API03_ROOT_RCLONE_CONSUMER_20261026.md"]
 metadata = { read_only = true }
 
+[targets.bkx.jobs.rel11-rel13-infrastructure]
+runner = "command"
+command = ["python3", "-B", "-m", "unittest", "scripts/test_rel11_rel13.py", "-v"]
+inputs = [".github/workflows/ci.yml", "scripts/validate.sh", "scripts/test_rel11_rel13.py", "docs/release/BKX_RELEASE_ROADMAP_STATUS.json", "config/delivery-required-ci.json"]
+metadata = { read_only = true }
+
 [targets.bkx.workflows]
 ci-preflight = [
   { id = "actions-contract", ref = "job:ci-actions-contract", depends_on = [] },
   { id = "r1-source", ref = "job:r1-source-contract", depends_on = [] },
   { id = "api03", ref = "job:api03-skybind-consumer", depends_on = [] },
+  { id = "rel11-rel13", ref = "job:rel11-rel13-infrastructure", depends_on = [] },
 ]
 ci-local = [
   { id = "actions-contract", ref = "job:ci-actions-contract", depends_on = [] },
   { id = "r1-source", ref = "job:r1-source-contract", depends_on = [] },
   { id = "api03", ref = "job:api03-skybind-consumer", depends_on = [] },
-  { id = "go-unit", ref = "runner:go#test", depends_on = ["actions-contract", "r1-source", "api03"] },
-  { id = "android-contracts", ref = "target:bkx_android#test", depends_on = ["actions-contract", "r1-source", "api03"] },
+  { id = "rel11-rel13", ref = "job:rel11-rel13-infrastructure", depends_on = [] },
+  { id = "go-unit", ref = "runner:go#test", depends_on = ["actions-contract", "r1-source", "api03", "rel11-rel13"] },
+  { id = "android-contracts", ref = "target:bkx_android#test", depends_on = ["actions-contract", "r1-source", "api03", "rel11-rel13"] },
 ]
 
 

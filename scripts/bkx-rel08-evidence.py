@@ -6,16 +6,17 @@ self-attest a release: independent authorities must qualify those lanes.
 No network, device, signing, Gradle execution, or destructive operation occurs.
 """
 from __future__ import annotations
+
 import argparse
 import hashlib
 import importlib.util
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 ROOT=Path(__file__).resolve().parents[1]
 SHA40=re.compile(r'[a-f0-9]{40}\Z')
@@ -34,6 +35,13 @@ FILES={
  'REL-06':['scripts/bkx-devtool-life.py','scripts/bkx-audit-rm16-receipts.py','scripts/bkx-devtool-release.py'],
  'REL-07':['scripts/bkx-rel07-qualify.py','android/BKX.Android/scripts/qualify-device.sh'],
  'REL-08':['scripts/bkx-rel08-evidence.py','docs/release/REL08_FINAL_EVIDENCE_CLOSURE.md'],
+}
+SUCCESSOR_FILES={
+ 'REL-09':['docs/release/REL09_CONSOLIDATED_GO_STARTUP_AND_TEST_SIGNING_HOTFIX.md','scripts/bkx-rel07-build-matching-instrumentation.py'],
+ 'REL-10':['docs/release/REL10_DEVICE_ROOT_MARKER_AND_TEST_PROVENANCE.md','scripts/bkx-rel07-qualify.py'],
+ 'REL-11':['docs/release/REL11_REL13_DEVTOOL_SKYBIND_CI.md','.devtool.toml','config/delivery-required-ci.json'],
+ 'REL-12':['internal/rcloneops/skybind_provider.go','docs/r1/SKYBIND_API03_ROOT_RCLONE_CONSUMER_20261026.md'],
+ 'REL-13':['.github/workflows/ci.yml','scripts/validate.sh','scripts/test_rel11_rel13.py','internal/compatfixtures/repository_purity_test.go'],
 }
 
 class Invalid(ValueError):pass
@@ -62,19 +70,23 @@ def module(rel,key):
     spec.loader.exec_module(result)
     return result
 
-def source_manifest():
+def tracked_promises(files):
     status=json.loads((ROOT/'docs/release/BKX_RELEASE_ROADMAP_STATUS.json').read_text('utf-8'))
     require(isinstance(status.get('milestones'),dict),'Roadmap ledger missing')
     promises=[]
-    for milestone,files in FILES.items():
-        missing=[name for name in files if not (ROOT/name).is_file()]
+    for milestone,paths in files.items():
+        missing=[name for name in paths if not (ROOT/name).is_file()]
         require(not missing, milestone+' promised source missing: '+', '.join(missing))
         state=status['milestones'].get(milestone,{}).get('status','')
         require(bool(state),'Roadmap milestone untracked '+milestone)
-        promises.append({'milestone':milestone,'source_paths':files,
+        promises.append({'milestone':milestone,'source_paths':paths,
                          'source_state':'SOURCE_PRESENT_NOT_RUNTIME_PROOF',
                          'roadmap_state':state,
                          'external_qualification':'PENDING'})
+    return promises
+
+def source_manifest():
+    promises=tracked_promises(FILES)
     result=subprocess.run(['git','rev-parse','HEAD'],cwd=ROOT,capture_output=True,text=True,check=True)
     source_sha=result.stdout.strip().lower()
     require(SHA40.fullmatch(source_sha),'BKX source SHA unavailable')
@@ -186,7 +198,7 @@ def build(opts):
     return {'schema':'bkx-rel08-evidence-index-v1',
             'captured_at_utc':time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),
             'source_sha':source_sha,'source_checkout_clean':clean,
-            'roadmap_promises':promises,'gates':gates,'receipt_inputs':sources,
+            'roadmap_promises':promises,'successor_promises':tracked_promises(SUCCESSOR_FILES),'gates':gates,'receipt_inputs':sources,
             'blockers':[k for k,v in gates.items() if v['status'] not in ('RECEIPT_VERIFIED','SOURCE_ONLY')],
             'overall':'BLOCKED_EXTERNAL_QUALIFICATION',
             'external_authority_review_required':True,'qualified_release':False}

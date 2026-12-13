@@ -4,11 +4,18 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
-  go-production:
+  source-preflight:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify exact workflow source
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - uses: actions/setup-go@v5
         with:
           go-version: '1.23.x'
@@ -18,13 +25,52 @@ jobs:
           go run ./cmd/devtoolgates r1
       - name: API-03 root-only Skybind provider source gate
         run: bash scripts/api03-source-check.sh
-      - name: BKX Go/Kotlin maintenance seal
-        run: bash ./scripts/validate.sh
+      - name: BKX Go source maintenance gate
+        run: bash ./scripts/validate.sh --source-only
+      - name: BKX REL11-13 infrastructure regressions
+        run: python3 -B -m unittest scripts/test_rel11_rel13.py -v
 
-  android-release-packaging:
+  # Preserve the two historical required contexts. An upstream refusal must
+  # be a failure in each context, not a skipped job that branch protection
+  # can interpret as success. Expensive steps remain skipped after the check.
+  go-production:
+    needs: source-preflight
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
+      - name: Require successful exact-source preflight
+        env:
+          BKX_PREFLIGHT_RESULT: ${{ needs.source-preflight.result }}
+        run: test "$BKX_PREFLIGHT_RESULT" = success
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify exact workflow source
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.x'
+      - name: BKX Go/Kotlin maintenance seal — deterministic release gate
+        run: bash ./scripts/validate.sh --release-only
+
+  android-release-packaging:
+    needs: source-preflight
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require successful exact-source preflight
+        env:
+          BKX_PREFLIGHT_RESULT: ${{ needs.source-preflight.result }}
+        run: test "$BKX_PREFLIGHT_RESULT" = success
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify exact workflow source
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.2'
+          cache: true
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -39,11 +85,16 @@ jobs:
       - name: Verify Android SDK and NDK installation
         run: |
           set -euo pipefail
+          test "$(go env GOVERSION)" = go1.27.2
           test -f "$ANDROID_HOME/platforms/android-36/android.jar"
           test -x "$ANDROID_HOME/build-tools/36.0.0/apksigner"
           test -f "$ANDROID_HOME/ndk/29.0.14206865/source.properties"
           test -x "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
       - name: BKX Android release packaging contract
+        env:
+          BKX_RCLONE_REQUIRE_LOCK: '1'
+          BKX_RCLONE_SOURCE_LOCK: ${{ github.workspace }}/config/bclone-android-source.lock
+          BKX_BUILD_COMMIT: ${{ github.sha }}
         run: |
           gradle -p android/BKX.Android \
             :app:verifyBkxReleasePackagingSigningNativeRuntimeSeal \

@@ -4,8 +4,10 @@ package rcloneops
 // app-private rclone.conf or the R1 unprivileged read-only socket. This opt-in
 // provider is for an independently authorized root BKX CLI process only.
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,7 +31,7 @@ func skybindFileOwnedBy(path string, executable bool, private bool, trustedOwner
 		return errors.New("missing or non-regular Skybind component")
 	}
 	raw, ok := st.Sys().(*syscall.Stat_t)
-	if !ok || raw.Uid != trustedOwner || st.Mode().Perm()&0o022 != 0 {
+	if !ok || raw.Uid != trustedOwner || raw.Nlink != 1 || st.Mode().Perm()&0o022 != 0 {
 		return errors.New("untrusted Skybind component owner/mode")
 	}
 	if executable && st.Mode().Perm()&0o100 == 0 {
@@ -67,8 +69,8 @@ func skybindModuleIdentityOwnedBy(path string, trustedOwner uint32) error {
 	if err := skybindFileOwnedBy(path, false, false, trustedOwner); err != nil {
 		return errors.New("Skybind module identity unavailable")
 	}
-	data, err := os.ReadFile(path)
-	if err != nil || len(data) == 0 || len(data) > 65536 {
+	data, err := skybindReadBounded(path, 65536)
+	if err != nil || len(data) == 0 {
 		return errors.New("Skybind module identity unreadable")
 	}
 	seen := false
@@ -91,9 +93,33 @@ func skybindModuleIdentityOwnedBy(path string, trustedOwner uint32) error {
 	return nil
 }
 
+// Bound metadata/launcher reads even if an unexpected installed file is huge.
+func skybindReadBounded(path string, limit int64) ([]byte, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil || int64(len(data)) > limit {
+		return nil, errors.New("Skybind component exceeds metadata bound or is unreadable")
+	}
+	return data, nil
+}
+
 // The injected roots are only for package tests. Production always uses the
 // literal root-owned module/config paths; none is selected through PATH.
 func resolveSkybindProvider(uid int, moduleRoot, configRoot string) (Runtime, error) {
+	if uid != 0 {
+		return Runtime{}, errors.New("Skybind provider requires root; BKX app remains isolated")
+	}
+	// The fixed production roots share /data/adb. Verify that ancestor too;
+	// arbitrary caller paths are never accepted as provider configuration.
+	if moduleRoot == skybindModuleRoot && configRoot == skybindConfigRoot {
+		if err := skybindDirOwnedBy("/data/adb", false, 0); err != nil {
+			return Runtime{}, err
+		}
+	}
 	return resolveSkybindProviderWithOwner(uid, moduleRoot, configRoot, 0)
 }
 
@@ -104,7 +130,7 @@ func resolveSkybindProviderWithOwner(uid int, moduleRoot, configRoot string, tru
 	if uid != 0 {
 		return Runtime{}, errors.New("Skybind provider requires root; BKX app remains isolated")
 	}
-	for _, dir := range []string{moduleRoot, filepath.Join(moduleRoot, "system"), filepath.Join(moduleRoot, "system", "bin")} {
+	for _, dir := range []string{filepath.Dir(moduleRoot), moduleRoot, filepath.Join(moduleRoot, "system"), filepath.Join(moduleRoot, "system", "bin")} {
 		if err := skybindDirOwnedBy(dir, false, trustedOwner); err != nil {
 			return Runtime{}, err
 		}
@@ -138,6 +164,16 @@ func resolveSkybindProviderWithOwner(uid int, moduleRoot, configRoot string, tru
 		if err := skybindFileOwnedBy(path, true, false, trustedOwner); err != nil {
 			return Runtime{}, err
 		}
+	}
+	// API01 publishes identical aliases, both forwarding to the separate native
+	// engine. A split launcher pair is evidence of an inconsistent install.
+	launcherBytes, err := skybindReadBounded(launcher, 65536)
+	if err != nil || len(launcherBytes) == 0 {
+		return Runtime{}, errors.New("Skybind launcher unavailable")
+	}
+	aliasBytes, err := skybindReadBounded(alias, 65536)
+	if err != nil || !bytes.Equal(launcherBytes, aliasBytes) {
+		return Runtime{}, errors.New("Skybind launcher aliases differ")
 	}
 	cfg := filepath.Join(configRoot, "rclone.conf")
 	if err := skybindFileOwnedBy(cfg, false, true, trustedOwner); err != nil {

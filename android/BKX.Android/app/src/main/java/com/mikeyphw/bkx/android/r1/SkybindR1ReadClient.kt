@@ -21,9 +21,17 @@ object SkybindR1ReadClient {
     private val remoteName = Regex("[A-Za-z][A-Za-z0-9_-]{0,62}")
     private val tokenHex = Regex("[0-9a-f]{64}")
 
+    // Both abstract socket names are public. A non-root app can claim a free
+    // name; verify kernel peer credentials before reading a grant or sending
+    // a token. A denied peer is not an ordinary connection retry.
+    internal fun requireRootPeer(uid: Int) {
+        require(uid == 0) { "Skybind R1 socket peer is not root" }
+    }
+
     private fun connect(name: String): LocalSocket = LocalSocket().apply {
         try {
             connect(LocalSocketAddress(name, LocalSocketAddress.Namespace.ABSTRACT))
+            requireRootPeer(peerCredentials.uid)
             soTimeout = 6000
         } catch (e: Exception) {
             close()

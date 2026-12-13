@@ -35,6 +35,32 @@
     "REL-08": {
       "status": "OPEN_EXTERNAL_GATES_SOURCE_IMPLEMENTED",
       "note": "REL-08 reconciler and full promise audit exist, but release approval remains blocked by missing real hosted, LIFE, Gradle, instrumentation, Skybind and feature acceptance receipts."
+    },
+    "REL-09": {
+      "status": "HISTORICAL_SOURCE_CI_OBSERVED_CURRENT_DEVICE_PENDING",
+      "note": "Consolidated Go startup/runtime and matching instrumentation signer. Historical evidence does not bind a successor tree."
+    },
+    "REL-10": {
+      "status": "HISTORICAL_SIGNED_PAIR_REPORTED_CURRENT_ACCEPTANCE_PENDING",
+      "note": "Prior signed-pair receipt reports local signing but source_attested is false. Independent import and exact-source device acceptance remain required."
+    },
+    "REL-11": {
+      "status": "SOURCE_IMPLEMENTED_HISTORICAL_EVIDENCE_RECONCILED",
+      "note": "Devtool 3.2.1 compatibility and source-bound historical observations. Native qualification is separate from release qualification."
+    },
+    "REL-12": {
+      "status": "SOURCE_IMPLEMENTED_DEVICE_ACCEPTANCE_PENDING",
+      "note": "Skybind API01 root-only launcher trust checks and R1 socket peer-UID admission. API04 scoped queries/mutations require separate authorization."
+    },
+    "REL-13": {
+      "status": "SOURCE_CI_SPLIT_IMPLEMENTED_NATIVE_REUSE_ADMISSION_PENDING",
+      "note": "Fresh source gate runs once per CI execution; historical required jobs preserve failure semantics. QRE/CI24 require separately reviewed admission."
+    },
+    "REL-14": {
+      "status": "PENDING_FUTURE_EXACT_SOURCE_DUAL_APK"
+    },
+    "REL-15": {
+      "status": "PENDING_FUTURE_DEVICE_AND_RELEASE_QUALIFICATION"
     }
   },
   "external": {
@@ -44,5 +70,39 @@
     "life_signing": "PENDING",
     "skybind_device": "PENDING"
   },
-  "note": "REL-05 HF04 fixes Lite-vs-Embedded native verifier contract from GitHub run 40044773493. Real dual-artifact upload, LIFE signing, rooted-device and Skybind qualification remain PENDING. No source test may self-qualify a release."
+  "note": "Historical hosted and signing observations are not successor-source acceptance. REL14/15 require fresh exact-source dual APK, import, LIFE, device and Skybind evidence; the existing independent release gates remain PENDING.",
+  "historical_evidence": [
+    {
+      "source_sha": "c47b6ad28b59d1d96d087a874b606aa1cd7f6521",
+      "source_tree": "ae675299be518a053dc6adbb3d8dedb38073248e",
+      "workflow_id": 228849168,
+      "run_id": 40573461035,
+      "attempt": 1,
+      "conclusion": "success",
+      "observed_jobs": [
+        "go-production",
+        "android-release-packaging"
+      ],
+      "current_source_qualified": false,
+      "release_qualified": false
+    },
+    {
+      "source_sha": "c161dc4425ebc6af13e1ca49a042b3c5cc044c4c",
+      "workflow_id": 394612310,
+      "run_id": 40159328982,
+      "attempt": 1,
+      "conclusion": "success",
+      "historical_sign_receipt_sha256": "94d263885aba24e39f455c729158c45da07bbbc6b3efa48410577aac9dc4caa6",
+      "source_attested": false,
+      "current_source_qualified": false,
+      "release_qualified": false
+    }
+  ],
+  "qualification_reuse": {
+    "runtime_commit": "043904c40434879f2ab319a9ee578b33261d0392",
+    "runtime_tree": "9cb89578f70d07e33db94e6b47c36789b1612715",
+    "source_reuse": "PENDING_REVIEWED_PUBLISHED_POLICY",
+    "ci24": "PENDING_INDEPENDENT_ADMISSION",
+    "fresh_ci_required": true
+  }
 }

@@ -48,6 +48,53 @@ func TestAPI03SkybindProviderIsRootOnlySourceBoundAndOptIn(t *testing.T) {
 	if err != nil || got.Config != cfg || got.Executable != filepath.Join(module, "system", "bin", "rclone") {
 		t.Fatalf("%+v %v", got, err)
 	}
+	// API01 promises two independently installed, identical launchers. Root
+	// ownership alone does not make a mismatched or hardlinked layout valid.
+	alias := filepath.Join(module, "system", "bin", "skybind-rclone")
+	launcher := filepath.Join(module, "system", "bin", "rclone")
+	if err := os.WriteFile(alias, []byte("different"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolveFixture(0); err == nil {
+		t.Fatal("mismatched launcher aliases accepted")
+	}
+	if err := os.Remove(alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(launcher, alias); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolveFixture(0); err == nil {
+		t.Fatal("hardlinked launchers accepted")
+	}
+	if err := os.Remove(alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(alias, []byte("fixture"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(root, 0777); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolveFixture(0); err == nil {
+		t.Fatal("writable module parent accepted")
+	}
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	prop := filepath.Join(module, "module.prop")
+	if err := os.WriteFile(prop, append([]byte("id=skybind\n"), make([]byte, 65536)...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolveFixture(0); err == nil {
+		t.Fatal("oversized module identity accepted")
+	}
+	if err := os.WriteFile(prop, []byte("id=skybind\nname=Skybind\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolveFixture(0); err != nil {
+		t.Fatalf("valid restored layout refused: %v", err)
+	}
 	for _, marker := range []string{"disable", "remove"} {
 		markerPath := filepath.Join(module, marker)
 		if err := os.WriteFile(markerPath, []byte{}, 0600); err != nil {

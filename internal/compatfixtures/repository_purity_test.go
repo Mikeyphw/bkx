@@ -35,6 +35,7 @@ var reviewedOperationalPython = map[string]bool{
 	"scripts/test-bkx-rel08-evidence.py":                  true,
 	"scripts/test-bkx-rel09-ci-hf01.py":                   true,
 	"scripts/test-bkx-rel09-consolidated.py":              true,
+	"scripts/test_rel11_rel13.py":                         true,
 	"scripts/verify-android-editions.py":                  true,
 	"scripts/verify-bclone-source-lock.py":                true,
 	"scripts/verify-bkx-go-android-executable.py":         true,
@@ -55,6 +56,42 @@ func allowedOperationalPython(rel string) bool {
 func reviewedRuntimePythonHook(text string) bool {
 	const invocation = `python3 "$repo/scripts/verify-bkx-go-android-executable.py" "$tmp"`
 	return strings.Count(text, "python3") == 1 && strings.Count(text, invocation) == 1
+}
+
+// The source CI lane may invoke exactly the reviewed infrastructure unittest.
+// Removing that one complete line leaves every existing Python-runtime ban intact.
+func reviewedCIPythonHook(text string) (string, bool) {
+	const invocation = "        run: python3 -B -m unittest scripts/test_rel11_rel13.py -v"
+	lines := strings.Split(text, "\n")
+	count := 0
+	for i, line := range lines {
+		if line == invocation {
+			lines[i] = ""
+			count++
+		}
+	}
+	remaining := strings.Join(lines, "\n")
+	return remaining, count == 1 && !strings.Contains(remaining, "python3")
+}
+
+func TestReviewedCIPythonHookIsExact(t *testing.T) {
+	const invocation = "        run: python3 -B -m unittest scripts/test_rel11_rel13.py -v\n"
+	for name, text := range map[string]string{
+		"missing":       "",
+		"duplicated":    invocation + invocation,
+		"extra command": invocation + "        run: python3 other.py\n",
+		"modified":      strings.Replace(invocation, " -v", " -v && echo extra", 1),
+		"comment":       "#" + invocation,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, ok := reviewedCIPythonHook(text); ok {
+				t.Fatal("unreviewed CI interpreter invocation accepted")
+			}
+		})
+	}
+	if _, ok := reviewedCIPythonHook(invocation); !ok {
+		t.Fatal("exact reviewed CI unittest refused")
+	}
 }
 
 func TestRepositoryPythonPurgeSeal(t *testing.T) {
@@ -170,6 +207,13 @@ func TestRepositoryPythonPurgeSeal(t *testing.T) {
 			t.Fatalf("read %s: %v", rel, err)
 		}
 		text := string(data)
+		if rel == ".github/workflows/ci.yml" {
+			var ok bool
+			text, ok = reviewedCIPythonHook(text)
+			if !ok {
+				t.Error("CI must invoke exactly the reviewed infrastructure unittest and no other python3 command")
+			}
+		}
 		for _, needle := range needles {
 			if strings.Contains(text, needle) {
 				t.Errorf("active file %s contains forbidden Python dependency marker %q", rel, needle)

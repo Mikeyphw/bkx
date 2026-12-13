@@ -121,6 +121,7 @@ func r1Checks(root string) ([]check, error) {
 		{"APP_UID_SOCKET_NOT_ROOT_PROCESS", strings.Contains(client, "android.net.LocalSocket") && !strings.Contains(client, "su -c")},
 		{"EXACT_READONLY_SET", containsAll(client, "rclone.lsjson", "rclone.size", "rclone.listremotes", "rclone.version", "system.capabilities")},
 		{"OPERATOR_GRANT_REQUIRED", containsAll(client, "GRANTS", "skybind-r1-grant-handoff-v1")},
+		{"ROOT_PEER_REQUIRED_BEFORE_TOKEN_EXCHANGE", containsAll(client, "requireRootPeer(peerCredentials.uid)", "require(uid == 0)") && strings.Contains(tests, "deniesNonRootSocketPeer")},
 		{"NO_UNAUTHORIZED_NATIVE_FALLBACK", !strings.Contains(strings.ToLower(client), "rclone copy") && !strings.Contains(client, "ProcessBuilder")},
 		{"VALIDATE_BEFORE_NETWORK", containsAll(client, "require(validPath(path))", "require(operation in operations)")},
 		{"MALICIOUS_ARGUMENT_TESTS", containsAll(tests, "deniesWriteOperationsBeforeConnecting", "deniesPathEscapeBeforeConnecting")},

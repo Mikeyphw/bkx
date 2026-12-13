@@ -65,7 +65,7 @@ func Create(spec models.ArchiveCreateSpec, implicitDefault bool, progress func(i
 	if validated.SkipSymlinks {
 		policy = fsutil.SymlinkSkip
 	}
-	manifest, err := fsutil.BuildSourceManifest(validated.Sources, validated.Includes, validated.Excludes, output, policy)
+	manifest, err := fsutil.BuildProviderManifest(validated.Sources, validated.ProviderSources, validated.Includes, validated.Excludes, output, policy)
 	if err != nil {
 		return CreateResult{}, err
 	}
@@ -276,6 +276,25 @@ func writeTarStream(out io.Writer, manifest fsutil.SourceManifest, algorithm str
 	filesDone := 0
 	var bytesDone int64
 	for _, entry := range manifest.Entries {
+		if entry.Provider != nil {
+			err := tw.WriteHeader(&tar.Header{Name: entry.ArchiveName, Mode: 0600, Size: entry.Size, Typeflag: tar.TypeReg, ModTime: time.Unix(0, 0)})
+			if err == nil {
+				_, err = entry.Provider.Copy(tw)
+			}
+			if err != nil {
+				_ = tw.Close()
+				if compressor != nil {
+					_ = compressor.Close()
+				}
+				return err
+			}
+			filesDone++
+			bytesDone += entry.Size
+			if progress != nil {
+				progress(filesDone, bytesDone)
+			}
+			continue
+		}
 		info, err := os.Lstat(entry.Path)
 		if err != nil {
 			_ = tw.Close()
@@ -404,6 +423,25 @@ func writeZipArchive(out io.Writer, manifest fsutil.SourceManifest, profile mode
 	filesDone := 0
 	var bytesDone int64
 	for _, entry := range manifest.Entries {
+		if entry.Provider != nil {
+			hdr := &zip.FileHeader{Name: entry.ArchiveName, Method: method}
+			hdr.SetMode(0600)
+			hdr.SetModTime(time.Date(1980, 1, 1, 0, 0, 0, 0, time.UTC))
+			dst, err := zw.CreateHeader(hdr)
+			if err == nil {
+				_, err = entry.Provider.Copy(dst)
+			}
+			if err != nil {
+				_ = zw.Close()
+				return err
+			}
+			filesDone++
+			bytesDone += entry.Size
+			if progress != nil {
+				progress(filesDone, bytesDone)
+			}
+			continue
+		}
 		if entry.IsDir {
 			hdr := &zip.FileHeader{Name: strings.TrimSuffix(entry.ArchiveName, "/") + "/", Method: zip.Store}
 			hdr.SetMode(os.ModeDir | 0o755)

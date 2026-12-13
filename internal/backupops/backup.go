@@ -163,11 +163,20 @@ func Normalize(spec models.BackupSpec) (models.BackupSpec, *string, string, *str
 	if valid.ArchiveName != nil {
 		name = *valid.ArchiveName
 	} else {
-		prefix := filepath.Base(sources[0])
+		prefix := "backup"
+		if len(sources) > 0 {
+			prefix = filepath.Base(sources[0])
+		} else {
+			prefix = valid.ProviderSources[0].Ref.Name
+		}
 		if prefix == "." || prefix == string(filepath.Separator) || prefix == "" {
 			prefix = "backup"
 		}
-		name = validation.DeterministicName(prefix, sources...)
+		names := append([]string(nil), sources...)
+		for _, d := range valid.ProviderSources {
+			names = append(names, "provider:"+d.Ref.ID+":"+d.Ref.Name)
+		}
+		name = validation.DeterministicName(prefix, names...)
 		valid.ArchiveName = &name
 	}
 
@@ -207,7 +216,7 @@ func PlanBackup(spec models.BackupSpec) (Plan, error) {
 	if valid.SkipSymlinks {
 		policy = fsutil.SymlinkSkip
 	}
-	manifest, err := fsutil.BuildSourceManifest(valid.Sources, valid.Includes, valid.Excludes, *archivePath, policy)
+	manifest, err := fsutil.BuildProviderManifest(valid.Sources, valid.ProviderSources, valid.Includes, valid.Excludes, *archivePath, policy)
 	if err != nil {
 		return Plan{}, err
 	}
@@ -230,6 +239,16 @@ func PlanBackup(spec models.BackupSpec) (Plan, error) {
 		StepType: "archive", Description: "Create archive " + outputName, Source: source, Destination: archivePath,
 		FilesAffected: int64ptr(files), BytesAffected: int64ptr(bytes),
 		Details: map[string]any{"compression": valid.Compression.Algorithm, "split_size": valid.SplitSize}, Warnings: []string{},
+	}
+	if len(valid.ProviderSources) > 0 {
+		identities := []map[string]any{}
+		for _, doc := range valid.ProviderSources {
+			if err := doc.Seal(); err != nil {
+				return Plan{}, err
+			}
+			identities = append(identities, map[string]any{"ref": doc.Ref, "sha256": doc.SHA256})
+		}
+		archiveStep.Details["provider_documents"] = identities
 	}
 	steps := []PlanStep{archiveStep}
 	if destination != nil {
@@ -318,7 +337,7 @@ func Create(spec models.BackupSpec, implicitDefault bool, options Options) (Resu
 	}
 
 	archiveSpec := models.ArchiveCreateSpec{
-		Sources: valid.Sources, OutputPath: output, Includes: valid.Includes, Excludes: valid.Excludes,
+		Sources: valid.Sources, ProviderSources: valid.ProviderSources, OutputPath: output, Includes: valid.Includes, Excludes: valid.Excludes,
 		SplitSize: valid.SplitSize, Compression: valid.Compression, Verify: valid.Verify, DryRun: false, SkipSymlinks: valid.SkipSymlinks,
 	}
 	emit(options, "archiving", 0, 0)
@@ -824,6 +843,9 @@ func snapshotSpec(spec models.BackupSpec, destination, archivePath *string) map[
 		"compression": map[string]any{"algorithm": spec.Compression.Algorithm, "level": spec.Compression.Level},
 		"verify":      spec.Verify, "dry_run": spec.DryRun, "skip_symlinks": spec.SkipSymlinks,
 		"_resolved_destination": destination, "_archive_path": archivePath,
+	}
+	if len(spec.ProviderSources) > 0 {
+		values["provider_reselection_required"] = true
 	}
 	return map[string]any{"type": "BackupSpec", "values": values}
 }

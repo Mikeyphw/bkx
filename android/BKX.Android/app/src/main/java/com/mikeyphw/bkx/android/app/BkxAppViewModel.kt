@@ -351,6 +351,8 @@ sealed interface BkxHomeEvent {
     data class CompleteFilesystemProviderBatch(val requestId: String, val kind: PickerProviderKind, val uris: List<String>, val flags: Int) : BkxHomeEvent
     data class AddBackupSource(val source: BackupSourceSelection) : BkxHomeEvent
     data class RemoveBackupSource(val identity: String) : BkxHomeEvent
+    data class StageStreamingArchive(val archive: ArchiveLocation) : BkxHomeEvent
+    data object StageStreamingBackupSources : BkxHomeEvent
     data class FilesystemPickerError(val requestId: String, val message: String) : BkxHomeEvent
     data class ConsumeEditorStorageSelection(val ownerKey: String) : BkxHomeEvent
     data class RefreshStorageVolumes(val requestId: String) : BkxHomeEvent
@@ -532,6 +534,8 @@ class BkxAppViewModel(
 
             is BkxHomeEvent.AddBackupSource -> addBackupSources(listOf(event.source))
             is BkxHomeEvent.RemoveBackupSource -> onEvent(BkxHomeEvent.UpdateBackupDraft(_state.value.backupPlanning.draft.removeSource(event.identity)))
+            is BkxHomeEvent.StageStreamingArchive -> stageStreamingArchive(event.archive, forRestore = false)
+            BkxHomeEvent.StageStreamingBackupSources -> stageStreamingBackupSources()
             is BkxHomeEvent.UpdateBackupDraft -> {
                 nativeChrootPreview = null
                 val normalizedDraft = when {
@@ -541,7 +545,10 @@ class BkxAppViewModel(
                         event.draft.copy(engine = BackupEngineKind.Bakery, repositoryId = null)
                     else -> event.draft
                 }
-                val oldOutput = _state.value.backupPlanning.draft.destination?.providerDestination
+                val oldDraft = _state.value.backupPlanning.draft
+                val retained = normalizedDraft.sources.mapNotNull { it.providerStream?.ref?.id }.toSet()
+                oldDraft.sources.mapNotNull { it.providerStream?.ref?.id }.filterNot { it in retained }.forEach { providerStagingPort?.releaseStreamingDocument(it) }
+                val oldOutput = oldDraft.destination?.providerDestination
                 val next = if (normalizedDraft.engine != BackupEngineKind.Bakery && normalizedDraft.destination?.providerDestination != null) normalizedDraft.copy(destination = null) else normalizedDraft
                 if (oldOutput != null && oldOutput != next.destination?.providerDestination) providerDestinationPort?.discard(oldOutput)
                 _state.update { current -> current.copy(backupPlanning = BackupPlanningUiState(draft = next)) }
@@ -920,7 +927,7 @@ class BkxAppViewModel(
         val output = draft.destination?.providerDestination
         executeRequest(request, recordInHistory = true, feedbackDestination = BkxDestination.Backup,
             publication = output,
-            onFailure = { failure -> if (output != null) clearBackupPreviewIfCurrent(draft.fingerprint(), failure.message) },
+            onFailure = { failure -> if (output != null || draft.sources.any { it.providerStream != null }) clearBackupPreviewIfCurrent(draft.fingerprint(), failure.message) },
             beforeDispatch = { currentBackupFingerprint() == draft.fingerprint() && providerSourcesReady(draft) && providerDestinationReady(draft) }) { result ->
             if (result.status == BridgeResultStatus.Success) {
                 if (draft.engine == com.mikeyphw.bkx.android.core.backup.BackupEngineKind.Restic) {
@@ -1031,7 +1038,7 @@ class BkxAppViewModel(
                     }
                 _state.update { current ->
                     val currentSelected = current.archiveReadOnly.selectedArchive
-                    val selectedStillPresent = currentSelected == null || archives.any { it.archive.archiveId == currentSelected.archiveId && it.archive.stagedPath == currentSelected.stagedPath }
+                    val selectedStillPresent = currentSelected == null || currentSelected.providerStream != null || archives.any { it.archive.archiveId == currentSelected.archiveId && it.archive.stagedPath == currentSelected.stagedPath }
                     current.copy(
                         archiveReadOnly = current.archiveReadOnly.copy(
                             listState = ArchiveWorkflowUiState.Content(archives),
@@ -1055,6 +1062,7 @@ class BkxAppViewModel(
     }
 
     private fun loadArchiveDetails(archive: ArchiveLocation) {
+        _state.value.archiveReadOnly.selectedArchive?.providerStream?.ref?.id?.takeIf { it != archive.providerStream?.ref?.id }?.let { providerStagingPort?.releaseStreamingDocument(it) }
         navigate { current ->
             current.copy(
                 selectedDestination = BkxDestination.Archives,
@@ -1141,7 +1149,26 @@ class BkxAppViewModel(
         }
     }
 
+    private fun stageStreamingArchive(archive: ArchiveLocation, forRestore: Boolean) {
+        val stream = archive.providerStream ?: return
+        if (currentArchiveId() != archive.archiveId) return
+        stageProvider("archive", { currentArchiveId().orEmpty() }) { isCurrent ->
+            val port = requireNotNull(providerStagingPort)
+            check(port.lookupStreamingDocument(stream.ref.id) == stream) { "Provider permission expired. Pick the archive again." }
+            val staged = port.stageDocument(stream.uri)
+            if (!isCurrent()) { withContext(Dispatchers.IO) { check(port.releaseStagingLease(staged.leaseId)) }; return@stageProvider }
+            port.releaseStreamingDocument(stream.ref.id)
+            _state.update { it.copy(providerImportInProgress = false, providerImportMessage = "Archive staged for local access.", archiveReadOnly = it.archiveReadOnly.copy(infoState = ArchiveWorkflowUiState.Idle, browsePage = null, verification = com.mikeyphw.bkx.android.core.archives.ArchiveVerificationUiState.NotStarted)) }
+            val local = archiveLocation(staged.stagedPath)
+            if (forRestore) prepareRestore(local) else loadArchiveDetails(local)
+        }
+    }
+
     private fun prepareRestore(archive: ArchiveLocation) {
+        if (archive.providerStream != null) {
+            stageStreamingArchive(archive, forRestore = true)
+            return
+        }
         val current = _state.value.restore.draft
         navigate { state ->
             state.copy(
@@ -1806,26 +1833,69 @@ class BkxAppViewModel(
     private fun importProviderBackupSources(uris: List<String>, kind: UserSelectionKind) = stageProvider("backup sources", ::currentBackupFingerprint) { isCurrent ->
         val port = requireNotNull(providerStagingPort) { "Provider staging is unavailable." }
         val staged = mutableListOf<ProviderStagedItem>()
+        val streams = mutableListOf<com.mikeyphw.bkx.android.core.files.ProviderStreamSelection>()
+        val added = mutableListOf<BackupSourceSelection>()
+        val draft = _state.value.backupPlanning.draft
+        val direct = draft.engine == BackupEngineKind.Bakery && kind == UserSelectionKind.Document &&
+            _state.value.settings.rootAccessMode != com.mikeyphw.bkx.android.core.settings.RootAccessMode.Required &&
+            draft.sources.none { it.originalUri == null && it.storageEndpoint is com.mikeyphw.bkx.android.core.files.StorageEndpoint.PrivilegedPath }
         var accepted = false
         try {
+            var remaining = MAX_PROVIDER_STAGED_BYTES - draft.sources.sumOf { it.providerBytes ?: 0L }
+            check(remaining >= 0L) { "Provider selection exceeds the combined read budget." }
             for (uri in uris) {
                 if (!isCurrent()) return@stageProvider
-                val remaining = MAX_PROVIDER_STAGED_BYTES - staged.sumOf { it.bytesCopied }
-                val item = if (kind == UserSelectionKind.Tree) port.stageTree(uri, remaining) else port.stageDocument(uri, remaining)
-                staged += item
-                check(item.bytesCopied <= remaining) { "Combined provider import exceeds the staging size limit." }
+                val stream = if (direct) port.inspectStreamingDocument(uri, remaining) else null
+                if (stream != null) {
+                    streams += stream
+                    added += BackupSourceSelection.streaming(stream)
+                    remaining -= stream.ref.size
+                } else {
+                    val item = if (kind == UserSelectionKind.Tree) port.stageTree(uri, remaining) else port.stageDocument(uri, remaining)
+                    staged += item
+                    added += BackupSourceSelection.provider(item)
+                    remaining -= item.bytesCopied
+                }
+                check(remaining >= 0L) { "Combined provider selection exceeds the size limit." }
             }
             if (!isCurrent()) return@stageProvider
-            accepted = addBackupSources(staged.map { BackupSourceSelection.provider(it) })
+            accepted = addBackupSources(added)
             check(accepted) { "The imported selections could not be added to this backup." }
-            val retained = staged.count { it.grant?.state == UriGrantState.Active }
             _state.update { current -> current.copy(providerImportInProgress = false,
-                providerImportMessage = "Imported ${staged.sumOf { it.filesCopied }} provider files. $retained/${staged.size} read grants retained; staging is temporary.") }
+                providerImportMessage = "Selected ${streams.size} directly streamed documents and ${staged.sumOf { it.filesCopied }} staged files. Provider grants remain required.") }
         } finally {
             if (!accepted) withContext(NonCancellable + Dispatchers.IO) {
-                val failures = staged.filterNot { port.releaseStagingLease(it.leaseId) }
-                check(failures.isEmpty()) { "Could not release unused provider staging." }
+                streams.forEach { port.releaseStreamingDocument(it.ref.id) }
+                check(staged.map { port.releaseStagingLease(it.leaseId) }.all { it }) { "Could not release unused provider staging." }
             }
+        }
+    }
+
+    private fun stageStreamingBackupSources() = stageProvider("provider documents for staging", ::currentBackupFingerprint) { isCurrent ->
+        val port = requireNotNull(providerStagingPort)
+        val draft = _state.value.backupPlanning.draft
+        val staged = mutableListOf<ProviderStagedItem>()
+        var accepted = false
+        try {
+            var remaining = MAX_PROVIDER_STAGED_BYTES - draft.sources.filter { it.providerStream == null }.sumOf { it.providerBytes ?: 0L }
+            val sources = draft.sources.map { item ->
+                val stream = item.providerStream
+                if (stream == null) item else {
+                    if (!isCurrent()) return@stageProvider
+                    check(port.lookupStreamingDocument(stream.ref.id) == stream) { "Provider selection expired. Pick the document again." }
+                    val copy = port.stageDocument(stream.uri, remaining)
+                    staged += copy
+                    remaining -= copy.bytesCopied
+                    check(remaining >= 0L)
+                    BackupSourceSelection.provider(copy)
+                }
+            }
+            if (!isCurrent()) return@stageProvider
+            onEvent(BkxHomeEvent.UpdateBackupDraft(draft.copy(source = sources.firstOrNull(), additionalSources = sources.drop(1))))
+            accepted = true
+            _state.update { it.copy(providerImportInProgress = false, providerImportMessage = "Provider documents staged. Preview the backup again.") }
+        } finally {
+            if (!accepted) withContext(NonCancellable + Dispatchers.IO) { check(staged.map { port.releaseStagingLease(it.leaseId) }.all { it }) }
         }
     }
 
@@ -1860,8 +1930,13 @@ class BkxAppViewModel(
     private fun providerSourcesReady(draft: BackupPlanDraft): Boolean {
         if (_state.value.providerImportInProgress) return false
         val port = providerStagingPort
+        if (draft.sources.any { it.providerStream != null } && (_state.value.settings.rootAccessMode == com.mikeyphw.bkx.android.core.settings.RootAccessMode.Required || draft.sources.any { it.originalUri == null && it.storageEndpoint is com.mikeyphw.bkx.android.core.files.StorageEndpoint.PrivilegedPath })) {
+            clearBackupPreviewIfCurrent(draft.fingerprint(), "Stage provider documents before using the privileged engine.")
+            return false
+        }
         val unavailable = draft.sources.firstOrNull { item ->
-            if (item.originalUri == null) false else {
+            if (item.providerStream != null) port?.lookupStreamingDocument(item.providerStream.ref.id) != item.providerStream
+            else if (item.originalUri == null) false else {
                 val lease = item.stagingLeaseId
                 val path = item.filesystemPath
                 val expires = item.stagingExpiresAt
@@ -1877,6 +1952,15 @@ class BkxAppViewModel(
 
     private fun importProviderArchive(uri: String) = stageProvider("archive", { currentArchiveId().orEmpty() }) { isCurrent ->
         val port = requireNotNull(providerStagingPort) { "Provider staging is unavailable." }
+        if (_state.value.settings.rootAccessMode != com.mikeyphw.bkx.android.core.settings.RootAccessMode.Required) {
+            val stream = port.inspectStreamingDocument(uri)
+            if (stream != null) {
+                if (!isCurrent()) { port.releaseStreamingDocument(stream.ref.id); return@stageProvider }
+                _state.update { it.copy(providerImportInProgress = false, providerImportMessage = "Selected ${stream.ref.name} for direct provider browsing.") }
+                loadArchiveDetails(ArchiveLocation("provider:${stream.ref.id}", stream.ref.name, "", stream))
+                return@stageProvider
+            }
+        }
         val staged = port.stageDocument(uri)
         if (!isCurrent()) {
             val cleaned = withContext(Dispatchers.IO) { port.releaseStagingLease(staged.leaseId) }

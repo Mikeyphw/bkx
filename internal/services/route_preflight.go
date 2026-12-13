@@ -156,6 +156,9 @@ func (d *Dispatcher) savedRouteRequirements(r *routeRequirements, spec models.Op
 func (d *Dispatcher) operationRouteRequirements(op string, p map[string]any) (routeRequirements, error) {
 	var r routeRequirements
 	var err error
+	if _, err := providerRefs(op, p); err != nil {
+		return r, err
+	}
 	switch op {
 	case "filesystem.list", "filesystem.stat":
 		var path string

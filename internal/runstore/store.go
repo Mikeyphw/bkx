@@ -538,6 +538,9 @@ func ReplayOperation(record models.RunRecord) (models.OperationSpecV2, error) {
 	if typed, ok := values["values"].(map[string]any); ok {
 		values = typed
 	}
+	if values["provider_reselection_required"] == true {
+		return models.OperationSpecV2{}, berror.Validation("Provider documents must be selected again; this run cannot be replayed", nil)
+	}
 	delete(values, "_resolved_destination")
 	delete(values, "_archive_path")
 	op := ""

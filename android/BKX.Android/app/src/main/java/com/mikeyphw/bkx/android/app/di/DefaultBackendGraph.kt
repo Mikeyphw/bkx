@@ -96,7 +96,7 @@ object DefaultBackendGraph {
         backendInstance ?: run {
             val appContext = context.stableApplicationContext()
             val settings = sharedSettingsStore(appContext)
-            val local = GoNativeGateway(appContext)
+            val local = GoNativeGateway(appContext, providerStaging = providerStaging(appContext))
             val root = rootClient(appContext)
             EmbeddedBkxBackend(
                 gateway = RootAwareGateway(

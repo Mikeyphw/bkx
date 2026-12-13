@@ -58,8 +58,25 @@ interface ProviderStagingPort {
     fun prepareReadSelection(selection: ProviderReadSelection): PersistedUriGrantRecord? = null
     fun hasPersistedReadGrant(uri: String): Boolean = false
     fun validateStagedSource(leaseId: String, path: String, expiresAt: Long): Boolean = false
+    suspend fun inspectStreamingDocument(uri: String, maxBytes: Long = MAX_PROVIDER_STAGED_BYTES): ProviderStreamSelection? = null
+    fun lookupStreamingDocument(id: String): ProviderStreamSelection? = null
+    fun releaseStreamingDocument(id: String) { }
     suspend fun stageDocument(uri: String, maxBytes: Long = MAX_PROVIDER_STAGED_BYTES): ProviderStagedItem
     suspend fun stageTree(uri: String, maxBytes: Long = MAX_PROVIDER_STAGED_BYTES): ProviderStagedItem
     fun releaseStagingLease(leaseId: String): Boolean = false
     fun isStagingLeaseActive(leaseId: String): Boolean = false
+}
+
+/** Transient app-only selection. The Go wire receives only the opaque identity, name and size. */
+data class ProviderDocumentRef(val id: String, val name: String, val size: Long) {
+    init {
+        require(Regex("[0-9a-f]{32}").matches(id))
+        require(name.isNotBlank() && name == name.trim() && name !in setOf(".", "..") && name.none { it == '/' || it == '\\' || it.isISOControl() } && name.toByteArray(Charsets.UTF_8).size <= 255)
+        require(size in 0..MAX_PROVIDER_STAGED_BYTES)
+    }
+}
+
+data class ProviderStreamSelection(val ref: ProviderDocumentRef, val uri: String, val grant: PersistedUriGrantRecord?, val expiresAt: Long) {
+    override fun toString(): String = "ProviderStreamSelection(ref=$ref, expiresAt=$expiresAt)"
+    init { require(ContentUriPathPolicy.isContentUri(uri) && !isProviderTreeRoot(uri)); require(grant == null || (grant.uri == uri && grant.read && grant.kind == UserSelectionKind.Document)); require(expiresAt > 0) }
 }

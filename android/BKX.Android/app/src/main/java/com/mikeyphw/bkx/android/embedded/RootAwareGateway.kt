@@ -69,7 +69,8 @@ class RootAwareGateway internal constructor(
         }
         try {
             val mode = modeProvider()
-            val safOnly = (request.payload["saf_stage_only"] as? JsonPrimitive)?.booleanOrNull == true
+            val providerStream = com.mikeyphw.bkx.android.core.files.providerDocumentRefs(request.operation, request.payload).isNotEmpty()
+            val safOnly = providerStream || (request.payload["saf_stage_only"] as? JsonPrimitive)?.booleanOrNull == true
             if (session.isCancelled()) return cancelled(id)
             var binding: String? = null
             var route = RootExecutionRoute.Local
@@ -162,7 +163,7 @@ class RootAwareGateway internal constructor(
     private fun cancelled(id: String) = BridgeJson.json.encodeToString(BridgeResultEnvelope(1, id, BridgeResultStatus.Cancelled, "Cancelled before storage execution."))
     private fun failure(id: String, code: String, text: String) = BridgeJson.json.encodeToString(BridgeResultEnvelope(1, id, BridgeResultStatus.Failure, text, listOf(BridgeError(code, text))))
     private fun denied(id: String, safOnly: Boolean) = failure(id, "permission_denied", if (safOnly)
-        "Provider publication requires the app-owned engine; privileged provider access is not supported."
+        "Provider access requires the app-owned engine. Stage provider documents or choose locally accessible paths; privileged provider access is not supported."
     else "Selected paths require root access. Enable the preferred or required root route and grant BKX access, or choose an accessible location.")
 
     private companion object {

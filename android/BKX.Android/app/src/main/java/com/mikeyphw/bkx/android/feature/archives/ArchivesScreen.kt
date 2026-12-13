@@ -371,7 +371,7 @@ private fun ArchiveDetailPane(
 private fun ArchiveOverview(state: BkxHomeUiState, archive: ArchiveLocation, onEvent: (BkxHomeEvent) -> Unit) {
     val archives = state.archiveReadOnly
     BkxSurfaceCard {
-        Text(archive.stagedPath, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(if (archive.providerStream != null) "Android SAF · direct stream" else archive.stagedPath, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         when (val infoState = archives.infoState) {
             ArchiveWorkflowUiState.Idle -> Text("Open the archive to load details.")
             ArchiveWorkflowUiState.Loading -> Text("Reading archive metadata…")
@@ -391,6 +391,7 @@ private fun ArchiveOverview(state: BkxHomeUiState, archive: ArchiveLocation, onE
             }
         }
         BkxDivider()
+        if (archive.providerStream != null) OutlinedButton(onClick = { onEvent(BkxHomeEvent.StageStreamingArchive(archive)) }, enabled = !state.providerImportInProgress, modifier = Modifier.fillMaxWidth()) { Text("Stage provider archive") }
         OutlinedButton(onClick = { onEvent(BkxHomeEvent.VerifyArchive(archive)) }, modifier = Modifier.fillMaxWidth()) { Text("Verify archive") }
         Button(onClick = { onEvent(BkxHomeEvent.PrepareRestore(archive)) }, modifier = Modifier.fillMaxWidth()) { Text("Restore from this archive") }
     }

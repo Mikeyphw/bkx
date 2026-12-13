@@ -103,6 +103,7 @@ data class RestoreDraft(
 
     fun validationIssues(): List<RestoreValidationIssue> = buildList {
         if (archive == null) add(RestoreValidationIssue.MissingArchive)
+        if (archive?.providerStream != null) add(RestoreValidationIssue.UnsafeDestination("Stage the selected provider archive before restoring."))
         if (destination == null) {
             add(RestoreValidationIssue.MissingDestination)
         }

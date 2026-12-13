@@ -19,6 +19,7 @@ import (
 
 	"bkx/internal/berror"
 	"bkx/internal/hashing"
+	"bkx/internal/providerstream"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -136,28 +137,107 @@ func List(path string, filter *string, page, pageSize int) (ListResult, error) {
 	return ListResult{Success: true, ArchivePath: target, Entries: pageEntries, TotalEntries: total, Page: page, PageSize: pageSize, FilterPattern: filter}, nil
 }
 
+type archiveInput struct {
+	path     string
+	provider *providerstream.Source
+}
+
+func (a archiveInput) label() string {
+	if a.provider != nil {
+		return "embedded://provider/" + a.provider.Ref.ID
+	}
+	return a.path
+}
+func providerArchive(s *providerstream.Source) (archiveInput, error) {
+	if err := s.Validate(); err != nil {
+		return archiveInput{}, err
+	}
+	return archiveInput{provider: s}, nil
+}
+func InfoProvider(s *providerstream.Source) (InfoResult, error) {
+	a, e := providerArchive(s)
+	if e != nil {
+		return InfoResult{}, e
+	}
+	r, e := a.info()
+	if e == nil {
+		e = s.Validate()
+	}
+	return r, e
+}
+func BrowseProvider(s *providerstream.Source, opts BrowseOptions) (BrowseResult, error) {
+	a, e := providerArchive(s)
+	if e != nil {
+		return BrowseResult{}, e
+	}
+	r, e := a.browse(opts)
+	if e == nil {
+		e = s.Validate()
+	}
+	return r, e
+}
+func VerifyProvider(s *providerstream.Source) (VerifyResult, error) {
+	a, e := providerArchive(s)
+	if e != nil {
+		return VerifyResult{}, e
+	}
+	if e = s.Seal(); e != nil {
+		return VerifyResult{}, e
+	}
+	// Apply existing archive budgets before expanding archive contents.
+	if _, _, e = a.readEntries(false); e != nil {
+		return VerifyResult{}, e
+	}
+	format, e := a.detectFormat()
+	if e != nil {
+		return VerifyResult{}, e
+	}
+	hashes := map[string]string{"sha256": s.SHA256}
+	var r VerifyResult
+	if format == "zip" {
+		r = a.verifyZip(hashes)
+	} else {
+		r = a.verifyTar(hashes)
+	}
+	if e = s.Seal(); e != nil {
+		return VerifyResult{}, e
+	}
+	return r, nil
+}
 func Info(path string) (InfoResult, error) {
 	target, err := canonicalArchive(path)
 	if err != nil {
 		return InfoResult{}, err
 	}
-	entries, format, err := readEntries(target, false)
+	return (archiveInput{path: target}).info()
+}
+func (a archiveInput) info() (InfoResult, error) {
+	target := a.label()
+	entries, format, err := a.readEntries(false)
 	if err != nil {
 		return InfoResult{}, err
 	}
-	st, err := os.Stat(target)
-	if err != nil {
-		return InfoResult{}, mapPathError(target, err)
+	createdAt := int64(0)
+	if a.provider == nil {
+		st, err := os.Stat(a.path)
+		if err != nil {
+			return InfoResult{}, mapPathError(target, err)
+		}
+		createdAt = st.ModTime().Unix()
 	}
-	createdAt := st.ModTime().Unix()
 	for i, entry := range entries {
 		if i == 0 || entry.MtimeNS/1_000_000_000 < createdAt {
 			createdAt = entry.MtimeNS / 1_000_000_000
 		}
 	}
-	totalSize, err := LogicalSize(target)
-	if err != nil {
-		return InfoResult{}, err
+	var totalSize int64
+	if a.provider != nil {
+		totalSize = a.provider.Ref.Size
+	} else {
+		totalSize, err = LogicalSize(a.path)
+		if err != nil {
+			return InfoResult{}, err
+		}
 	}
 	var uncompressed int64
 	for _, entry := range entries {
@@ -177,6 +257,10 @@ func Browse(path string, opts BrowseOptions) (BrowseResult, error) {
 	if err != nil {
 		return BrowseResult{}, err
 	}
+	return (archiveInput{path: target}).browse(opts)
+}
+func (a archiveInput) browse(opts BrowseOptions) (BrowseResult, error) {
+	target := a.label()
 	if opts.Limit < 1 || opts.Limit > 1000 {
 		return BrowseResult{}, berror.Validation("limit must be between 1 and 1000", map[string]any{"limit": opts.Limit})
 	}
@@ -201,7 +285,7 @@ func Browse(path string, opts BrowseOptions) (BrowseResult, error) {
 	if opts.SortOrder != "asc" && opts.SortOrder != "desc" {
 		return BrowseResult{}, berror.Validation("sort_order must be asc or desc", nil)
 	}
-	entries, _, err := readEntries(target, false)
+	entries, _, err := a.readEntries(false)
 	if err != nil {
 		return BrowseResult{}, err
 	}
@@ -299,8 +383,12 @@ func Verify(path string, algorithms []string) (VerifyResult, error) {
 }
 
 func verifyZip(path string, checksums map[string]string) VerifyResult {
+	return (archiveInput{path: path}).verifyZip(checksums)
+}
+func (a archiveInput) verifyZip(checksums map[string]string) VerifyResult {
+	path := a.label()
 	result := VerifyResult{ArchivePath: path, ChecksumsValid: true, StructureValid: true, ArchiveChecksums: checksums, FailedEntries: []string{}, Warnings: []string{}, Errors: []string{}}
-	zr, err := openZipArchive(path)
+	zr, err := a.openZip()
 	if err != nil {
 		result.StructureValid = false
 		result.Errors = append(result.Errors, err.Error())
@@ -359,8 +447,12 @@ func verifyZip(path string, checksums map[string]string) VerifyResult {
 }
 
 func verifyTar(path string, checksums map[string]string) VerifyResult {
+	return (archiveInput{path: path}).verifyTar(checksums)
+}
+func (a archiveInput) verifyTar(checksums map[string]string) VerifyResult {
+	path := a.label()
 	result := VerifyResult{ArchivePath: path, ChecksumsValid: true, StructureValid: true, ArchiveChecksums: checksums, FailedEntries: []string{}, Warnings: []string{}, Errors: []string{}}
-	rc, _, err := openTarStream(path)
+	rc, _, err := a.openTar()
 	if err != nil {
 		result.StructureValid = false
 		result.Errors = append(result.Errors, err.Error())
@@ -483,12 +575,16 @@ func openZipPayload(file *zip.File) (io.ReadCloser, error) {
 }
 
 func readEntries(path string, payload bool) ([]Entry, string, error) {
-	format, err := detectFormat(path)
+	return (archiveInput{path: path}).readEntries(payload)
+}
+func (a archiveInput) readEntries(payload bool) ([]Entry, string, error) {
+	path := a.label()
+	format, err := a.detectFormat()
 	if err != nil {
 		return nil, "", err
 	}
 	if format == "zip" {
-		zr, err := openZipArchive(path)
+		zr, err := a.openZip()
 		if err != nil {
 			return nil, "", berror.WrapExternal("reading zip archive", path, "go-stdlib", err)
 		}
@@ -533,7 +629,7 @@ func readEntries(path string, payload bool) ([]Entry, string, error) {
 		}
 		return entries, "zip", nil
 	}
-	rc, _, err := openTarStream(path)
+	rc, _, err := a.openTar()
 	if err != nil {
 		return nil, "", err
 	}
@@ -613,12 +709,17 @@ func canonicalArchive(path string) (string, error) {
 	return abs, nil
 }
 
-func detectFormat(path string) (string, error) {
-	if zr, err := openZipArchive(path); err == nil {
+func detectFormat(path string) (string, error) { return (archiveInput{path: path}).detectFormat() }
+func (a archiveInput) detectFormat() (string, error) {
+	path := a.label()
+	if a.provider != nil {
+		path = a.provider.Ref.Name
+	}
+	if zr, err := a.openZip(); err == nil {
 		_ = zr.Close()
 		return "zip", nil
 	}
-	if ok, _ := probeTar(path); ok {
+	if ok, _ := a.probeTar(); ok {
 		return "tar", nil
 	}
 	suffix := strings.ToLower(path)
@@ -628,8 +729,9 @@ func detectFormat(path string) (string, error) {
 	return "", berror.Validation("Unsupported or unrecognized archive format", map[string]any{"archive_path": path})
 }
 
-func probeTar(path string) (bool, error) {
-	rc, _, err := openTarStream(path)
+func probeTar(path string) (bool, error) { return (archiveInput{path: path}).probeTar() }
+func (a archiveInput) probeTar() (bool, error) {
+	rc, _, err := a.openTar()
 	if err != nil {
 		return false, nil
 	}
@@ -694,15 +796,23 @@ func (z *zstdReadCloser) Close() error {
 
 type openedZip struct {
 	*zip.Reader
-	parts *multipartReaderAt
+	parts io.Closer
 }
 
-func openZipArchive(path string) (*openedZip, error) {
+func openZipArchive(path string) (*openedZip, error) { return (archiveInput{path: path}).openZip() }
+func (a archiveInput) openZip() (*openedZip, error) {
+	if a.provider != nil {
+		return newOpenedZip(a.provider.Reader(), a.provider.Ref.Size, io.NopCloser(a.provider.Reader()))
+	}
+	path := a.path
 	parts, err := openMultipartReaderAt(path)
 	if err != nil {
 		return nil, err
 	}
-	zr, err := zip.NewReader(parts, parts.size)
+	return newOpenedZip(parts, parts.size, parts)
+}
+func newOpenedZip(reader io.ReaderAt, size int64, parts io.Closer) (*openedZip, error) {
+	zr, err := zip.NewReader(reader, size)
 	if err != nil {
 		_ = parts.Close()
 		return nil, err
@@ -719,7 +829,17 @@ func openZipArchive(path string) (*openedZip, error) {
 func (z *openedZip) Close() error { return z.parts.Close() }
 
 func openTarStream(path string) (io.ReadCloser, string, error) {
-	stream, err := openMultipartStream(path)
+	return (archiveInput{path: path}).openTar()
+}
+func (a archiveInput) openTar() (io.ReadCloser, string, error) {
+	path := a.label()
+	open := func() (io.ReadCloser, error) {
+		if a.provider != nil {
+			return io.NopCloser(a.provider.Reader()), nil
+		}
+		return openMultipartStream(a.path)
+	}
+	stream, err := open()
 	if err != nil {
 		return nil, "", mapPathError(path, err)
 	}
@@ -728,7 +848,7 @@ func openTarStream(path string) (io.ReadCloser, string, error) {
 	_ = stream.Close()
 	magic = magic[:n]
 
-	stream, err = openMultipartStream(path)
+	stream, err = open()
 	if err != nil {
 		return nil, "", mapPathError(path, err)
 	}

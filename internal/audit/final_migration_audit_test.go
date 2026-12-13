@@ -168,7 +168,7 @@ func TestGO19AndroidRootLocalAndNDKAudit(t *testing.T) {
 	}
 	mustContain(t, gateway, "const val ABI = \"arm64-v8a\"", "LOCAL_STATE_NAMESPACE = \""+audit.Android.LocalStateNamespace+"\"")
 	mustContain(t, rootService, "GoNativeGateway(baseContext, stateNamespace = ROOT_STATE_NAMESPACE)", "ROOT_STATE_NAMESPACE = \""+audit.Android.RootStateNamespace+"\"")
-	mustContain(t, graph, "GoNativeGateway(appContext)", "RootAwareGateway")
+	mustContain(t, graph, "GoNativeGateway(appContext, providerStaging = providerStaging(appContext))", "RootAwareGateway")
 }
 
 func TestGO19RunHistoryCompatibilityEvidenceIsStillActive(t *testing.T) {

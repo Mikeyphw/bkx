@@ -272,8 +272,13 @@ func expandHome(path string) (string, error) {
 }
 
 func ValidateBackupSpec(spec models.BackupSpec) (models.BackupSpec, error) {
-	if len(spec.Sources) == 0 {
+	if len(spec.Sources)+len(spec.ProviderSources) == 0 {
 		return models.BackupSpec{}, berror.Validation("At least one source path is required", nil)
+	}
+	for _, doc := range spec.ProviderSources {
+		if err := doc.Validate(); err != nil {
+			return models.BackupSpec{}, err
+		}
 	}
 	for _, source := range spec.Sources {
 		trimmed := strings.TrimSpace(source)
@@ -308,7 +313,7 @@ func ValidateBackupSpec(spec models.BackupSpec) (models.BackupSpec, error) {
 }
 
 func ValidateArchiveCreateSpec(spec models.ArchiveCreateSpec) (models.ArchiveCreateSpec, error) {
-	if len(spec.Sources) == 0 {
+	if len(spec.Sources)+len(spec.ProviderSources) == 0 {
 		return models.ArchiveCreateSpec{}, berror.Validation("Archive sources must be a non-empty tuple of Path objects", nil)
 	}
 	if strings.TrimSpace(spec.OutputPath) == "" {

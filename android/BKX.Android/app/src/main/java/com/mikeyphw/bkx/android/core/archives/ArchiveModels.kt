@@ -15,14 +15,15 @@ data class ArchiveLocation(
     val archiveId: String,
     val displayName: String,
     val stagedPath: String,
+    val providerStream: com.mikeyphw.bkx.android.core.files.ProviderStreamSelection? = null,
 ) {
-    val storageEndpoint: StorageEndpoint? get() = AndroidPathPolicy.storageEndpoint(stagedPath)
+    val storageEndpoint: StorageEndpoint? get() = providerStream?.let { StorageEndpoint.SafDocument(it.uri) } ?: AndroidPathPolicy.storageEndpoint(stagedPath)
     init {
         require(archiveId.isNotBlank()) { "Archive id must not be blank." }
         require(displayName.isNotBlank()) { "Archive display name must not be blank." }
-        require(stagedPath.isNotBlank()) { "Archive staged path must not be blank." }
+        require(stagedPath.isNotBlank() != (providerStream != null)) { "Archive needs a path or one provider document." }
         ContentUriPathPolicy.requireNotContentUriPath(stagedPath)
-        require(stagedPath.startsWith("/") || stagedPath.startsWith("rclone://", ignoreCase = true)) {
+        require(providerStream != null || stagedPath.startsWith("/") || stagedPath.startsWith("rclone://", ignoreCase = true)) {
             "Archive staged path must be an absolute filesystem path or a credential-free rclone:// location."
         }
     }

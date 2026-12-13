@@ -373,13 +373,14 @@ private fun BackupSourceSection(
                 if (item.kind == com.mikeyphw.bkx.android.core.backup.BackupSourceKind.Chroot) {
                     LocationSummary(item.label, "Managed by chrootctl", "Chroot")
                 } else {
-                    val path = requireNotNull(item.filesystemPath)
+                    val path = item.filesystemPath.orEmpty()
                     val provider = item.originalUri != null
                     val access = if (item.providerGrant?.state == com.mikeyphw.bkx.android.core.files.UriGrantState.Active) "Retained read grant" else "Session import only"
-                    LocationSummary(item.label, if (provider) access else path, if (provider) "Android SAF · staged" else locationKind(path, state.rootAvailable))
+                    LocationSummary(item.label, if (provider) access else path, if (item.providerStream != null) "Android SAF · direct stream" else if (provider) "Android SAF · staged" else locationKind(path, state.rootAvailable))
                 }
                 TextButton(onClick = { onEvent(BkxHomeEvent.RemoveBackupSource(item.identity)) }, enabled = !state.providerImportInProgress) { Text("Remove ${item.label}") }
             }
+            if (draft.sources.any { it.providerStream != null }) TextButton(onClick = { onEvent(BkxHomeEvent.StageStreamingBackupSources) }, enabled = !state.providerImportInProgress) { Text("Stage provider documents") }
             TextButton(onClick = { onExpandedChange(!expanded) }, enabled = !state.providerImportInProgress) { Text(if (expanded) "Close choices" else "Add or change sources") }
         } else {
             Text("Choose what to back up", style = MaterialTheme.typography.titleMedium)

@@ -74,6 +74,54 @@ class AndroidProviderStagingManager(
         return actualReadGrant(selection.uri, selection.kind)
     }
 
+    private val streaming = mutableMapOf<String, com.mikeyphw.bkx.android.core.files.ProviderStreamSelection>()
+
+    override fun lookupStreamingDocument(id: String): com.mikeyphw.bkx.android.core.files.ProviderStreamSelection? = synchronized(streaming) {
+        val item = streaming[id] ?: return@synchronized null
+        if (item.expiresAt <= System.currentTimeMillis() || (item.grant != null && !hasPersistedReadGrant(item.uri))) {
+            streaming.remove(id); return@synchronized null
+        }
+        if (appContext.checkUriPermission(requireContentUri(item.uri), Process.myPid(), Process.myUid(), Intent.FLAG_GRANT_READ_URI_PERMISSION) != PackageManager.PERMISSION_GRANTED && !hasPersistedReadGrant(item.uri)) return@synchronized null
+        item
+    }
+    override fun releaseStreamingDocument(id: String) { synchronized(streaming) { streaming.remove(id) } }
+
+    override suspend fun inspectStreamingDocument(uri: String, maxBytes: Long): com.mikeyphw.bkx.android.core.files.ProviderStreamSelection? {
+        require(maxBytes in 0..MAX_PROVIDER_STAGED_BYTES)
+        var retainedId: String? = null
+        try { return withContext(Dispatchers.IO) {
+            val parsed = requireContentUri(uri)
+            require(!isProviderTreeRoot(uri))
+            val grant = prepareReadSelection(ProviderReadSelection(uri, UserSelectionKind.Document))
+            check(resolver.getType(parsed) != DocumentsContract.Document.MIME_TYPE_DIR) { "Choose a document, not a directory." }
+            val name = queryDisplayName(parsed).safeName("provider-file")
+            val size = resolver.openFileDescriptor(parsed, "r")?.use { descriptor ->
+                val info = android.system.Os.fstat(descriptor.fileDescriptor)
+                if (!android.system.OsConstants.S_ISREG(info.st_mode) || info.st_size < 0) return@withContext null
+                try { android.system.Os.lseek(descriptor.fileDescriptor, 0L, android.system.OsConstants.SEEK_CUR) }
+                catch (e: android.system.ErrnoException) { if (e.errno == android.system.OsConstants.ESPIPE || e.errno == android.system.OsConstants.EINVAL) return@withContext null; throw e }
+                info.st_size
+            } ?: error("Provider did not expose a readable descriptor.")
+            check(size <= maxBytes) { "Provider selection exceeds the remaining read budget." }
+            coroutineContext.ensureActive()
+            val id = java.util.UUID.randomUUID().toString().replace("-", "")
+            val safeName = name
+            if (safeName.toByteArray(Charsets.UTF_8).size > 255) return@withContext null
+            val ref = com.mikeyphw.bkx.android.core.files.ProviderDocumentRef(id, safeName, size)
+            val item = com.mikeyphw.bkx.android.core.files.ProviderStreamSelection(ref, uri, grant, System.currentTimeMillis() + STAGING_MAX_AGE_MS)
+            synchronized(streaming) {
+                streaming.entries.removeAll { it.value.expiresAt <= System.currentTimeMillis() }
+                check(streaming.size < 128) { "Too many live provider selections; remove or reselect existing documents." }
+                streaming[id] = item
+                retainedId = id
+            }
+            item
+        } } catch (error: Throwable) {
+            retainedId?.let(::releaseStreamingDocument)
+            throw error
+        }
+    }
+
     override fun validateStagedSource(leaseId: String, path: String, expiresAt: Long): Boolean =
         validProviderLease(stagingRoot, leaseId, path, expiresAt, System.currentTimeMillis())
 

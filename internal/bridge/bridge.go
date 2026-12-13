@@ -1,7 +1,9 @@
 package bridge
 
 import (
+	"bkx/internal/providerstream"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -270,7 +272,8 @@ func (r *RuntimeAdapter) Cancel(requestID string) Result {
 	return success(id, "Cancellation recorded for the embedded operation.", nil, nil)
 }
 
-func (r *RuntimeAdapter) Execute(raw string) Result {
+func (r *RuntimeAdapter) Execute(raw string) Result { return r.ExecuteWithProviders(raw, nil) }
+func (r *RuntimeAdapter) ExecuteWithProviders(raw string, registry *providerstream.Registry) Result {
 	requestID := "unknown"
 	started := time.Now()
 
@@ -281,6 +284,9 @@ func (r *RuntimeAdapter) Execute(raw string) Result {
 		return result
 	}
 	requestID = request.RequestID
+	if registry != nil {
+		defer registry.Release(requestID)
+	}
 
 	r.emit(requestID, "preparing", "Preparing embedded BKX operation.", floatPtr(0))
 	if r.isCancelled(requestID) {
@@ -307,9 +313,23 @@ func (r *RuntimeAdapter) Execute(raw string) Result {
 				r.emitService(requestID, p)
 			},
 		}
-		core, dispatchErr := r.services.Dispatch(ctx, request.Operation, request.Payload)
+		var core services.Result
+		refs, dispatchErr := services.ProviderRefs(request.Operation, request.Payload)
+		if dispatchErr == nil && len(refs) > 0 {
+			if registry == nil {
+				dispatchErr = berror.Validation("Provider descriptors require an app runtime session", nil)
+			} else {
+				ctx.ProviderSources, dispatchErr = registry.Take(requestID, request.Operation, refs, ctx.Cancelled)
+				if dispatchErr == nil {
+					defer registry.Finish(requestID)
+				}
+			}
+		}
+		if dispatchErr == nil {
+			core, dispatchErr = r.services.Dispatch(ctx, request.Operation, request.Payload)
+		}
 		switch {
-		case errors.Is(dispatchErr, services.ErrCancelled):
+		case errors.Is(dispatchErr, services.ErrCancelled) || errors.Is(dispatchErr, context.Canceled):
 			result = cancelled(requestID, "Operation cancelled.")
 		case dispatchErr != nil:
 			result = failure(requestID, dispatchErr)

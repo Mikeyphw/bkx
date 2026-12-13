@@ -1,0 +1,11 @@
+# STG07 — Native USB/SD discovery and browsing
+
+- Discover public removable Android volumes with `StorageManager`/`StorageVolume`. API 30+ uses the actual exposed directory. API 24–29 and vendor fallback require an exact app-owned external-files suffix, an actual owning removable StorageVolume and matching mounted state. No guessed path from a UUID, USB vendor ID or provider URI.
+- Catalog identities prefer a unique normalized volume UUID. Missing or duplicated UUIDs are current mount-path identities only; contradictory observations are unavailable. Android's public volume API does not reliably distinguish USB from SD, so BKX displays the OS label and a neutral USB/SD classification, without claiming a USB device correlation.
+- Read-only volumes can be browsed as sources but cannot be selected as native destinations. Unmounted/unavailable observations are not advertised as usable, even under Preferred root policy. Existing generic root fallback remains; STG07 neither enumerates privileged-only mount roots nor mounts devices.
+- The shared picker renders discovered public volumes, provides manual refresh and refreshes on foreground media changes/StorageVolume callbacks. It clears affected listings and selection attempts on media changes, retains disconnected roots as unavailable for the active picker, and rechecks fresh identity and relevant access state before accepting a removable path. A replacement volume requires a new listing; no automatic remapping of a selected path.
+- Legacy serialized paths, SAF imports/publication, Rclone and Skybind remain unchanged. No root permission escalation, raw USB access, formatting, automatic mounting, or USB-triggered background jobs. Persistent job identity binding, operation-wide disconnect recovery and transactional removable publication remain STG11–STG13; privileged mount discovery remains STG08.
+
+## Qualification
+
+Host behavioral groups cover public path and app-directory validation, UUID deduplication and stable ordering, authoritative mounted-state precedence, disconnect and replacement invalidation, path alias matching, read-only source vs destination selection and stale listing controls. Hosted Android compilation/JVM tests and physical USB/SD mount/eject/reinsert validation remain independent acceptance gates.

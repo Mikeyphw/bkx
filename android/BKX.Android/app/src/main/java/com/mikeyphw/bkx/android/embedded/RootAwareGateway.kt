@@ -1,120 +1,173 @@
 package com.mikeyphw.bkx.android.embedded
 
+import com.mikeyphw.bkx.android.core.bridge.BridgeError
+import com.mikeyphw.bkx.android.core.bridge.BridgeJson
+import com.mikeyphw.bkx.android.core.bridge.BridgeRequestEnvelope
+import com.mikeyphw.bkx.android.core.bridge.BridgeRequestIdPolicy
+import com.mikeyphw.bkx.android.core.bridge.BridgeResultEnvelope
+import com.mikeyphw.bkx.android.core.bridge.BridgeResultStatus
 import com.mikeyphw.bkx.android.core.settings.RootAccessMode
 import com.mikeyphw.bkx.android.root.RootBkxServiceClient
-import com.mikeyphw.bkx.android.root.RootExecutionPolicy
-import com.mikeyphw.bkx.android.root.RootExecutionRequest
 import com.mikeyphw.bkx.android.root.RootExecutionRoute
-import java.util.concurrent.ConcurrentHashMap
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonElement
+import com.mikeyphw.bkx.android.root.RootFallbackPolicy
+import com.mikeyphw.bkx.android.root.RootRouteSession
+import java.util.UUID
+import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 
 class RootAccessRequiredException : IllegalStateException(
     "BKX root access is required but was not granted by the device root manager.",
 )
 
-/**
- * Pins every active request to either the local or privileged protocol-v1 route.
- *
- * GO13 makes both production routes Go-native on supported ARM64 devices. The local
- * route retains the explicit Python fallback for unsupported development ABIs, while
- * the privileged libsu route fails closed unless the packaged Go runtime is available
- * as UID 0. Root preference changes apply to the next request without process restart.
- */
-class RootAwareGateway(
+/** Read-only operation-specific preflight, followed by exactly one execution route. */
+class RootAwareGateway internal constructor(
     private val localGateway: EmbeddedRuntimeGateway,
-    private val rootClient: RootBkxServiceClient,
-    private val modeProvider: () -> RootAccessMode = { RootAccessMode.Preferred },
-    private val appProviderStagingRoot: String? = null,
+    private val rootGateway: EmbeddedRuntimeGateway,
+    private val rootAvailable: suspend () -> Boolean,
+    private val modeProvider: () -> RootAccessMode,
 ) : EmbeddedRuntimeGateway {
-    private val requestRoutes = ConcurrentHashMap<String, RootExecutionRoute>()
+    constructor(localGateway: EmbeddedRuntimeGateway, rootClient: RootBkxServiceClient,
+        modeProvider: () -> RootAccessMode = { RootAccessMode.Preferred }) : this(
+        localGateway, object : EmbeddedRuntimeGateway {
+            override suspend fun readinessJson() = rootClient.readinessJson()
+            override suspend fun executeJson(requestJson: String) = rootClient.executeJson(requestJson)
+            override suspend fun progressJson(requestId: String) = rootClient.progressJson(requestId)
+            override suspend fun cancelJson(requestId: String) = rootClient.cancelJson(requestId)
+        }, rootClient::rootAvailable, modeProvider,
+    )
 
-    override suspend fun readinessJson(): String = when (route()) {
-        RootExecutionRoute.Root -> rootClient.readinessJson()
-        RootExecutionRoute.Local -> localGateway.readinessJson()
-        RootExecutionRoute.Blocked -> throw RootAccessRequiredException()
+    private val lock = Any()
+    private val sessions = mutableMapOf<String, RootRouteSession>()
+    private val finished = LinkedHashSet<String>()
+    private val pendingCancel = LinkedHashSet<String>()
+
+    override suspend fun readinessJson(): String = when (modeProvider()) {
+        RootAccessMode.Disabled -> localGateway.readinessJson()
+        RootAccessMode.Required -> if (rootAvailable()) rootGateway.readinessJson() else throw RootAccessRequiredException()
+        RootAccessMode.Preferred -> {
+            try {
+                if (rootAvailable()) rootGateway.readinessJson() else localGateway.readinessJson()
+            } catch (exc: CancellationException) { throw exc }
+            catch (_: Exception) { localGateway.readinessJson() }
+        }
     }
 
     override suspend fun executeJson(requestJson: String): String {
-        val parsed = parseRequest(requestJson)
-        val selectedRoute = route(parsed.request)
-        if (selectedRoute == RootExecutionRoute.Blocked) throw RootAccessRequiredException()
-        check(!parsed.safStageOnly || selectedRoute == RootExecutionRoute.Local) { "SAF output staging requires the app-owned local engine route; privileged output publication is not available yet." }
-        requestRoutes[parsed.requestId] = selectedRoute
-        return try {
-            when (selectedRoute) {
-                RootExecutionRoute.Root -> rootClient.executeJson(requestJson)
-                RootExecutionRoute.Local -> localGateway.executeJson(requestJson)
-                RootExecutionRoute.Blocked -> error("Blocked route was already rejected.")
+        val request = BridgeJson.json.decodeFromString<BridgeRequestEnvelope>(requestJson)
+        val id = request.requestId
+        require(BINDING !in request.payload && request.operation != PROBE) { "Route preflight fields are reserved for the gateway." }
+        val session = synchronized(lock) {
+            check(id !in sessions && id !in finished) { "Request identity has already been used." }
+            RootRouteSession().also {
+                if (pendingCancel.remove(id)) it.cancel()
+                sessions[id] = it
             }
+        }
+        try {
+            val mode = modeProvider()
+            val safOnly = (request.payload["saf_stage_only"] as? JsonPrimitive)?.booleanOrNull == true
+            if (session.isCancelled()) return cancelled(id)
+            var binding: String? = null
+            var route = RootExecutionRoute.Local
+            val privilegedPicker = request.operation == "storage.privileged_mounts" ||
+                (request.operation in setOf("filesystem.list", "filesystem.stat") && "privileged_mount_identity" in request.payload)
+            if (mode == RootAccessMode.Required || privilegedPicker) {
+                if (mode == RootAccessMode.Disabled || safOnly || !rootAvailable()) return denied(id, safOnly)
+                route = RootExecutionRoute.Root
+            }
+            if (request.operation in STORAGE_OPERATIONS) {
+                val first = probe(request, session, route) ?: return cancelled(id)
+                if (first.status != BridgeResultStatus.Success) return resultFor(first, id)
+                val initial = assessment(first, request.operation)
+                binding = initial.second
+                if (initial.first) {
+                    if (route == RootExecutionRoute.Root) return denied(id, safOnly)
+                    val available = mode == RootAccessMode.Preferred && !safOnly && !session.isCancelled() && rootAvailable()
+                    route = RootFallbackPolicy.select(mode, true, available, safOnly)
+                    if (session.isCancelled()) return cancelled(id)
+                    if (route == RootExecutionRoute.Blocked) return denied(id, safOnly)
+                    val privileged = probe(request, session, route) ?: return cancelled(id)
+                    if (privileged.status != BridgeResultStatus.Success) return resultFor(privileged, id)
+                    val verified = assessment(privileged, request.operation)
+                    if (verified.first || verified.second != binding) return failure(id, "validation", "Storage identity changed or root access could not be verified; preview again.")
+                }
+            }
+            if (!session.beginExecution(route, id)) return cancelled(id)
+            val bound = if (binding == null) request else request.copy(payload = JsonObject(request.payload + (BINDING to JsonPrimitive(binding))))
+            // Once dispatched, return its result or propagate its failure; never retry as root.
+            return gateway(route).executeJson(BridgeJson.encodeRequest(bound))
         } finally {
-            requestRoutes.remove(parsed.requestId, selectedRoute)
-        }
-    }
-
-    override suspend fun progressJson(requestId: String): String = when (requestRoutes[requestId] ?: route()) {
-        RootExecutionRoute.Root -> rootClient.progressJson(requestId)
-        RootExecutionRoute.Local -> localGateway.progressJson(requestId)
-        RootExecutionRoute.Blocked -> throw RootAccessRequiredException()
-    }
-
-    override suspend fun cancelJson(requestId: String): String = when (requestRoutes[requestId] ?: route()) {
-        RootExecutionRoute.Root -> rootClient.cancelJson(requestId)
-        RootExecutionRoute.Local -> localGateway.cancelJson(requestId)
-        RootExecutionRoute.Blocked -> throw RootAccessRequiredException()
-    }
-
-    private fun parseRequest(requestJson: String): ParsedRootRequest {
-        val root = Json.parseToJsonElement(requestJson).jsonObject
-        val requestId = root["request_id"]
-            ?.jsonPrimitive
-            ?.content
-            ?.takeIf { it.isNotBlank() }
-            ?: throw IllegalArgumentException("Embedded BKX request is missing request_id.")
-        val operation = root["operation"]?.jsonPrimitive?.contentOrNull.orEmpty()
-        val paths = candidatePathsFrom(root["payload"]).distinct()
-        val safStageOnly = (root["payload"] as? JsonObject)?.get("saf_stage_only")?.jsonPrimitive?.contentOrNull == "true"
-        return ParsedRootRequest(requestId, RootExecutionRequest(operation = operation, candidatePaths = paths, appProviderStagingRoot = appProviderStagingRoot), safStageOnly)
-    }
-
-    private fun candidatePathsFrom(element: JsonElement?): List<String> = when (element) {
-        is JsonObject -> element.flatMap { (key, value) ->
-            val direct = if (PATH_KEYS.any { key.equals(it, ignoreCase = true) || key.endsWith("_$it", ignoreCase = true) }) {
-                stringValues(value)
-            } else {
-                emptyList()
+            synchronized(lock) {
+                sessions.remove(id)
+                remember(finished, id)
             }
-            direct + candidatePathsFrom(value)
         }
-        is JsonArray -> element.flatMap { candidatePathsFrom(it) }
-        else -> emptyList()
     }
 
-    private fun stringValues(element: JsonElement): List<String> = when (element) {
-        is JsonArray -> element.mapNotNull { runCatching { it.jsonPrimitive.contentOrNull }.getOrNull() }
-        is JsonObject -> candidatePathsFrom(element)
-        else -> listOfNotNull(runCatching { element.jsonPrimitive.contentOrNull }.getOrNull())
-    }.filter { it.isNotBlank() }
+    private suspend fun probe(request: BridgeRequestEnvelope, session: RootRouteSession, route: RootExecutionRoute): BridgeResultEnvelope? {
+        val id = "route-${UUID.randomUUID()}"
+        if (!session.beginProbe(route, id)) return null
+        val probe = BridgeRequestEnvelope(requestId = id, operation = PROBE, payload = JsonObject(mapOf(
+            "operation" to JsonPrimitive(request.operation), "payload" to request.payload,
+        )))
+        val raw = gateway(route).executeJson(BridgeJson.encodeRequest(probe))
+        if (session.isCancelled()) return null
+        return BridgeJson.parseFinalResult(raw, id)
+    }
 
-    private suspend fun route(): RootExecutionRoute = RootExecutionPolicy.select(
-        mode = modeProvider(),
-        rootAvailable = rootClient.rootAvailable(),
-    )
+    private fun assessment(result: BridgeResultEnvelope, operation: String): Pair<Boolean, String> {
+        val a = result.artifacts.single()
+        require(a.label == "storage_route_preflight" && a.path == "embedded://storage/route" && a.metadata["operation"] == operation)
+        val decision = a.metadata["decision"]
+        val binding = a.metadata["binding"].orEmpty()
+        require(decision == "local" || decision == "root")
+        require(binding.matches(Regex("[a-f0-9]{64}")))
+        return (decision == "root") to binding
+    }
 
-    private suspend fun route(request: RootExecutionRequest): RootExecutionRoute = RootExecutionPolicy.select(
-        mode = modeProvider(),
-        rootAvailable = rootClient.rootAvailable(),
-        request = request,
-    )
+    override suspend fun progressJson(requestId: String): String {
+        BridgeRequestIdPolicy.requireValid(requestId)
+        val target = synchronized(lock) { sessions[requestId]?.progressTarget() } ?: return "null"
+        return gateway(target.route).progressJson(target.id)
+    }
 
-    private data class ParsedRootRequest(val requestId: String, val request: RootExecutionRequest, val safStageOnly: Boolean)
+    override suspend fun cancelJson(requestId: String): String {
+        BridgeRequestIdPolicy.requireValid(requestId)
+        val target = synchronized(lock) {
+            val session = sessions[requestId]
+            if (session == null && requestId !in finished) remember(pendingCancel, requestId)
+            session?.cancel()
+        }
+        if (target != null) {
+            val result = BridgeJson.parseFinalResult(gateway(target.route).cancelJson(target.id), target.id)
+            if (target.executing) return resultFor(result, requestId)
+        }
+        return BridgeJson.json.encodeToString(BridgeResultEnvelope(1, requestId, BridgeResultStatus.Success, "Cancellation recorded before dispatch or request already finished."))
+    }
+
+    private fun remember(set: LinkedHashSet<String>, id: String) {
+        set.add(id)
+        while (set.size > 128) set.remove(set.first())
+    }
+    private fun gateway(route: RootExecutionRoute) = when (route) {
+        RootExecutionRoute.Local -> localGateway
+        RootExecutionRoute.Root -> rootGateway
+        RootExecutionRoute.Blocked -> error("Blocked storage route")
+    }
+    private fun resultFor(result: BridgeResultEnvelope, id: String) = BridgeJson.json.encodeToString(result.copy(requestId = id))
+    private fun cancelled(id: String) = BridgeJson.json.encodeToString(BridgeResultEnvelope(1, id, BridgeResultStatus.Cancelled, "Cancelled before storage execution."))
+    private fun failure(id: String, code: String, text: String) = BridgeJson.json.encodeToString(BridgeResultEnvelope(1, id, BridgeResultStatus.Failure, text, listOf(BridgeError(code, text))))
+    private fun denied(id: String, safOnly: Boolean) = failure(id, "permission_denied", if (safOnly)
+        "Provider publication requires the app-owned engine; privileged provider access is not supported."
+    else "Selected paths require root access. Enable the preferred or required root route and grant BKX access, or choose an accessible location.")
 
     private companion object {
-        val PATH_KEYS = setOf("path", "staged_path", "staged_directory_path", "destination_path", "archive", "location", "repository", "sources")
+        const val PROBE = "storage.route_preflight"
+        const val BINDING = "_bkx_route_binding"
+        val STORAGE_OPERATIONS = setOf("filesystem.list", "filesystem.stat", "archive.info", "archive.browse", "archive.verify", "archive.list", "backup.plan", "backup.create", "restore.preview", "restore.extract", "transfer.plan", "transfer.run", "backup.snapshot", "repository.init", "repository.check", "repository.prune", "snapshots.list", "snapshots.browse", "snapshots.show", "snapshots.diff", "snapshots.forget", "snapshots.restore", "retention.apply", "jobs.plan", "jobs.run", "runs.replay")
     }
 }

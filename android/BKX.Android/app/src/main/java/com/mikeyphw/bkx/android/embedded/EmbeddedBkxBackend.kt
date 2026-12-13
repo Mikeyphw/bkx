@@ -93,16 +93,15 @@ class EmbeddedBkxBackend(
     }
 
     override suspend fun cancel(requestId: String, cancelFilePath: String): BackendSubmission = withContext(ioDispatcher) {
-        val readiness = checkReadiness()
-        if (readiness !is BackendReadiness.Ready) {
-            return@withContext BackendSubmission(requestId, accepted = false, readiness = readiness)
-        }
+        // Cancellation belongs to the active request, not the current root preference.
+        val readiness = BackendReadiness.Checking
         try {
             val result = gateway.cancelJson(requestId)
             // Validate the cancellation acknowledgement before publishing it.
             val acknowledgement = BridgeJson.parseFinalResult(result, expectedRequestId = requestId)
             publish(cancelFilePath, BridgeJson.encodeCancel(com.mikeyphw.bkx.android.core.bridge.BridgeCancelEnvelope(requestId = requestId)))
-            BackendSubmission(requestId, accepted = acknowledgement.status == com.mikeyphw.bkx.android.core.bridge.BridgeResultStatus.Success, readiness = readiness)
+            val accepted = acknowledgement.status == com.mikeyphw.bkx.android.core.bridge.BridgeResultStatus.Success
+            BackendSubmission(requestId, accepted = accepted, readiness = if (accepted) readiness else BackendReadiness.ProbeFailed(acknowledgement.summary))
         } catch (exc: Exception) {
             BackendSubmission(
                 requestId = requestId,

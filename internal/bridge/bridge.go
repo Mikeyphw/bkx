@@ -152,6 +152,7 @@ func (r *RuntimeAdapter) Readiness() Readiness {
 		"archive.compression.zstd",
 		"archive.split",
 		"filesystem.direct",
+		"storage.route_preflight",
 		"backup.snapshot",
 		"snapshot.lifecycle",
 		"snapshot.restore.safe",
@@ -186,7 +187,7 @@ func (r *RuntimeAdapter) Readiness() Readiness {
 		}
 	}
 	if os.Geteuid() == 0 {
-		caps = append(caps, "root.filesystem", "storage.termux.private", "storage.app_private")
+		caps = append(caps, "storage.privileged_mounts", "root.filesystem", "storage.termux.private", "storage.app_private")
 	}
 	sort.Strings(caps)
 	return Readiness{

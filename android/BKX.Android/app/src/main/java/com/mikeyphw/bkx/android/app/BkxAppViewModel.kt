@@ -1,6 +1,8 @@
 package com.mikeyphw.bkx.android.app
 
 import com.mikeyphw.bkx.android.core.files.StorageCatalogEntry
+import com.mikeyphw.bkx.android.core.files.StorageEndpoint
+import com.mikeyphw.bkx.android.core.files.RemovableVolumePolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -351,6 +353,7 @@ sealed interface BkxHomeEvent {
     data class RemoveBackupSource(val identity: String) : BkxHomeEvent
     data class FilesystemPickerError(val requestId: String, val message: String) : BkxHomeEvent
     data class ConsumeEditorStorageSelection(val ownerKey: String) : BkxHomeEvent
+    data class RefreshStorageVolumes(val requestId: String) : BkxHomeEvent
     data object LoadMoreFilesystemEntries : BkxHomeEvent
     data class NavigateFilesystem(val path: String) : BkxHomeEvent
     data class CreateFilesystemFolder(val name: String) : BkxHomeEvent
@@ -627,6 +630,7 @@ class BkxAppViewModel(
             is BkxHomeEvent.ConsumeEditorStorageSelection -> _state.update { current ->
                 if (current.editorStorageSelection?.ownerKey == event.ownerKey) current.copy(editorStorageSelection = null) else current
             }
+            is BkxHomeEvent.RefreshStorageVolumes -> if (_state.value.filesystemBrowser.requestId == event.requestId) refreshStorageCatalog(mediaChanged = true)
             BkxHomeEvent.LoadMoreFilesystemEntries -> {
                 val browser = _state.value.filesystemBrowser
                 if (browser.listingCurrent) browser.nextOffset?.let { loadFilesystem(browser.currentPath, it) }
@@ -1397,8 +1401,9 @@ class BkxAppViewModel(
                 requestId = nextRequestId("storage-picker"), editorKey = editorKey, boundary = boundary,
             ))
         }
-        refreshStorageCatalog()
-        if (path.isNotEmpty()) loadFilesystem(path)
+        val removablePath = RemovableVolumePolicy.isObservedVolumePath(path)
+        refreshStorageCatalog(reloadCurrent = removablePath)
+        if (path.isNotEmpty() && !removablePath) loadFilesystem(path)
     }
 
     private fun completeFilesystemProviderSelection(requestId: String, kind: PickerProviderKind, uris: List<String>, flags: Int?) {
@@ -1458,26 +1463,52 @@ class BkxAppViewModel(
         }
     }
 
-    private fun refreshStorageCatalog() {
+    private fun refreshStorageCatalog(mediaChanged: Boolean = false, reloadCurrent: Boolean = false) {
+        val browser = _state.value.filesystemBrowser
+        if (!browser.open) return
         val generation = storageCatalogSequence.incrementAndGet()
         val readiness = _state.value.readiness
-        val requestId = _state.value.filesystemBrowser.requestId
-        _state.update { it.copy(filesystemBrowser = it.filesystemBrowser.copy(storageCatalog = emptyList())) }
-        if (!_state.value.filesystemBrowser.open) return
+        val requestId = browser.requestId
+        val affected = mediaChanged && RemovableVolumePolicy.isObservedVolumePath(browser.currentPath)
+        if (affected) filesystemListingSequence.incrementAndGet()
+        val listingAtStart = filesystemListingSequence.get()
+        _state.update { current ->
+            val old = current.filesystemBrowser
+            current.copy(filesystemBrowser = if (affected) old.copy(
+                catalogRefreshing = true, volumeVerificationPending = false, entries = emptyList(),
+                loading = false, listedPath = null, nextOffset = null,
+                error = "Removable storage changed. Reopen the folder after refreshing locations.",
+            ) else old.copy(catalogRefreshing = true))
+        }
         viewModelScope.launch {
-            val catalog = try {
+            val fresh = try {
                 storageCatalogProvider(readiness)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                // Discovery is advisory; a failed scan must not block the existing browser.
+                // Failed discovery must not preserve a positive removable-volume observation.
                 emptyList()
             }
             if (generation != storageCatalogSequence.get()) return@launch
-            _state.update { current ->
-                if (!current.filesystemBrowser.open || current.filesystemBrowser.requestId != requestId || current.readiness != readiness) current
-                else current.copy(filesystemBrowser = current.filesystemBrowser.copy(storageCatalog = catalog))
+            val current = _state.value
+            val active = current.filesystemBrowser
+            if (!active.open || active.requestId != requestId || current.readiness != readiness) return@launch
+            val catalog = RemovableVolumePolicy.reconcileCatalog(active.storageCatalog, fresh)
+            val before = RemovableVolumePolicy.containingMount(active.currentPath, active.storageCatalog)
+            val after = RemovableVolumePolicy.containingMount(active.currentPath, catalog)
+            val changed = !RemovableVolumePolicy.sameAccess(before, after)
+            val reload = reloadCurrent && active.currentPath == browser.currentPath && listingAtStart == filesystemListingSequence.get()
+            val initialDiscovery = reload && before == null && active.listedPath == null && !mediaChanged
+            val invalidate = changed && !initialDiscovery
+            if (invalidate) filesystemListingSequence.incrementAndGet()
+            _state.update { state ->
+                val updated = state.filesystemBrowser.copy(storageCatalog = catalog, catalogRefreshing = false)
+                state.copy(filesystemBrowser = if (invalidate) updated.copy(
+                    entries = emptyList(), loading = false, listedPath = null, nextOffset = null, volumeVerificationPending = false,
+                    error = "Removable storage identity or access changed. Reopen the folder.",
+                ) else updated)
             }
+            if (reload && !invalidate && !mediaChanged && active.currentPath.isNotBlank()) loadFilesystem(active.currentPath)
         }
     }
 
@@ -1490,10 +1521,20 @@ class BkxAppViewModel(
             _state.update { it.copy(filesystemBrowser = it.filesystemBrowser.copy(error = "Choose an allowed absolute path or configured remote.", loading = false, listedPath = null, entries = emptyList(), nextOffset = null)) }
             return
         }
+        if (RemovableVolumePolicy.isObservedVolumePath(path) && browser.catalogRefreshing) return
+        val mount = RemovableVolumePolicy.containingMount(path, browser.storageCatalog)
+        val privilegedIdentity = (mount?.endpoint as? StorageEndpoint.RemovableVolume)?.mountIdentity
+        if ((RemovableVolumePolicy.isPrivilegedVolumePath(path) && privilegedIdentity == null) ||
+            (mount != null && !RemovableVolumePolicy.usable(mount, destination = false))) {
+            filesystemListingSequence.incrementAndGet()
+            _state.update { it.copy(filesystemBrowser = it.filesystemBrowser.copy(currentPath = path, entries = emptyList(), loading = false,
+                listedPath = null, nextOffset = null, volumeVerificationPending = false, error = "This removable volume is not currently accessible. Refresh locations or choose another route.")) }
+            return
+        }
         if (offset != 0 && (!browser.listingCurrent || browser.nextOffset != offset || browser.currentPath != path)) return
         val sequence = filesystemListingSequence.incrementAndGet()
         val oldEntries = if (offset == 0) emptyList() else browser.entries
-        _state.update { current -> current.copy(filesystemBrowser = current.filesystemBrowser.copy(currentPath = path, entries = oldEntries, loading = true, error = null, listedPath = null, nextOffset = null)) }
+        _state.update { current -> current.copy(filesystemBrowser = current.filesystemBrowser.copy(currentPath = path, entries = oldEntries, loading = true, error = null, listedPath = null, nextOffset = null, volumeVerificationPending = false)) }
         val listingReadinessGeneration = readinessSequence.get()
         val requestEntityId = filesystemEntityId(path, browser.showHidden)
         val request = BridgeRequestEnvelope(
@@ -1504,6 +1545,7 @@ class BkxAppViewModel(
                 put("show_hidden", browser.showHidden)
                 put("limit", 500)
                 put("offset", offset)
+                if (privilegedIdentity != null) put(RemovableVolumePolicy.PRIVILEGED_IDENTITY_FIELD, privilegedIdentity)
             },
         )
         fun currentRequest(): Boolean = sequence == filesystemListingSequence.get() &&
@@ -1561,6 +1603,80 @@ class BkxAppViewModel(
     }
 
     private fun selectFilesystemPath(path: String, isDirectory: Boolean) {
+        val browser = _state.value.filesystemBrowser
+        val target = browser.target ?: return
+        if (!browser.canSelect(path, isDirectory)) return
+        if (!RemovableVolumePolicy.isObservedVolumePath(path)) {
+            commitFilesystemSelection(path, isDirectory)
+            return
+        }
+        // Selection from a removable path is rechecked against a fresh owning-route observation,
+        // not just the old listing. Never silently accept a replacement volume at the same path.
+        val before = RemovableVolumePolicy.containingMount(path, browser.storageCatalog)
+        val sequence = filesystemListingSequence.incrementAndGet()
+        val readiness = _state.value.readiness
+        val catalogGeneration = storageCatalogSequence.get()
+        _state.update { it.copy(filesystemBrowser = it.filesystemBrowser.copy(volumeVerificationPending = true)) }
+        viewModelScope.launch {
+            val fresh = try {
+                storageCatalogProvider(readiness)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            val current = _state.value
+            val active = current.filesystemBrowser
+            if (sequence != filesystemListingSequence.get() || active.requestId != browser.requestId || !active.open || current.readiness != readiness) return@launch
+            val generationMatches = catalogGeneration == storageCatalogSequence.get()
+            val catalog = if (generationMatches) RemovableVolumePolicy.reconcileCatalog(active.storageCatalog, fresh.orEmpty()) else active.storageCatalog
+            val after = RemovableVolumePolicy.containingMount(path, catalog)
+            val valid = fresh != null && generationMatches &&
+                RemovableVolumePolicy.sameAccess(before, after) &&
+                (before == null || RemovableVolumePolicy.usable(after, target.destination))
+            val privilegedIdentity = (after?.endpoint as? StorageEndpoint.RemovableVolume)?.mountIdentity
+            val needsPrivilegedCheck = RemovableVolumePolicy.isPrivilegedVolumePath(path)
+            val eligible = valid && (!needsPrivilegedCheck || privilegedIdentity != null)
+            fun finish(verified: Boolean) {
+                val latest = _state.value
+                if (sequence != filesystemListingSequence.get() || latest.filesystemBrowser.requestId != browser.requestId ||
+                    !latest.filesystemBrowser.open || latest.readiness != readiness) return
+                if (catalogGeneration != storageCatalogSequence.get()) {
+                    _state.update { state -> state.copy(filesystemBrowser = state.filesystemBrowser.copy(volumeVerificationPending = false, entries = emptyList(), listedPath = null, loading = false, nextOffset = null, error = "Removable storage changed. Reopen the folder.")) }
+                    return
+                }
+                _state.update { state ->
+                    val updated = state.filesystemBrowser.copy(storageCatalog = catalog, volumeVerificationPending = false)
+                    state.copy(filesystemBrowser = if (verified) updated else updated.copy(
+                        entries = emptyList(), loading = false, listedPath = null, nextOffset = null,
+                        error = "Removable storage changed or could not be verified. Reopen the folder before selecting it.",
+                    ))
+                }
+                if (verified) commitFilesystemSelection(path, isDirectory)
+            }
+            if (!eligible || !needsPrivilegedCheck || privilegedIdentity == null) {
+                // A refresh can invalidate the original selection while its catalog request is in flight.
+                if (!generationMatches) {
+                    _state.update { state -> state.copy(filesystemBrowser = state.filesystemBrowser.copy(
+                        volumeVerificationPending = false, entries = emptyList(), loading = false, listedPath = null, nextOffset = null,
+                        error = "Removable storage changed. Reopen the folder.")) }
+                } else finish(eligible)
+            } else {
+                val request = BridgeRequestEnvelope(requestId = nextRequestId("mount-selection"), operation = "filesystem.stat", payload = buildJsonObject {
+                    put("path", path)
+                    put(RemovableVolumePolicy.PRIVILEGED_IDENTITY_FIELD, privilegedIdentity)
+                    put("privileged_mount_write", target.destination)
+                })
+                executeRequest(request, recordInHistory = false, deliverFailureResults = true, onFailure = { finish(false) }) { result ->
+                    val artifact = result.artifacts.singleOrNull()
+                    finish(result.status == BridgeResultStatus.Success && artifact != null && artifact.path == path &&
+                        artifact.label == (if (isDirectory) "directory" else "file"))
+                }
+            }
+        }
+    }
+
+    private fun commitFilesystemSelection(path: String, isDirectory: Boolean) {
         val browser = _state.value.filesystemBrowser
         val target = browser.target ?: return
         if (!browser.canSelect(path, isDirectory)) return
@@ -2516,7 +2632,7 @@ class BkxAppViewModel(
             storageCatalogSequence.incrementAndGet()
             _state.update { it.copy(
                 isRefreshing = true, readiness = BackendReadiness.Checking,
-                filesystemBrowser = it.filesystemBrowser.copy(storageCatalog = emptyList(), listedPath = null),
+                filesystemBrowser = it.filesystemBrowser.copy(listedPath = null, volumeVerificationPending = false, catalogRefreshing = it.filesystemBrowser.open),
             ) }
             val readiness = checkBackendReadiness()
             if (generation != readinessSequence.get()) return@launch
@@ -2528,8 +2644,9 @@ class BkxAppViewModel(
             }
             val browser = _state.value.filesystemBrowser
             if (browser.open) {
-                refreshStorageCatalog()
-                if (browser.currentPath.isNotBlank()) loadFilesystem(browser.currentPath)
+                val removablePath = RemovableVolumePolicy.isObservedVolumePath(browser.currentPath)
+                refreshStorageCatalog(reloadCurrent = removablePath)
+                if (browser.currentPath.isNotBlank() && !removablePath) loadFilesystem(browser.currentPath)
             }
         }
     }

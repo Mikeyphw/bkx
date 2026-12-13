@@ -12,6 +12,10 @@ import (
 )
 
 func (d *Dispatcher) repositoryAccess(p map[string]any) (models.RepositoryAccessSpec, string, error) {
+	return d.repositoryAccessBound(OperationContext{}, p)
+}
+
+func (d *Dispatcher) repositoryAccessBound(ctx OperationContext, p map[string]any) (models.RepositoryAccessSpec, string, error) {
 	repository := optionalString(p["repository"])
 	repositoryRef := optionalString(p["repository_ref"])
 	if repository != "" && repositoryRef != "" {
@@ -22,7 +26,7 @@ func (d *Dispatcher) repositoryAccess(p map[string]any) (models.RepositoryAccess
 		if d.Repositories == nil {
 			return models.RepositoryAccessSpec{}, "", berror.Validation("named repository store is unavailable", nil)
 		}
-		def, err := d.Repositories.Resolve(repositoryRef)
+		def, err := d.boundRepository(ctx, repositoryRef)
 		if err != nil {
 			return models.RepositoryAccessSpec{}, "", err
 		}
@@ -60,7 +64,7 @@ func snapshotArtifact(repositoryRef, repository string, item models.SnapshotDesc
 }
 
 func (d *Dispatcher) snapshotsList(ctx OperationContext, p map[string]any) (Result, error) {
-	access, ref, err := d.repositoryAccess(p)
+	access, ref, err := d.repositoryAccessBound(ctx, p)
 	if err != nil {
 		return Result{}, err
 	}
@@ -88,7 +92,7 @@ func (d *Dispatcher) snapshotsList(ctx OperationContext, p map[string]any) (Resu
 }
 
 func (d *Dispatcher) snapshotsBrowse(ctx OperationContext, p map[string]any) (Result, error) {
-	access, ref, err := d.repositoryAccess(p)
+	access, ref, err := d.repositoryAccessBound(ctx, p)
 	if err != nil {
 		return Result{}, err
 	}
@@ -136,7 +140,7 @@ func shortSnapshotID(id string) string {
 }
 
 func (d *Dispatcher) snapshotsShow(ctx OperationContext, p map[string]any) (Result, error) {
-	access, ref, err := d.repositoryAccess(p)
+	access, ref, err := d.repositoryAccessBound(ctx, p)
 	if err != nil {
 		return Result{}, err
 	}
@@ -152,7 +156,7 @@ func (d *Dispatcher) snapshotsShow(ctx OperationContext, p map[string]any) (Resu
 }
 
 func (d *Dispatcher) snapshotsDiff(ctx OperationContext, p map[string]any) (Result, error) {
-	access, _, err := d.repositoryAccess(p)
+	access, _, err := d.repositoryAccessBound(ctx, p)
 	if err != nil {
 		return Result{}, err
 	}
@@ -188,7 +192,7 @@ func (d *Dispatcher) snapshotsDiff(ctx OperationContext, p map[string]any) (Resu
 }
 
 func (d *Dispatcher) snapshotsRestore(ctx OperationContext, p map[string]any) (Result, error) {
-	access, _, err := d.repositoryAccess(p)
+	access, _, err := d.repositoryAccessBound(ctx, p)
 	if err != nil {
 		return Result{}, err
 	}
@@ -225,7 +229,7 @@ func (d *Dispatcher) snapshotsRestore(ctx OperationContext, p map[string]any) (R
 }
 
 func (d *Dispatcher) snapshotsForget(ctx OperationContext, p map[string]any) (Result, error) {
-	access, _, err := d.repositoryAccess(p)
+	access, _, err := d.repositoryAccessBound(ctx, p)
 	if err != nil {
 		return Result{}, err
 	}
@@ -245,7 +249,7 @@ func (d *Dispatcher) snapshotsForget(ctx OperationContext, p map[string]any) (Re
 }
 
 func (d *Dispatcher) repositoryCheck(ctx OperationContext, p map[string]any) (Result, error) {
-	access, _, err := d.repositoryAccess(p)
+	access, _, err := d.repositoryAccessBound(ctx, p)
 	if err != nil {
 		return Result{}, err
 	}
@@ -258,7 +262,7 @@ func (d *Dispatcher) repositoryCheck(ctx OperationContext, p map[string]any) (Re
 }
 
 func (d *Dispatcher) repositoryPrune(ctx OperationContext, p map[string]any) (Result, error) {
-	access, _, err := d.repositoryAccess(p)
+	access, _, err := d.repositoryAccessBound(ctx, p)
 	if err != nil {
 		return Result{}, err
 	}
@@ -364,7 +368,7 @@ func (d *Dispatcher) retentionApply(ctx OperationContext, p map[string]any) (Res
 	if err != nil {
 		return Result{}, err
 	}
-	def, err := d.Repositories.Resolve(id)
+	def, err := d.boundRepository(ctx, id)
 	if err != nil {
 		return Result{}, err
 	}

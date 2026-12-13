@@ -619,3 +619,136 @@ func TestBR23StorageLocationsExposeUsabilityMetadata(t *testing.T) {
 		t.Fatalf("metadata=%v", metadata)
 	}
 }
+
+func TestSTG03MixedSourceBackup(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "folder")
+	file := filepath.Join(root, "document.txt")
+	dst := filepath.Join(root, "backups")
+	for _, path := range []string{dir, dst} {
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "nested.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("world!"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d := New(mustStore(t, filepath.Join(root, "runs.jsonl")))
+	sources := []any{map[string]any{"staged_path": dir}, map[string]any{"staged_path": file, "original_uri": "content://documents/document/abc"}}
+	p := map[string]any{"sources": sources, "destination": map[string]any{"path": dst}, "archive": map[string]any{"archive_name": "mixed", "verification": map[string]any{"verify_after_create": true}}}
+	plan, err := d.Dispatch(OperationContext{RequestID: "mixed-plan"}, "backup.plan", raw(p))
+	if err != nil || plan.Status != "success" || plan.Metrics == nil || plan.Metrics.FilesTotal == nil || *plan.Metrics.FilesTotal != 2 || plan.Metrics.BytesTotal == nil || *plan.Metrics.BytesTotal != 11 {
+		t.Fatalf("plan=%+v err=%v", plan, err)
+	}
+	bindPlanEvidence(t, p, plan, "backup_plan", "plan_request_id")
+	p["sources"] = sources[:1]
+	result, err := d.Dispatch(OperationContext{RequestID: "stale-plan"}, "backup.create", raw(p))
+	if err == nil && result.Status == "success" {
+		t.Fatal("accepted changed source list")
+	}
+	p["sources"] = sources
+	created, err := d.Dispatch(OperationContext{RequestID: "mixed-run"}, "backup.create", raw(p))
+	if err != nil || created.Status != "success" || len(created.Artifacts) != 1 {
+		t.Fatalf("create=%+v err=%v", created, err)
+	}
+	archive := created.Artifacts[0].Path
+	verified, err := d.Dispatch(OperationContext{}, "archive.verify", raw(map[string]any{"archive": map[string]any{"path": archive}}))
+	if err != nil || verified.Status != "success" {
+		t.Fatalf("verify=%+v err=%v", verified, err)
+	}
+	restoreDir := filepath.Join(root, "restored")
+	restore := map[string]any{"archive": archive, "destination_path": restoreDir, "paths": []string{}, "overwrite": false, "verify": true, "fresh_dir": true, "confirm_overwrite": false}
+	preview, err := d.Dispatch(OperationContext{RequestID: "mixed-restore-plan"}, "restore.preview", raw(restore))
+	if err != nil || preview.Status != "success" {
+		t.Fatalf("preview=%+v err=%v", preview, err)
+	}
+	bindPlanEvidence(t, restore, preview, "restore_plan", "preview_request_id")
+	restored, err := d.Dispatch(OperationContext{RequestID: "mixed-restore"}, "restore.extract", raw(restore))
+	if err != nil || restored.Status != "success" {
+		t.Fatalf("restore=%+v err=%v", restored, err)
+	}
+	for name, want := range map[string]string{"nested.txt": "hello", "document.txt": "world!"} {
+		got, err := os.ReadFile(restoredArtifactPath(t, restored, name))
+		if err != nil || string(got) != want {
+			t.Fatalf("%s: got %q err=%v", name, got, err)
+		}
+	}
+}
+
+func TestSTG03SourceWireRefusals(t *testing.T) {
+	for name, p := range map[string]map[string]any{
+		"both":  {"source": map[string]any{"path": "/a"}, "sources": []any{map[string]any{"path": "/b"}}},
+		"empty": {"sources": []any{}}, "wrong type": {"sources": "/a"}, "wrong item": {"sources": []any{"/a"}},
+		"relative": {"sources": []any{map[string]any{"path": "a"}}}, "uri": {"sources": []any{map[string]any{"path": "content://documents/a"}}},
+		"duplicate":     {"sources": []any{map[string]any{"path": "/a"}, map[string]any{"path": "/a/."}}},
+		"ambiguous":     {"sources": []any{map[string]any{"path": "/a", "staged_path": "/b"}}},
+		"invalid alias": {"sources": []any{map[string]any{"path": []any{"/a"}, "staged_path": []any{"/a"}}}},
+		"too many":      {"sources": make([]any, 129)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := backupBridgeSources(p); err == nil {
+				t.Fatal("accepted invalid source list")
+			}
+		})
+	}
+	legacy, err := backupBridgeSources(map[string]any{"source": map[string]any{"staged_path": "/a"}})
+	if err != nil || len(legacy) != 1 || legacy[0] != "/a" {
+		t.Fatalf("legacy=%v err=%v", legacy, err)
+	}
+}
+
+// A staged archive is not a completed backup. Only the Android provider owner
+// may finalize history after reopening the destination.
+func TestSAFStageOnlyNeverRecordsPublishedBackup(t *testing.T) {
+	root := t.TempDir()
+	src, dst := filepath.Join(root, "source.txt"), filepath.Join(root, "stage")
+	if err := os.WriteFile(src, []byte("provider staging fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dst, 0700); err != nil {
+		t.Fatal(err)
+	}
+	store := mustStore(t, filepath.Join(root, "runs.jsonl"))
+	d := New(store)
+	archive := map[string]any{"archive_name": "stage", "compression": "gzip", "verification": map[string]any{"verify_after_create": true}}
+	p := map[string]any{"source": map[string]any{"path": src}, "destination": map[string]any{"path": dst}, "archive": archive, "saf_stage_only": true}
+	plan, err := d.Dispatch(OperationContext{RequestID: "saf-plan"}, "backup.plan", raw(p))
+	if err != nil || plan.Status != StatusSuccess {
+		t.Fatalf("plan=%+v err=%v", plan, err)
+	}
+	bindPlanEvidence(t, p, plan, "backup_plan", "plan_request_id")
+	p["saf_stage_only"] = false
+	if _, err := d.Dispatch(OperationContext{RequestID: "wrong-route"}, "backup.create", raw(p)); err == nil {
+		t.Fatal("stage-only plan accepted ordinary publication")
+	}
+	p["saf_stage_only"] = true
+	archive["verification"] = map[string]any{"verify_after_create": false}
+	if _, err := d.Dispatch(OperationContext{RequestID: "unverified"}, "backup.create", raw(p)); err == nil {
+		t.Fatal("unverified SAF stage accepted")
+	}
+	archive["verification"] = map[string]any{"verify_after_create": true}
+	created, err := d.Dispatch(OperationContext{RequestID: "saf-create"}, "backup.create", raw(p))
+	if err != nil || created.Status != StatusSuccess || len(created.Artifacts) != 1 {
+		t.Fatalf("create=%+v err=%v", created, err)
+	}
+	a := created.Artifacts[0]
+	if a.Metadata["saf_stage_only"] != "true" || a.SHA256 == nil || !strings.Contains(created.Summary, "pending") {
+		t.Fatalf("unmarked intermediate output %+v", created)
+	}
+	verified, err := d.Dispatch(OperationContext{RequestID: "verify-stage"}, "archive.verify", raw(map[string]any{"archive": map[string]any{"path": a.Path}}))
+	if err != nil || verified.Status != StatusSuccess {
+		t.Fatalf("verify=%+v err=%v", verified, err)
+	}
+	runs, err := store.List(20, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, run := range runs {
+		if run.Operation == "backup.create" || run.Operation == "backup" {
+			t.Fatalf("intermediate output recorded as completed backup: %+v", run)
+		}
+	}
+}

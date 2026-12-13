@@ -1,6 +1,10 @@
 package com.mikeyphw.bkx.android.feature.home
 
 import android.net.Uri
+import android.app.Activity
+import android.content.Intent
+import com.mikeyphw.bkx.android.files.SafIntentFactory
+import com.mikeyphw.bkx.android.core.backup.MAX_BACKUP_SOURCES
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -38,7 +42,7 @@ import com.mikeyphw.bkx.android.core.files.StorageEndpoint
 import com.mikeyphw.bkx.android.core.files.StoragePickerPolicy
 
 /** One picker for all supported locations. Existing SAF imports are staged; destination grants
- * and new provider transports are not enabled here. The callback is bound to its launch request. */
+ * and SAF output is restricted to archive destinations. The callback is bound to its launch request. */
 @Composable
 fun FilesystemBrowserDialog(
     state: FilesystemBrowserUiState,
@@ -49,15 +53,40 @@ fun FilesystemBrowserDialog(
     // discarded by request identity rather than accidentally delivered to a newly opened picker.
     var pendingTree by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingDocument by rememberSaveable { mutableStateOf<String?>(null) }
-    val treeLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+    // StartActivityForResult preserves the actual returned grant flags and ClipData.
+    fun complete(id: String?, kind: PickerProviderKind, data: Intent?) {
+        if (id == null) return
+        if (data == null) {
+            onEvent(BkxHomeEvent.FilesystemPickerError(id, "Android returned no selection."))
+            return
+        }
+        val clip = data.clipData
+        if ((clip?.itemCount ?: 0) > MAX_BACKUP_SOURCES) {
+            onEvent(BkxHomeEvent.FilesystemPickerError(id, "Too many documents selected."))
+            return
+        }
+        val uris = buildList {
+            data.data?.let { add(it.toString()) }
+            if (clip != null) for (index in 0 until clip.itemCount) {
+                val uri = clip.getItemAt(index).uri
+                if (uri == null) {
+                    onEvent(BkxHomeEvent.FilesystemPickerError(id, "Android returned an invalid document selection."))
+                    return
+                }
+                add(uri.toString())
+            }
+        }.distinct()
+        onEvent(BkxHomeEvent.CompleteFilesystemProviderBatch(id, kind, uris, data.flags))
+    }
+    val treeLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val id = pendingTree
         pendingTree = null
-        if (id != null && uri != null) onEvent(BkxHomeEvent.CompleteFilesystemProviderSelection(id, PickerProviderKind.Tree, uri.toString()))
+        if (result.resultCode == Activity.RESULT_OK) complete(id, PickerProviderKind.Tree, result.data)
     }
-    val documentLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+    val documentLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val id = pendingDocument
         pendingDocument = null
-        if (id != null && uri != null) onEvent(BkxHomeEvent.CompleteFilesystemProviderSelection(id, PickerProviderKind.Document, uri.toString()))
+        if (result.resultCode == Activity.RESULT_OK) complete(id, PickerProviderKind.Document, result.data)
     }
     if (!state.open) return
     val target = state.target ?: return
@@ -77,8 +106,8 @@ fun FilesystemBrowserDialog(
         val id = state.requestId
         try {
             when (kind) {
-                PickerProviderKind.Tree -> { pendingTree = id; treeLauncher.launch(null) }
-                PickerProviderKind.Document -> { pendingDocument = id; documentLauncher.launch(arrayOf("*/*")) }
+                PickerProviderKind.Tree -> { pendingTree = id; treeLauncher.launch(SafIntentFactory.openTree(write = target.destination)) }
+                PickerProviderKind.Document -> { pendingDocument = id; documentLauncher.launch(SafIntentFactory.openDocument(multiple = target == com.mikeyphw.bkx.android.core.files.FilesystemSelectionTarget.BackupSource)) }
             }
         } catch (_: Exception) {
             pendingTree = null
@@ -125,12 +154,12 @@ fun FilesystemBrowserDialog(
                         Text("No additional eligible locations discovered. Browse a path or use the Android picker when available.", style = MaterialTheme.typography.bodySmall)
                     }
                 }
-                target.providerKind?.let { kind ->
+                StoragePickerPolicy.providerKinds(target).forEach { kind ->
                     item {
                         OutlinedButton(onClick = { launchProvider(kind) }, enabled = providerAvailable, modifier = Modifier.fillMaxWidth()) {
-                            Text(if (kind == PickerProviderKind.Tree) "Android file picker · folder" else "Android file picker · file")
+                            Text(if (kind == PickerProviderKind.Tree) "Android file picker · folder" else if (target == com.mikeyphw.bkx.android.core.files.FilesystemSelectionTarget.BackupSource) "Android file picker · files" else "Android file picker · file")
                         }
-                        Text("Provider content is imported to temporary BKX staging. Direct provider destinations are not available yet.", style = MaterialTheme.typography.bodySmall)
+                        Text(if (target.destination) "Choose a writable provider folder. BKX stages the archive privately, then publishes a new verified backup folder. Read and write access must be retained." else "Provider content is copied into temporary BKX staging. Read grants are retained only when Android permits.", style = MaterialTheme.typography.bodySmall)
                     }
                 }
                 if (showManual) item {

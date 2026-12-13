@@ -20,6 +20,7 @@ class MainActivity : ComponentActivity() {
             operationStateStore = DefaultBackendGraph.operationStateStore(this),
             settingsStore = DefaultBackendGraph.settingsStore(this),
             providerStagingPort = DefaultBackendGraph.providerStaging(this),
+            providerDestinationPort = DefaultBackendGraph.providerDestination(this),
             googleDriveAuthorizationManager = DefaultBackendGraph.googleDriveAuthorizationManager(this),
             archiveRootsProvider = { rooted -> DefaultBackendGraph.archiveSearchRoots(this, rooted) },
             storageCatalogProvider = { readiness -> DefaultBackendGraph.storageCatalog(this, readiness) },

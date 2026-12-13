@@ -28,7 +28,7 @@ object StoragePickerBehaviorCases {
     fun routesAndCatalog() {
         fun choices(target: FilesystemSelectionTarget, boundary: String? = null) = StoragePickerPolicy.catalogChoices(target, catalog, boundary)
         val sourceChoices = choices(source)
-        check(sourceChoices.map { it.endpoint }.toSet() == setOf(native, root, usb, tree))
+        check(sourceChoices.map { it.endpoint }.toSet() == setOf(native, root, usb, tree, document))
         check(sourceChoices.single { it.endpoint == root }.enabled.not())
         check(sourceChoices.single { it.endpoint == usb }.enabled)
         val destChoices = choices(destination)
@@ -70,7 +70,7 @@ object StoragePickerBehaviorCases {
             check(!StoragePickerPolicy.acceptsPath(destination, it)) { it }
         }
         check(StoragePickerPolicy.acceptsProvider(source, PickerProviderKind.Tree, tree.uri))
-        check(!StoragePickerPolicy.acceptsProvider(source, PickerProviderKind.Document, document.uri))
+        check(StoragePickerPolicy.acceptsProvider(source, PickerProviderKind.Document, document.uri))
         check(!StoragePickerPolicy.acceptsProvider(destination, PickerProviderKind.Tree, tree.uri))
         check(!StoragePickerPolicy.acceptsProvider(source, PickerProviderKind.Tree, "file:///storage/a"))
         check(StoragePickerPolicy.acceptsProvider(FilesystemSelectionTarget.Archive, PickerProviderKind.Document, document.uri))

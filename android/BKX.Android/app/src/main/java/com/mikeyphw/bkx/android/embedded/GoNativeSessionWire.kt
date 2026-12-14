@@ -57,5 +57,5 @@ internal object GoNativeSessionWire {
     const val MAX_COMMAND_BYTES = 4 * 1024 * 1024
     const val MAX_REPLY_BYTES = 4 * 1024 * 1024
 
-    private val ENTRYPOINTS = setOf("readiness", "execute", "progress", "cancel")
+    private val ENTRYPOINTS = setOf("readiness", "execute", "progress", "cancel", "provider.offer", "provider.release")
 }

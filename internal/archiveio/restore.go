@@ -2,6 +2,8 @@ package archiveio
 
 import (
 	"archive/tar"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,10 +12,12 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"bkx/internal/berror"
 	"bkx/internal/models"
+	"bkx/internal/storageguard"
 	"bkx/internal/validation"
 )
 
@@ -50,7 +54,9 @@ type RestoreResult struct {
 	DurationMS             int64    `json:"duration_ms"`
 }
 
-var restoreRename = os.Rename
+var restoreRename = func(from *storageguard.Directory, oldName string, to *storageguard.Directory, newName string) error {
+	return to.RenameFromNoReplace(from, oldName, newName)
+}
 
 type restoreMember struct {
 	RawName   string
@@ -59,6 +65,7 @@ type restoreMember struct {
 	Size      int64
 	MtimeNS   int64
 	EntryType string
+	Mode      os.FileMode
 }
 
 func ParseRestoreSpecJSON(raw string) (models.RestoreSpec, error) {
@@ -128,7 +135,10 @@ func PreviewRestore(spec models.RestoreSpec) (RestorePreviewResult, error) {
 		})
 		totalSize += member.Size
 	}
-	warnings := []string{}
+	warnings, err := preflightRestoreStorage(destination, members, validation.ObserveFilesystem)
+	if err != nil {
+		return RestorePreviewResult{}, err
+	}
 	if pathExists(destination) && normalized.ConfirmOverwrite {
 		warnings = append(warnings, "Restore destination already exists and requires confirmation")
 	}
@@ -139,6 +149,9 @@ func PreviewRestore(spec models.RestoreSpec) (RestorePreviewResult, error) {
 }
 
 func ExtractRestore(spec models.RestoreSpec, progress func(string, int, int64)) (RestoreResult, error) {
+	return ExtractRestoreWithCancellation(spec, progress, nil)
+}
+func ExtractRestoreWithCancellation(spec models.RestoreSpec, progress func(string, int, int64), cancelled func() bool) (RestoreResult, error) {
 	started := time.Now()
 	normalized, archive, destination, err := normalizeRestoreSpec(spec)
 	if err != nil {
@@ -151,7 +164,53 @@ func ExtractRestore(spec models.RestoreSpec, progress func(string, int, int64)) 
 		)
 	}
 
-	preview, err := PreviewRestore(normalized)
+	// Bind the selected archive and destination before preview/extraction.
+	parts, err := multipartPartPaths(archive)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	sources, err := storageguard.BindSources(parts)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	defer sources.Close()
+	parent, err := restoreStageParent(destination)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	var destinationGuard *storageguard.Directory
+	if info, e := os.Lstat(destination); e == nil && info.IsDir() {
+		destinationGuard, err = storageguard.Open(destination)
+		if err != nil {
+			return RestoreResult{}, err
+		}
+		defer destinationGuard.Close()
+	}
+	anchor, err := storageguard.OpenAncestor(parent)
+	if err != nil {
+		return RestoreResult{}, err
+	}
+	defer anchor.Close()
+	// Same-device bind mounts still have distinct mount IDs. Stage on the
+	// destination itself when the destination is a mount boundary.
+	if destinationGuard != nil && anchor.ContainsSameMount(destinationGuard) != nil {
+		if err = destinationGuard.Check(); err != nil {
+			return RestoreResult{}, err
+		}
+		if err = anchor.Check(); err != nil {
+			return RestoreResult{}, err
+		}
+		parent = destination
+		anchor, err = storageguard.Open(parent)
+		if err != nil {
+			return RestoreResult{}, err
+		}
+		defer anchor.Close()
+	}
+
+	previewSpec := normalized
+	previewSpec.FreshDir = false
+	preview, err := PreviewRestore(previewSpec)
 	if err != nil {
 		return RestoreResult{}, err
 	}
@@ -172,8 +231,11 @@ func ExtractRestore(spec models.RestoreSpec, progress func(string, int, int64)) 
 		}, nil
 	}
 
+	if cancelled != nil && cancelled() {
+		return RestoreResult{}, ErrPublicationCancelled
+	}
 	var verificationPassed *bool
-	warnings := []string{}
+	warnings := append([]string{}, preview.Warnings...)
 	if normalized.Verify {
 		if progress != nil {
 			progress("verifying", 0, 0)
@@ -200,29 +262,44 @@ func ExtractRestore(spec models.RestoreSpec, progress func(string, int, int64)) 
 	if err := ensureRestoreSelectorsFound(normalized.Paths, members); err != nil {
 		return RestoreResult{}, err
 	}
-	if err := ensureNoSymlinkDestinationRoot(destination); err != nil {
+	if _, err := preflightRestoreStorage(destination, members, validation.ObserveFilesystem); err != nil {
 		return RestoreResult{}, err
 	}
-	parent := filepath.Dir(destination)
-	if err := os.MkdirAll(parent, 0o755); err != nil {
-		return RestoreResult{}, berror.WrapExternal("creating restore destination parent", parent, "go-os", err)
-	}
-	stage, err := os.MkdirTemp(parent, "."+filepath.Base(destination)+".bkx-restore.")
+	stageParent, err := anchor.CreateDirectory(parent)
 	if err != nil {
-		return RestoreResult{}, berror.WrapExternal("creating restore staging directory", parent, "go-os", err)
+		return RestoreResult{}, err
+	}
+	defer stageParent.Close()
+	journalPath := filepath.Join(stageParent.FDPath(), "."+filepath.Base(destination)+".bkx-restore-journal.json")
+	if _, e := os.Lstat(journalPath); e == nil {
+		return RestoreResult{}, fmt.Errorf("restore recovery journal already exists: %s", filepath.Join(parent, filepath.Base(journalPath)))
+	} else if !os.IsNotExist(e) {
+		return RestoreResult{}, e
+	}
+	stage, err := os.MkdirTemp(stageParent.FDPath(), "."+filepath.Base(destination)+".bkx-restore.")
+	if err != nil {
+		return RestoreResult{}, err
 	}
 	published := false
 	defer func() {
-		if !published {
-			_ = os.RemoveAll(stage)
+		if !published && stageParent.Check() == nil {
+			if _, e := os.Lstat(journalPath); os.IsNotExist(e) {
+				_ = os.RemoveAll(stage)
+			}
 		}
 	}()
 
-	restoredRel, bytesDone, err := extractMembersToStage(archive, stage, members, progress)
+	restoredRel, bytesDone, err := extractMembersToStage(archive, stage, members, progress, cancelled)
 	if err != nil {
 		return RestoreResult{}, err
 	}
-	finalPaths, publishWarnings, err := publishStagedRestore(stage, destination, restoredRel, normalized.Overwrite)
+	if len(restoredRel) != len(members) {
+		return RestoreResult{}, berror.Validation("Archive member selection changed during extraction", nil)
+	}
+	if err := sources.Check(); err != nil {
+		return RestoreResult{}, err
+	}
+	finalPaths, publishWarnings, err := publishStagedRestore(stage, destination, restoredRel, normalized.Overwrite, members, stageParent, destinationGuard, cancelled)
 	if err != nil {
 		return RestoreResult{}, err
 	}
@@ -347,7 +424,10 @@ func safeRestoreMembers(archive string, selectors []string) ([]restoreMember, er
 			if isDir {
 				normalized = strings.TrimSuffix(normalized, "/") + "/"
 			}
-			member := restoreMember{RawName: file.Name, Name: normalized, IsDir: isDir, Size: int64(file.UncompressedSize64), MtimeNS: zipMtimeNS(file), EntryType: map[bool]string{true: "directory", false: "file"}[isDir]}
+			if file.UncompressedSize64 > uint64(maxArchiveUncompressedBytes) {
+				return nil, berror.Validation("ZIP member exceeds safe extraction budget", nil)
+			}
+			member := restoreMember{Mode: mode.Perm(), RawName: file.Name, Name: normalized, IsDir: isDir, Size: int64(file.UncompressedSize64), MtimeNS: zipMtimeNS(file), EntryType: map[bool]string{true: "directory", false: "file"}[isDir]}
 			if restoreMemberSelected(member.Name, selectors) {
 				out = append(out, member)
 			}
@@ -377,7 +457,7 @@ func safeRestoreMembers(archive string, selectors []string) ([]restoreMember, er
 		if err != nil {
 			return nil, err
 		}
-		member := restoreMember{RawName: hdr.Name, Name: normalized, Size: hdr.Size, MtimeNS: hdr.ModTime.UnixNano()}
+		member := restoreMember{Mode: hdr.FileInfo().Mode().Perm(), RawName: hdr.Name, Name: normalized, Size: hdr.Size, MtimeNS: hdr.ModTime.UnixNano()}
 		switch hdr.Typeflag {
 		case tar.TypeDir:
 			member.IsDir, member.Size, member.EntryType = true, 0, "directory"
@@ -432,7 +512,7 @@ func ensureRestoreSelectorsFound(selectors []string, members []restoreMember) er
 	return nil
 }
 
-func extractMembersToStage(archive, stage string, members []restoreMember, progress func(string, int, int64)) ([]string, int64, error) {
+func extractMembersToStage(archive, stage string, members []restoreMember, progress func(string, int, int64), cancelled func() bool) ([]string, int64, error) {
 	format, err := detectFormat(archive)
 	if err != nil {
 		return nil, 0, err
@@ -446,6 +526,9 @@ func extractMembersToStage(archive, stage string, members []restoreMember, progr
 	var bytesDone int64
 
 	writePayload := func(member restoreMember, src io.Reader) error {
+		if cancelled != nil && cancelled() {
+			return ErrPublicationCancelled
+		}
 		target, err := restoreTarget(stage, member.Name)
 		if err != nil {
 			return err
@@ -457,7 +540,6 @@ func extractMembersToStage(archive, stage string, members []restoreMember, progr
 			if err := os.MkdirAll(target, 0o755); err != nil {
 				return err
 			}
-			_ = os.Chtimes(target, time.Unix(0, member.MtimeNS), time.Unix(0, member.MtimeNS))
 			restored = append(restored, strings.TrimSuffix(member.Name, "/")+"/")
 			return nil
 		}
@@ -468,9 +550,16 @@ func extractMembersToStage(archive, stage string, members []restoreMember, progr
 		if err != nil {
 			return berror.WrapExternal("creating staged restore file", target, "go-os", err)
 		}
-		_, copyErr := io.CopyBuffer(f, src, make([]byte, 1024*1024))
+		hash := sha256.New()
+		n, copyErr := io.CopyBuffer(cancellationWriter{io.MultiWriter(f, hash), cancelled}, io.LimitReader(src, member.Size+1), make([]byte, 1024*1024))
+		if copyErr == nil && n != member.Size {
+			copyErr = fmt.Errorf("archive member size changed: expected %d, read %d", member.Size, n)
+		}
 		syncErr := f.Sync()
 		closeErr := f.Close()
+		if errors.Is(copyErr, ErrPublicationCancelled) {
+			return ErrPublicationCancelled
+		}
 		if copyErr != nil {
 			return berror.WrapExternal("extracting archive member", member.Name, "go-stdlib", copyErr)
 		}
@@ -480,7 +569,14 @@ func extractMembersToStage(archive, stage string, members []restoreMember, progr
 		if closeErr != nil {
 			return berror.WrapExternal("closing staged restore file", target, "go-os", closeErr)
 		}
-		_ = os.Chtimes(target, time.Unix(0, member.MtimeNS), time.Unix(0, member.MtimeNS))
+		// Verify the complete staged bytes before metadata can restrict read access.
+		digest, err := sha256File(target)
+		if err != nil {
+			return err
+		}
+		if digest != hex.EncodeToString(hash.Sum(nil)) {
+			return fmt.Errorf("restore staging readback mismatch: %s", member.Name)
+		}
 		restored = append(restored, member.Name)
 		filesDone++
 		bytesDone += member.Size
@@ -551,15 +647,49 @@ func extractMembersToStage(archive, stage string, members []restoreMember, progr
 	return restored, bytesDone, nil
 }
 
-func publishStagedRestore(stage, destination string, restored []string, overwrite bool) ([]string, []string, error) {
+func publishStagedRestore(stage, destination string, restored []string, overwrite bool, members []restoreMember, stageParent, destinationGuard *storageguard.Directory, cancelled func() bool) (paths []string, warnings []string, retErr error) {
+	check := func() error {
+		if err := stageParent.Check(); err != nil {
+			return err
+		}
+		if destinationGuard != nil {
+			return destinationGuard.Check()
+		}
+		return nil
+	}
+	if cancelled != nil && cancelled() {
+		return nil, nil, ErrPublicationCancelled
+	}
+	if err := check(); err != nil {
+		return nil, nil, err
+	}
 	if err := ensureNoSymlinkDestinationRoot(destination); err != nil {
 		return nil, nil, err
 	}
-	if !pathExists(destination) {
-		if err := restoreRename(stage, destination); err != nil {
+	if destinationGuard == nil {
+		if pathExists(destination) {
+			return nil, nil, fmt.Errorf("restore destination appeared after preflight")
+		}
+		stageGuard, err := stageParent.OpenDirectory(filepath.Join(stageParent.Path(), filepath.Base(stage)))
+		if err != nil {
+			return nil, nil, err
+		}
+		defer stageGuard.Close()
+		stageInfo, err := os.Stat(stageGuard.FDPath())
+		if err != nil {
+			return nil, nil, err
+		}
+		metadataWarnings := restoreMetadata(stage, members, nil)
+		if err = stageGuard.Check(); err != nil {
+			return nil, nil, err
+		}
+		if cancelled != nil && cancelled() {
+			return nil, nil, ErrPublicationCancelled
+		}
+		if err := stageParent.RenameNoReplace(filepath.Base(stage), filepath.Base(destination)); err != nil {
 			return nil, nil, berror.WrapExternal("publishing staged restore", destination, "go-os", err)
 		}
-		if err := syncDir(filepath.Dir(destination)); err != nil {
+		if err := stageParent.Sync(); err != nil {
 			return nil, nil, err
 		}
 		out := make([]string, 0, len(restored))
@@ -570,7 +700,22 @@ func publishStagedRestore(stage, destination string, restored []string, overwrit
 			}
 			out = append(out, target)
 		}
-		return out, nil, nil
+		if err := stageParent.Check(); err != nil {
+			return nil, nil, err
+		}
+		finalGuard, err := stageParent.OpenDirectory(destination)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer finalGuard.Close()
+		finalInfo, err := os.Stat(finalGuard.FDPath())
+		if err != nil || !os.SameFile(finalInfo, stageInfo) {
+			return nil, nil, storageguard.ErrChanged
+		}
+		if err = finalGuard.Check(); err != nil {
+			return nil, nil, err
+		}
+		return out, metadataWarnings, nil
 	}
 	st, err := os.Lstat(destination)
 	if err != nil {
@@ -604,39 +749,202 @@ func publishStagedRestore(stage, destination string, restored []string, overwrit
 		}
 	}
 
-	rollback, err := os.MkdirTemp(filepath.Dir(destination), "."+filepath.Base(destination)+".bkx-rollback.")
-	if err != nil {
-		return nil, nil, berror.WrapExternal("creating restore rollback directory", filepath.Dir(destination), "go-os", err)
-	}
-	journal, err := createRestoreJournal(destination, stage, rollback, restored)
+	rollback, err := os.MkdirTemp(stageParent.FDPath(), "."+filepath.Base(destination)+".bkx-rollback.")
 	if err != nil {
 		return nil, nil, err
 	}
-	defer os.Remove(journal)
-
+	stageGuard, err := stageParent.OpenDirectory(filepath.Join(stageParent.Path(), filepath.Base(stage)))
+	if err != nil {
+		return nil, nil, err
+	}
+	defer stageGuard.Close()
+	rollbackGuard, err := stageParent.OpenDirectory(filepath.Join(stageParent.Path(), filepath.Base(rollback)))
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rollbackGuard.Close()
+	journal, err := createRestoreJournal(destination, stage, rollback, restored, stageParent)
+	if err != nil {
+		return nil, nil, err
+	}
 	createdFiles := []string{}
+	createdFileIdentities := map[string]os.FileInfo{}
 	replaced := map[string]string{}
+	replacementIdentities := map[string]os.FileInfo{}
+	publishedIdentities := map[string]os.FileInfo{}
 	createdDirs := []string{}
+	createdDirIdentities := map[string]os.FileInfo{}
+	root := destinationGuard.FDPath()
+	// Translate only known transaction paths, then open their parent from its
+	// bound root. A nested mount or substituted parent is never used for rename.
+	boundParent := func(path string, create bool) (*storageguard.Directory, string, error) {
+		for _, item := range []struct {
+			prefix string
+			guard  *storageguard.Directory
+		}{{stage, stageGuard}, {rollback, rollbackGuard}, {root, destinationGuard}} {
+			rel, e := filepath.Rel(item.prefix, path)
+			if e != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+				continue
+			}
+			parent := filepath.Join(item.guard.Path(), filepath.Dir(rel))
+			var dir *storageguard.Directory
+			if create {
+				dir, e = item.guard.CreateDirectory(parent)
+			} else {
+				dir, e = item.guard.OpenDirectory(parent)
+			}
+			return dir, filepath.Base(rel), e
+		}
+		return nil, "", storageguard.ErrChanged
+	}
+	boundRename := func(from, to string) error {
+		old, oldName, e := boundParent(from, false)
+		if e != nil {
+			return e
+		}
+		defer old.Close()
+		newDir, newName, e := boundParent(to, false)
+		if e != nil {
+			return e
+		}
+		defer newDir.Close()
+		return restoreRename(old, oldName, newDir, newName)
+	}
+	boundRemove := func(path string, expected os.FileInfo) error {
+		parent, name, e := boundParent(path, false)
+		if e != nil {
+			return e
+		}
+		defer parent.Close()
+		p := filepath.Join(parent.FDPath(), name)
+		now, e := os.Lstat(p)
+		if e != nil || expected == nil || !os.SameFile(now, expected) {
+			return storageguard.ErrChanged
+		}
+		if e = parent.Check(); e != nil {
+			return e
+		}
+		if e = os.Remove(p); e != nil {
+			return e
+		}
+		return parent.Sync()
+	}
+	boundSync := func(path string) error {
+		parent, _, e := boundParent(path, false)
+		if e != nil {
+			return e
+		}
+		defer parent.Close()
+		return parent.Sync()
+	}
+	boundStat := func(path string) (os.FileInfo, error) {
+		parent, name, e := boundParent(path, false)
+		if e != nil {
+			return nil, e
+		}
+		defer parent.Close()
+		return os.Lstat(filepath.Join(parent.FDPath(), name))
+	}
+
+	// Validate the actual lexical path and nearest existing ancestor before
+	// touching the pinned root. Nested mounts are not part of this transaction.
+	checkTarget := func(rel string) error {
+		if err := check(); err != nil {
+			return err
+		}
+		target, err := restoreTarget(destination, rel)
+		if err != nil {
+			return err
+		}
+		if err = ensureNoExistingSymlinkPath(destination, target); err != nil {
+			return err
+		}
+		parent, err := storageguard.OpenAncestor(filepath.Dir(target))
+		if err != nil {
+			return err
+		}
+		defer parent.Close()
+		return destinationGuard.ContainsSameMount(parent)
+	}
+
 	rollbackNeeded := true
+	// Do not destroy recovery material when rollback cannot be established.
+	// The original volume may be detached or the selected path may now refer
+	// to another volume. All mutation below is within the held root paths.
 	defer func() {
 		if !rollbackNeeded {
 			return
 		}
-		defer os.RemoveAll(rollback)
+		rolledBack := false
+		defer func() {
+			if !rolledBack && retErr != nil {
+				retErr = fmt.Errorf("%w: %s (%w)", ErrPublicationPending, filepath.Join(stageParent.Path(), filepath.Base(journal)), retErr)
+			}
+		}()
+		if check() != nil {
+			return
+		}
 		for i := len(createdFiles) - 1; i >= 0; i-- {
-			_ = os.Remove(createdFiles[i])
+			p := createdFiles[i]
+			rel, e := filepath.Rel(root, p)
+			if e != nil || checkTarget(rel) != nil {
+				return
+			}
+			if boundRemove(p, createdFileIdentities[p]) != nil {
+				return
+			}
 		}
 		keys := make([]string, 0, len(replaced))
-		for target := range replaced {
-			keys = append(keys, target)
+		for p := range replaced {
+			keys = append(keys, p)
 		}
 		sort.Sort(sort.Reverse(sort.StringSlice(keys)))
 		for _, target := range keys {
-			_ = os.Remove(target)
-			_ = restoreRename(replaced[target], target)
+			if check() != nil {
+				return
+			}
+			rel, e := filepath.Rel(root, target)
+			if e != nil || checkTarget(rel) != nil {
+				return
+			}
+			backup := replaced[target]
+			old, e := boundStat(backup)
+			if e != nil || !os.SameFile(old, replacementIdentities[target]) {
+				return
+			}
+			if now, e := boundStat(target); e == nil {
+				ours := publishedIdentities[target]
+				if ours == nil || !os.SameFile(now, ours) || boundRemove(target, ours) != nil {
+					return
+				}
+			} else if !os.IsNotExist(e) {
+				return
+			}
+			if e = boundRename(backup, target); e != nil {
+				return
+			}
 		}
 		for i := len(createdDirs) - 1; i >= 0; i-- {
-			_ = os.Remove(createdDirs[i])
+			p := createdDirs[i]
+			rel, e := filepath.Rel(root, p)
+			if e != nil || checkTarget(rel) != nil {
+				return
+			}
+			if boundRemove(p, createdDirIdentities[p]) != nil {
+				return
+			}
+		}
+		if check() != nil || destinationGuard.Sync() != nil || stageParent.Sync() != nil {
+			return
+		}
+		if os.RemoveAll(rollback) != nil {
+			return
+		}
+		if os.Remove(journal) != nil {
+			return
+		}
+		if stageParent.Sync() == nil {
+			rolledBack = true
 		}
 	}()
 
@@ -644,41 +952,109 @@ func publishStagedRestore(stage, destination string, restored []string, overwrit
 		return len(strings.Split(filepath.Clean(dirs[i]), string(os.PathSeparator))) < len(strings.Split(filepath.Clean(dirs[j]), string(os.PathSeparator)))
 	})
 	for _, rel := range dirs {
-		target, _ := restoreTarget(destination, rel)
-		if !pathExists(target) {
-			if err := os.Mkdir(target, 0o755); err != nil && !os.IsExist(err) {
-				return nil, nil, berror.WrapExternal("creating restore directory", target, "go-os", err)
+		if cancelled != nil && cancelled() {
+			return nil, nil, ErrPublicationCancelled
+		}
+		if err := checkTarget(rel); err != nil {
+			return nil, nil, err
+		}
+		target, _ := restoreTarget(root, rel)
+		parent, name, err := boundParent(target, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		p := filepath.Join(parent.FDPath(), name)
+		info, err := os.Lstat(p)
+		if os.IsNotExist(err) {
+			if err = os.Mkdir(p, 0755); err == nil {
+				createdDirs = append(createdDirs, target)
+				info, err = os.Lstat(p)
+				if err == nil {
+					createdDirIdentities[target] = info
+					err = parent.Sync()
+				}
 			}
-			createdDirs = append(createdDirs, target)
+		}
+		parent.Close()
+		if err != nil {
+			return nil, nil, err
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return nil, nil, storageguard.ErrChanged
 		}
 	}
 	sort.Strings(files)
+	fileMembers := []restoreMember{}
+	dirMembers := []restoreMember{}
+	for _, m := range members {
+		if m.IsDir {
+			dirMembers = append(dirMembers, m)
+		} else {
+			fileMembers = append(fileMembers, m)
+		}
+	}
+	metadataWarnings := restoreMetadata(stage, fileMembers, nil)
 	finalPaths := make([]string, 0, len(restored))
 	for _, rel := range files {
-		source, _ := restoreTarget(stage, rel)
-		target, _ := restoreTarget(destination, rel)
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return nil, nil, berror.WrapExternal("creating restore target parent", filepath.Dir(target), "go-os", err)
+		if cancelled != nil && cancelled() {
+			return nil, nil, ErrPublicationCancelled
 		}
-		existed := pathExists(target)
+		source, _ := restoreTarget(stage, rel)
+		if err := checkTarget(rel); err != nil {
+			return nil, nil, err
+		}
+		target, _ := restoreTarget(root, rel)
+		prior, statErr := boundStat(target)
+		existed := statErr == nil
+		if statErr != nil && !os.IsNotExist(statErr) {
+			return nil, nil, statErr
+		}
+		if existed && (!overwrite || !prior.Mode().IsRegular()) {
+			return nil, nil, fmt.Errorf("restore target changed or overwrite is disabled")
+		}
 		if existed {
 			backup, _ := restoreTarget(rollback, rel)
-			if err := os.MkdirAll(filepath.Dir(backup), 0o755); err != nil {
+			backupParent, _, err := boundParent(backup, true)
+			if err != nil {
 				return nil, nil, err
 			}
-			if err := restoreRename(target, backup); err != nil {
+			backupParent.Close()
+			replacementIdentities[target] = prior
+			if err := boundRename(target, backup); err != nil {
 				return nil, nil, berror.WrapExternal("backing up restore target", target, "go-os", err)
 			}
 			replaced[target] = backup
+			if err := boundSync(backup); err != nil {
+				return nil, nil, err
+			}
+			if err := boundSync(target); err != nil {
+				return nil, nil, err
+			}
 		}
-		if err := ensureNoExistingSymlinkPath(destination, target); err != nil {
+		if err := checkTarget(rel); err != nil {
 			return nil, nil, err
 		}
-		if err := restoreRename(source, target); err != nil {
+		stagedInfo, err := boundStat(source)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := boundRename(source, target); err != nil {
 			return nil, nil, berror.WrapExternal("publishing restore target", target, "go-os", err)
 		}
 		if !existed {
 			createdFiles = append(createdFiles, target)
+			createdFileIdentities[target] = stagedInfo
+		} else {
+			publishedIdentities[target] = stagedInfo
+		}
+		if err := boundSync(target); err != nil {
+			return nil, nil, err
+		}
+		if err := boundSync(source); err != nil {
+			return nil, nil, err
+		}
+		if now, err := boundStat(target); err != nil || !os.SameFile(now, stagedInfo) || now.Size() != stagedInfo.Size() {
+			return nil, nil, storageguard.ErrChanged
 		}
 	}
 	for _, rel := range restored {
@@ -688,15 +1064,47 @@ func publishStagedRestore(stage, destination string, restored []string, overwrit
 		}
 		finalPaths = append(finalPaths, target)
 	}
-	if err := syncDir(destination); err != nil {
+	if cancelled != nil && cancelled() {
+		return nil, nil, ErrPublicationCancelled
+	}
+	if err := check(); err != nil {
 		return nil, nil, err
 	}
-	cleanupWarnings := []string{}
-	if err := os.RemoveAll(rollback); err != nil {
-		cleanupWarnings = append(cleanupWarnings, "Restore rollback cleanup failed: "+err.Error())
+	if err := destinationGuard.Sync(); err != nil {
+		return nil, nil, err
 	}
+	if err := stageParent.Sync(); err != nil {
+		return nil, nil, err
+	}
+	cleanupWarnings := metadataWarnings
+	// Commit before destroying rollback material. Cleanup failures retain the
+	// journal rather than authorizing an ambiguous retry.
 	rollbackNeeded = false
+	if err := os.RemoveAll(rollback); err != nil {
+		return nil, nil, err
+	}
+	if err := os.Remove(journal); err != nil {
+		return nil, nil, err
+	}
+	if err := stageParent.Sync(); err != nil {
+		return nil, nil, err
+	}
+	if err := check(); err != nil {
+		return nil, nil, err
+	}
+	lexicalDirs := map[string]os.FileInfo{}
+	for path, info := range createdDirIdentities {
+		rel, e := filepath.Rel(root, path)
+		if e == nil {
+			lexicalDirs[filepath.Join(destination, rel)] = info
+		}
+	}
+	cleanupWarnings = append(cleanupWarnings, restoreMetadata(destination, dirMembers, lexicalDirs)...)
+	if err := check(); err != nil {
+		return nil, nil, err
+	}
 	_ = os.RemoveAll(stage)
+
 	return finalPaths, cleanupWarnings, nil
 }
 
@@ -820,14 +1228,18 @@ func boundRestorePaths(paths []string) ([]string, bool) {
 	return bounded, true
 }
 
-func createRestoreJournal(destination, stage, rollback string, entries []string) (string, error) {
-	journalPath := filepath.Join(filepath.Dir(destination), "."+filepath.Base(destination)+".bkx-restore-journal.json")
+func createRestoreJournal(destination, stage, rollback string, entries []string, parent *storageguard.Directory) (string, error) {
+	journalPath := filepath.Join(filepath.Dir(stage), "."+filepath.Base(destination)+".bkx-restore-journal.json")
+	binding, _ := parent.RecoveryBinding()
 	payload := map[string]any{
-		"destination": destination,
-		"stage":       stage,
-		"rollback":    rollback,
-		"entries":     entries,
-		"created_at":  time.Now().UTC().Format(time.RFC3339Nano),
+		"schema_version": 1,
+		"binding":        binding,
+		"phase":          "intent",
+		"destination":    destination,
+		"stage":          filepath.Join(parent.Path(), filepath.Base(stage)),
+		"rollback":       filepath.Join(parent.Path(), filepath.Base(rollback)),
+		"entries":        entries,
+		"created_at":     time.Now().UTC().Format(time.RFC3339Nano),
 	}
 	encoded, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
@@ -837,13 +1249,7 @@ func createRestoreJournal(destination, stage, rollback string, entries []string)
 	if err != nil {
 		return "", berror.WrapExternal("creating restore journal", journalPath, "go-os", err)
 	}
-	keep := false
-	defer func() {
-		_ = file.Close()
-		if !keep {
-			_ = os.Remove(journalPath)
-		}
-	}()
+	defer file.Close()
 	if _, err := file.Write(encoded); err != nil {
 		return "", berror.WrapExternal("writing restore journal", journalPath, "go-os", err)
 	}
@@ -853,11 +1259,206 @@ func createRestoreJournal(destination, stage, rollback string, entries []string)
 	if err := file.Close(); err != nil {
 		return "", berror.WrapExternal("closing restore journal", journalPath, "go-os", err)
 	}
-	keep = true
+	if err := parent.Sync(); err != nil {
+		return "", err
+	}
 	return journalPath, nil
 }
 
 func pathExists(path string) bool {
 	_, err := os.Lstat(path)
 	return err == nil
+}
+
+// A split archive cannot make an individual oversized restored file fit.
+func preflightRestoreStorage(destination string, members []restoreMember, observe func(string) (validation.FilesystemObservation, error)) ([]string, error) {
+	if _, err := validation.RequireSafeLocalWriteDestination(destination); err != nil {
+		return nil, err
+	}
+	if err := ensureNoSymlinkDestinationRoot(destination); err != nil {
+		return nil, err
+	}
+	stageParent, err := restoreStageParent(destination)
+	if err != nil {
+		return nil, err
+	}
+	staging, err := observe(stageParent)
+	if err != nil {
+		return nil, err
+	}
+	final, err := observe(destination)
+	if err != nil {
+		return nil, err
+	}
+	var total int64
+	limitedMetadata := staging.POSIXMetadataUnavailable || final.POSIXMetadataUnavailable
+	unknownLarge := false
+	for _, m := range members {
+		target, err := restoreTarget(destination, m.Name)
+		if err != nil {
+			return nil, err
+		}
+		if stageParent == destination {
+			leaf := strings.Split(m.Name, "/")[0]
+			if strings.HasPrefix(leaf, "."+filepath.Base(destination)+".bkx-restore") || strings.HasPrefix(leaf, "."+filepath.Base(destination)+".bkx-rollback.") {
+				return nil, berror.Validation("Archive member conflicts with restore transaction storage", nil)
+			}
+		}
+		// Existing nested mounts require a separate restore. The publication
+		// transaction uses rename and cannot atomically cross devices.
+		stageDev, err := existingDevice(stageParent)
+		if err != nil {
+			return nil, err
+		}
+		targetDev, err := existingDevice(target)
+		if err != nil {
+			return nil, err
+		}
+		if stageDev != targetDev {
+			return nil, berror.Validation("Restore member crosses a filesystem boundary; select a destination within one filesystem", map[string]any{"path": target})
+		}
+		if err = ensureNoExistingSymlinkPath(destination, target); err != nil {
+			return nil, err
+		}
+		fs, err := observe(target)
+		if err != nil {
+			return nil, err
+		}
+		if m.Size < 0 || m.Size > maxArchiveUncompressedBytes-total {
+			return nil, berror.Validation("Restore selection exceeds safe extraction budget", nil)
+		}
+		if err = staging.CheckFileSize(target, m.Size); err != nil {
+			return nil, err
+		}
+		if err = fs.CheckFileSize(target, m.Size); err != nil {
+			return nil, err
+		}
+		total += m.Size
+		limitedMetadata = limitedMetadata || fs.POSIXMetadataUnavailable
+		unknownLarge = unknownLarge || (m.Size > validation.FATMaxFileBytes && (fs.MaxFileBytes == nil || staging.MaxFileBytes == nil))
+	}
+	if err = staging.CheckCapacity(stageParent, total); err != nil {
+		return nil, err
+	}
+	if err = final.CheckCapacity(destination, total); err != nil {
+		return nil, err
+	}
+	warnings := []string{}
+	if limitedMetadata {
+		warnings = append(warnings, "Destination or staging filesystem cannot preserve independent POSIX permissions; metadata will be checked after publication.")
+	}
+	if unknownLarge {
+		warnings = append(warnings, "Large restored member: filesystem maximum file size is unknown; successful write is required.")
+	}
+	return warnings, nil
+}
+
+// Restore ordinary mode bits and mtime only. No ownership or special bits.
+func restoreMetadata(root string, members []restoreMember, createdDirs map[string]os.FileInfo) []string {
+	selected := append([]restoreMember(nil), members...)
+	sort.SliceStable(selected, func(i, j int) bool {
+		return strings.Count(strings.TrimSuffix(selected[i].Name, "/"), "/") > strings.Count(strings.TrimSuffix(selected[j].Name, "/"), "/")
+	})
+
+	failed, skipped := 0, 0
+	for _, m := range selected {
+		target, err := restoreTarget(root, m.Name)
+		if err != nil {
+			failed++
+			continue
+		}
+		if m.IsDir && createdDirs != nil && createdDirs[target] == nil {
+			skipped++
+			continue
+		}
+		fd, err := syscall.Open(root, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			failed++
+			continue
+		}
+		parts := strings.Split(strings.TrimSuffix(m.Name, "/"), "/")
+		for i, p := range parts {
+			flags := syscall.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC | syscall.O_NONBLOCK
+			if i < len(parts)-1 || m.IsDir {
+				flags |= syscall.O_DIRECTORY
+			}
+			next, e := syscall.Openat(fd, p, flags, 0)
+			syscall.Close(fd)
+			fd = next
+			if e != nil {
+				err = e
+				break
+			}
+		}
+		if err != nil {
+			failed++
+			continue
+		}
+		f := os.NewFile(uintptr(fd), target)
+		info, e := f.Stat()
+		if e != nil || info.IsDir() != m.IsDir || (!m.IsDir && !info.Mode().IsRegular()) || (createdDirs != nil && !os.SameFile(info, createdDirs[target])) {
+			f.Close()
+			failed++
+			continue
+		}
+		t := time.Unix(0, m.MtimeNS)
+		e1 := os.Chtimes(fmt.Sprintf("/proc/self/fd/%d", fd), t, t)
+		e2 := f.Chmod(m.Mode.Perm())
+		after, e3 := f.Stat()
+		e4 := f.Close()
+		if e1 != nil || e2 != nil || e3 != nil || e4 != nil || after.Mode().Perm() != m.Mode.Perm() || after.ModTime().UnixNano() != m.MtimeNS {
+			failed++
+		}
+	}
+	warnings := []string{}
+	if failed > 0 {
+		warnings = append(warnings, fmt.Sprintf("Metadata could not be preserved exactly for %d restored entries (mode or timestamp).", failed))
+	}
+	if skipped > 0 {
+		warnings = append(warnings, fmt.Sprintf("Kept existing directory metadata for %d directories.", skipped))
+	}
+	return warnings
+}
+
+func existingDevice(path string) (uint64, error) {
+	for {
+		info, err := os.Stat(path)
+		if err == nil {
+			st, ok := info.Sys().(*syscall.Stat_t)
+			if !ok {
+				return 0, fmt.Errorf("filesystem identity unavailable")
+			}
+			return uint64(st.Dev), nil
+		}
+		if !os.IsNotExist(err) {
+			return 0, err
+		}
+		next := filepath.Dir(path)
+		if next == path {
+			return 0, err
+		}
+		path = next
+	}
+}
+
+// Existing mounted destination roots need their staging on the mounted device,
+// not the mount's parent filesystem. Fresh destinations retain sibling staging.
+func restoreStageParent(destination string) (string, error) {
+	parent := filepath.Dir(destination)
+	if st, err := os.Stat(destination); err == nil && st.IsDir() {
+		a, e := existingDevice(destination)
+		if e != nil {
+			return "", e
+		}
+		b, e := existingDevice(parent)
+		if e != nil {
+			return "", e
+		}
+		if a != b {
+			return destination, nil
+		}
+	} else if err != nil && !os.IsNotExist(err) {
+		return "", err
+	}
+	return parent, nil
 }

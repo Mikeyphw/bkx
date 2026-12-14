@@ -49,7 +49,11 @@ object StoragePickerBehaviorCases {
         check(StoragePickerPolicy.selectionIssue(destination, "/storage//usb/./backup", null, catalog) != null)
         check(AndroidPathPolicy.canonicalize("/a/../b/.//c") == "/b/c")
         check(StoragePickerPolicy.selectionIssue(source, "/storage/usb/backup", null, catalog) == null)
-        check(StoragePickerPolicy.selectionIssue(destination, "/storage/usb2/backup", null, catalog) == null)
+        check(StoragePickerPolicy.selectionIssue(destination, "/storage/usb2/backup", null, catalog) != null)
+        val secondary = StorageCatalogEntry("Secondary", StorageCapabilityDiscovery.local(StorageEndpoint.NativePath("/storage/secondary"), true, null, LocalStorageObservation(exists = true, mounted = true)))
+        check(StoragePickerPolicy.selectionIssue(destination, "/storage/secondary/backup", null, catalog + secondary) == null)
+        check(StoragePickerPolicy.selectionIssue(destination, "/storage/secondary/backup", null, catalog + listOf(secondary, secondary)) != null)
+        check(RemovableVolumePolicy.observedSelection("/storage/secondary/backup", catalog) == null)
         check(StoragePickerPolicy.selectionIssue(destination, "/proc", null, catalog) != null)
         check(StoragePickerPolicy.selectionIssue(destination, native.path, null, catalog) == null)
     }

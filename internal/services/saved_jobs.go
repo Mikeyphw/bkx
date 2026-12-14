@@ -1,10 +1,14 @@
 package services
 
 import (
+	"bkx/internal/validation"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
 
 	"bkx/internal/backupops"
@@ -62,6 +66,9 @@ func (d *Dispatcher) jobsCreate(p map[string]any) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
+	if err := rejectUnstableSavedPaths(job.Operation); err != nil {
+		return Result{}, err
+	}
 	created, err := d.Jobs.Create(job)
 	if err != nil {
 		return Result{}, err
@@ -93,6 +100,9 @@ func (d *Dispatcher) jobsUpdate(p map[string]any) (Result, error) {
 		return Result{}, err
 	}
 	job.JobID = jobID
+	if err := rejectUnstableSavedPaths(job.Operation); err != nil {
+		return Result{}, err
+	}
 	updated, err := d.Jobs.Update(jobID, expected, job)
 	if err != nil {
 		return Result{}, err
@@ -265,10 +275,38 @@ func (d *Dispatcher) jobsExecute(ctx OperationContext, p map[string]any, plan bo
 	if err != nil {
 		return Result{}, berror.Validation("invalid saved-job execution override", map[string]any{"reason": err.Error()})
 	}
+	// Retain the stable saved identity in history, not the execution lease.
+	stableOperation := operation
+	operation, proofs, stageOnly, err := resolveSavedStorage(job, p, operation)
+	if err != nil {
+		return Result{}, err
+	}
+	for _, proof := range proofs {
+		if err := routeReferenceMatches(ctx, proof); err != nil {
+			return Result{}, err
+		}
+	}
+	if len(proofs) > 0 && ctx.route == nil {
+		return Result{}, storageResolutionError("Saved storage requires a bound storage preflight")
+	}
+	ctx.savedStorageOutput = stageOnly
+	// An external read process cannot use the native open-directory descriptors.
+	// Watch the admitted roots during its cancellation polling; a changed mount
+	// is a refusal, never a successful automatic replay.
+	if len(proofs) > 0 && (operation.Operation == "backup.snapshot" || operation.Operation == "transfer.run") {
+		prior := ctx.Cancelled
+		ctx.Cancelled = func() bool {
+			if prior != nil && prior() {
+				return true
+			}
+			_, live, _, err := resolveSavedStorage(job, p, stableOperation)
+			return err != nil || !reflect.DeepEqual(live, proofs)
+		}
+	}
 	emit(ctx, "preparing", "Preparing saved job "+job.Name+".", floatPtr(.02))
 	var origin *runstore.SavedJobOrigin
 	if !plan {
-		origin = &runstore.SavedJobOrigin{JobID: job.JobID, Revision: job.Revision, Operation: operation, Override: overrideSeen}
+		origin = &runstore.SavedJobOrigin{JobID: job.JobID, Revision: job.Revision, Operation: stableOperation, Override: overrideSeen}
 	}
 	return d.executeSavedOperation(ctx, operation, plan, origin)
 }
@@ -304,6 +342,9 @@ func (d *Dispatcher) runsReplay(ctx OperationContext, p map[string]any) (Result,
 	if err != nil {
 		return Result{}, berror.Validation("invalid historical replay override", map[string]any{"reason": err.Error()})
 	}
+	if err := rejectUnstableSavedPaths(operation); err != nil {
+		return Result{}, err
+	}
 	plan, err := boolDefault(p, "dry_run", false)
 	if err != nil {
 		return Result{}, err
@@ -317,6 +358,9 @@ func (d *Dispatcher) runsReplay(ctx OperationContext, p map[string]any) (Result,
 }
 
 func (d *Dispatcher) executeSavedOperation(ctx OperationContext, operation models.OperationSpecV2, plan bool, origin *runstore.SavedJobOrigin) (Result, error) {
+	if refs, err := models.SavedStorageReferences(operation); err != nil || len(refs) > 0 {
+		return Result{}, storageResolutionError("Saved storage identity must be resolved by the Android job owner")
+	}
 	raw, err := json.Marshal(operation.Parameters)
 	if err != nil {
 		return Result{}, berror.Validation("saved job parameters are not JSON serializable", nil)
@@ -326,6 +370,28 @@ func (d *Dispatcher) executeSavedOperation(ctx OperationContext, operation model
 		var spec models.BackupSpec
 		if err := json.Unmarshal(raw, &spec); err != nil {
 			return Result{}, berror.Validation("invalid backup job parameters", map[string]any{"reason": err.Error()})
+		}
+		if ctx.savedStorageOutput {
+			p, err := backupops.PlanBackup(spec)
+			if err != nil {
+				return Result{}, err
+			}
+			if err = verifySavedStagePlan(spec, p.TotalBytes); err != nil {
+				return Result{}, err
+			}
+			for _, path := range []string{*spec.Destination, os.TempDir()} {
+				fs, err := validation.ObserveFilesystem(path)
+				if err != nil {
+					return Result{}, err
+				}
+				split, _, err := fs.ResolveArchiveSplit(nil)
+				if err != nil {
+					return Result{}, err
+				}
+				if split != nil {
+					return Result{}, storageResolutionError("Saved SAF publication requires an unsplit staging filesystem")
+				}
+			}
 		}
 		if plan {
 			spec.DryRun = true
@@ -338,7 +404,11 @@ func (d *Dispatcher) executeSavedOperation(ctx OperationContext, operation model
 			return result, nil
 		}
 		spec.DryRun = false
-		r, err := backupops.Create(spec, false, backupops.Options{RunStore: d.RunStore, RunID: requestID(ctx), RunOrigin: origin, Cancelled: ctx.Cancelled, Progress: func(e backupops.ProgressEvent) {
+		runStore := d.RunStore
+		if ctx.savedStorageOutput {
+			runStore = nil
+		}
+		r, err := backupops.Create(spec, false, backupops.Options{RunStore: runStore, RunID: requestID(ctx), RunOrigin: origin, Cancelled: ctx.Cancelled, Progress: func(e backupops.ProgressEvent) {
 			emitDetailed(ctx, e.Stage, fmt.Sprintf("%s: %d files, %d bytes.", title(e.Stage), e.Files, e.Bytes), nil, int64Ptr(e.Files), nil, int64Ptr(e.Bytes), nil)
 		}})
 		if err != nil {
@@ -357,9 +427,22 @@ func (d *Dispatcher) executeSavedOperation(ctx OperationContext, operation model
 		artifacts := []Artifact{}
 		for _, path := range r.ArchivePaths {
 			digest := r.Checksums[filepath.Base(path)]
-			artifacts = append(artifacts, artifact("backup_archive", path, digest))
+			if digest == "" {
+				digest = r.Checksums["archive"]
+			}
+			item := artifact("backup_archive", path, digest)
+			if ctx.savedStorageOutput {
+				if _, e := os.Lstat(path + ".bkx-parts.json"); e == nil || !os.IsNotExist(e) {
+					return Result{}, storageResolutionError("Saved SAF publication cannot consume a multipart archive")
+				}
+				item.Metadata = map[string]string{"saf_stage_only": "true"}
+			}
+			artifacts = append(artifacts, item)
 		}
 		result := Result{Status: map[bool]string{true: StatusSuccess, false: "failure"}[r.Success], Summary: fmt.Sprintf("Saved backup completed: %d files, %d bytes.", r.FilesProcessed, r.BytesWritten), Errors: issues, Artifacts: artifacts}
+		if ctx.savedStorageOutput && r.Success {
+			result.Summary = "Saved archive staged; verified provider publication remains pending."
+		}
 		result.Metrics = &ResultMetrics{DurationMS: int64Ptr(r.DurationMS), FilesTotal: int64Ptr(int64(r.FilesProcessed)), BytesTotal: int64Ptr(r.BytesWritten)}
 		return result, nil
 
@@ -386,6 +469,9 @@ func (d *Dispatcher) executeSavedOperation(ctx OperationContext, operation model
 			if spec.CredentialRef == nil {
 				spec.CredentialRef = def.CredentialRef
 			}
+		}
+		if runtime.GOOS == "android" && legacyUnstableSavedPath(spec.Repository) {
+			return Result{}, storageResolutionError("Saved snapshot repository on an unbound removable path must be reselected")
 		}
 		if spec.CredentialRef == nil && len(operation.CredentialRefs) > 0 {
 			ref := operation.CredentialRefs[0].ID

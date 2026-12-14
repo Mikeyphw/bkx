@@ -1,5 +1,7 @@
 package models
 
+import "bkx/internal/providerstream"
+
 // GO03 keeps JSON names aligned with the frozen Python contracts. These structs
 // are shared production models and are validated against the immutable v1 compatibility fixtures.
 
@@ -9,28 +11,30 @@ type CompressionProfile struct {
 }
 
 type BackupSpec struct {
-	ArchiveName  *string            `json:"archive_name"`
-	Compression  CompressionProfile `json:"compression"`
-	Destination  *string            `json:"destination"`
-	DryRun       bool               `json:"dry_run"`
-	Excludes     []string           `json:"excludes"`
-	Includes     []string           `json:"includes"`
-	Sources      []string           `json:"sources"`
-	SplitSize    *int64             `json:"split_size"`
-	SkipSymlinks bool               `json:"skip_symlinks"`
-	Verify       bool               `json:"verify"`
+	ProviderSources []*providerstream.Source `json:"-"`
+	ArchiveName     *string                  `json:"archive_name"`
+	Compression     CompressionProfile       `json:"compression"`
+	Destination     *string                  `json:"destination"`
+	DryRun          bool                     `json:"dry_run"`
+	Excludes        []string                 `json:"excludes"`
+	Includes        []string                 `json:"includes"`
+	Sources         []string                 `json:"sources"`
+	SplitSize       *int64                   `json:"split_size"`
+	SkipSymlinks    bool                     `json:"skip_symlinks"`
+	Verify          bool                     `json:"verify"`
 }
 
 type ArchiveCreateSpec struct {
-	Compression  CompressionProfile `json:"compression"`
-	DryRun       bool               `json:"dry_run"`
-	Excludes     []string           `json:"excludes"`
-	Includes     []string           `json:"includes"`
-	OutputPath   string             `json:"output_path"`
-	Sources      []string           `json:"sources"`
-	SplitSize    *int64             `json:"split_size"`
-	SkipSymlinks bool               `json:"skip_symlinks"`
-	Verify       bool               `json:"verify"`
+	ProviderSources []*providerstream.Source `json:"-"`
+	Compression     CompressionProfile       `json:"compression"`
+	DryRun          bool                     `json:"dry_run"`
+	Excludes        []string                 `json:"excludes"`
+	Includes        []string                 `json:"includes"`
+	OutputPath      string                   `json:"output_path"`
+	Sources         []string                 `json:"sources"`
+	SplitSize       *int64                   `json:"split_size"`
+	SkipSymlinks    bool                     `json:"skip_symlinks"`
+	Verify          bool                     `json:"verify"`
 }
 
 type RestoreSpec struct {

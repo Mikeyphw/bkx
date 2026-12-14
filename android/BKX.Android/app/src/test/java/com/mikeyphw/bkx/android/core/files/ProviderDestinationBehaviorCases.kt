@@ -146,9 +146,88 @@ object ProviderDestinationBehaviorCases {
         check(StoragePickerPolicy.acceptsProvider(FilesystemSelectionTarget.BackupArchiveDestination, PickerProviderKind.Tree, uri))
         check(!StoragePickerPolicy.acceptsProvider(FilesystemSelectionTarget.BackupDestination, PickerProviderKind.Tree, uri))
     }
+    fun durableRecovery() = fixture { dir, file, payload ->
+        val journalDir = Files.createTempDirectory("bkx-provider-recovery-test").toFile().canonicalFile
+        val uri = "content://documents/tree/USB%3A"
+        try {
+            val tree = Tree()
+            val syncs = mutableListOf<File>()
+            val store = ProviderRecoveryStore(journalDir) { syncs += it }
+            val phases = mutableListOf<ProviderRecoveryPhase>()
+            val result = ProviderArchivePublisher(tree).publish(tree.root, dir, file.path, hash(payload), transaction, record = { record ->
+                phases += record.phase
+                store.write(ProviderRecoveryEntry(uri, record))
+            })
+            check(phases == listOf(ProviderRecoveryPhase.Intent, ProviderRecoveryPhase.Pending, ProviderRecoveryPhase.ChildCreateIntent,
+                ProviderRecoveryPhase.Pending, ProviderRecoveryPhase.RenameIntent, ProviderRecoveryPhase.Verified, ProviderRecoveryPhase.Committed))
+            check(syncs.size == phases.size)
+            val reopened = ProviderRecoveryStore(journalDir) { syncs += it }
+            val entry = checkNotNull(reopened.read(transaction))
+            check(entry.record.phase == ProviderRecoveryPhase.Committed && entry.record.folderUri == result.folderUri)
+            check(reopened.pendingIds() == listOf(transaction))
+            check(ProviderRecoveryCodec.decode(ProviderRecoveryCodec.encode(entry)) == entry)
+            val bad = ProviderRecoveryCodec.encode(entry).apply { this[5] = (this[5].toInt() xor 1).toByte() }
+            check(runCatching { ProviderRecoveryCodec.decode(bad) }.isFailure)
+            val creates = tree.creates; val deletes = tree.deletes
+            check(reconcileProviderPublication(tree, tree.root, entry.record) == ProviderRecoveryDisposition.CommittedVerified)
+            check(reconcileProviderPublication(tree, tree.root, entry.record.copy(phase = ProviderRecoveryPhase.Verified)) == ProviderRecoveryDisposition.VerifiedUncommitted)
+            check(reconcileProviderPublication(tree, tree.root, entry.record.copy(phase = ProviderRecoveryPhase.RenameIntent)) == ProviderRecoveryDisposition.PendingReview)
+            check(reconcileProviderPublication(tree, tree.root.copy(uri = "replaced-root"), entry.record) == ProviderRecoveryDisposition.PendingReview)
+            tree.writable = false
+            check(reconcileProviderPublication(tree, tree.root, entry.record) == ProviderRecoveryDisposition.PendingReview)
+            tree.writable = true
+            tree.data[result.parts.single().uri] = ByteArray(payload.size) { 9 }
+            check(reconcileProviderPublication(tree, tree.root, entry.record) == ProviderRecoveryDisposition.PendingReview)
+            check(tree.creates == creates && tree.deletes == deletes)
+            check(runCatching { reopened.write(entry.copy(record = entry.record.copy(phase = ProviderRecoveryPhase.Intent))) }.isFailure)
+            reopened.acknowledge(transaction)
+            check(reopened.pendingIds().isEmpty() && journalDir.resolve("$transaction.receipt").isFile)
+            check(runCatching { reopened.write(entry.copy(record = entry.record.copy(phase = ProviderRecoveryPhase.Intent))) }.isFailure)
+        } finally { journalDir.deleteRecursively() }
+    }
+    fun retainOnCommitJournalFailure() = fixture { dir, file, payload ->
+        val tree = Tree()
+        var prior: ProviderRecoveryRecord? = null
+        val failure = runCatching {
+            ProviderArchivePublisher(tree).publish(tree.root, dir, file.path, hash(payload), transaction, record = { record ->
+                if (record.phase == ProviderRecoveryPhase.Committed) error("simulated journal failure after commit callback")
+                prior = record
+            })
+        }.exceptionOrNull()
+        check(failure is ProviderPublicationException && !failure.cleanupComplete)
+        check(prior?.phase == ProviderRecoveryPhase.Verified && tree.deletes == 0 && tree.children(tree.root).single().name == finalName)
+        check(reconcileProviderPublication(tree, tree.root, checkNotNull(prior)) == ProviderRecoveryDisposition.VerifiedUncommitted)
+        val detached = Tree().apply { loseGrantAfterWrite = true }
+        var interrupted: ProviderRecoveryRecord? = null
+        val denied = runCatching { ProviderArchivePublisher(detached).publish(detached.root, dir, file.path, hash(payload), transaction, record = { interrupted = it }) }.exceptionOrNull()
+        check(denied is ProviderPublicationException && !denied.cleanupComplete && detached.deletes == 0)
+        check(interrupted?.phase == ProviderRecoveryPhase.Pending)
+        check(reconcileProviderPublication(detached, detached.root, checkNotNull(interrupted)) == ProviderRecoveryDisposition.PendingReview)
+    }
+    fun refuseUnsyncedIntent() = fixture { dir, file, payload ->
+        val journalDir = Files.createTempDirectory("bkx-provider-failed-sync").toFile().canonicalFile
+        try {
+            val tree = Tree()
+            val uri = "content://documents/tree/USB%3A"
+            val store = ProviderRecoveryStore(journalDir) { error("Directory synchronization failed") }
+            val result = runCatching {
+                ProviderArchivePublisher(tree).publish(tree.root, dir, file.path, hash(payload), transaction, record = { record ->
+                    store.write(ProviderRecoveryEntry(uri, record))
+                })
+            }
+            check(result.isFailure && tree.creates == 0 && tree.deletes == 0)
+            // The atomic journal rename may already be visible. Retain the
+            // intent for review; never treat it as a successful provider write.
+            val observed = ProviderRecoveryStore(journalDir) {}.read(transaction)
+            check(observed?.record?.phase == ProviderRecoveryPhase.Intent)
+            check(reconcileProviderPublication(tree, tree.root, checkNotNull(observed).record) == ProviderRecoveryDisposition.PendingReview)
+        } finally { journalDir.deleteRecursively() }
+    }
     @JvmStatic fun main(args: Array<String>) {
         ProviderSourceBehaviorCases.main(args)
         verifiedPublication(); splitPublication(); localPreflight(); noOverwrite(); verificationAndRollback(); cancellation(); grantAndPicker()
         println("STG04 provider destination behavior: 7 groups PASS")
+        durableRecovery(); retainOnCommitJournalFailure(); refuseUnsyncedIntent()
+        println("STG11 provider recovery behavior: 3 groups PASS")
     }
 }

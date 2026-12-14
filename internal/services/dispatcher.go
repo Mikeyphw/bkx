@@ -24,6 +24,7 @@ import (
 	"bkx/internal/fsutil"
 	"bkx/internal/jobstore"
 	"bkx/internal/models"
+	"bkx/internal/providerstream"
 	"bkx/internal/rcloneops"
 	"bkx/internal/remotearchive"
 	"bkx/internal/repositorystore"
@@ -75,12 +76,14 @@ type Progress struct {
 	BytesTotal *int64   `json:"bytes_total,omitempty"`
 }
 type OperationContext struct {
-	RequestID string
-	JobID     string
-	Owner     string
-	Cancelled func() bool
-	Progress  func(Progress)
-	route     *routeRequirements
+	ProviderSources    map[string]*providerstream.Source
+	RequestID          string
+	JobID              string
+	Owner              string
+	Cancelled          func() bool
+	Progress           func(Progress)
+	route              *routeRequirements
+	savedStorageOutput bool
 }
 type StorageLocation struct {
 	Label string
@@ -126,8 +129,14 @@ func (d *Dispatcher) Dispatch(ctx OperationContext, operation string, raw json.R
 		return Result{}, err
 	}
 	operation = strings.TrimSpace(operation)
+	if _, present := p[savedStorageResolutionField]; present && (ctx.Owner != "android" || (operation != "jobs.run" && operation != "jobs.plan")) {
+		return Result{}, storageResolutionError("Saved storage resolution is reserved for app-owned saved jobs")
+	}
 	if operation == routePreflightOperation {
 		return d.storageRoutePreflight(ctx, p)
+	}
+	if _, err := attachProviderSources(ctx, operation, p); err != nil {
+		return Result{}, err
 	}
 	if _, present := p[routeBindingField]; present {
 		provided := optionalString(p[routeBindingField])
@@ -353,6 +362,10 @@ func (d *Dispatcher) backupPlan(ctx OperationContext, p map[string]any) (Result,
 	if err != nil {
 		return Result{}, err
 	}
+	spec.ProviderSources, err = attachProviderSources(ctx, "backup.plan", p)
+	if err != nil {
+		return Result{}, err
+	}
 	stageOnly, err := safStageOnly(p, spec)
 	if err != nil {
 		return Result{}, err
@@ -364,6 +377,20 @@ func (d *Dispatcher) backupPlan(ctx OperationContext, p map[string]any) (Result,
 	plan.Command = "backup.plan"
 	if stageOnly {
 		plan.Command = "backup.plan.saf-stage"
+		plan.Warnings = append(plan.Warnings, "Provider maximum file size and available capacity are unknown; publication must be verified.")
+		for _, stagePath := range []string{*spec.Destination, os.TempDir()} {
+			fs, e := validation.ObserveFilesystem(stagePath)
+			if e != nil {
+				return Result{}, e
+			}
+			split, _, e := fs.ResolveArchiveSplit(nil)
+			if e != nil {
+				return Result{}, e
+			}
+			if split != nil {
+				return Result{}, berror.Validation("SAF publication requires an unsplit staging filesystem", nil)
+			}
+		}
 		if plan.TotalBytes > 8*1024*1024*1024 {
 			return Result{}, berror.Validation("SAF staging exceeds the 8 GiB source limit", nil)
 		}
@@ -385,6 +412,10 @@ func (d *Dispatcher) backupCreate(ctx OperationContext, p map[string]any) (Resul
 	if err != nil {
 		return Result{}, err
 	}
+	spec.ProviderSources, err = attachProviderSources(ctx, "backup.create", p)
+	if err != nil {
+		return Result{}, err
+	}
 	stageOnly, err := safStageOnly(p, spec)
 	if err != nil {
 		return Result{}, err
@@ -396,6 +427,20 @@ func (d *Dispatcher) backupCreate(ctx OperationContext, p map[string]any) (Resul
 	plan.Command = "backup.plan"
 	if stageOnly {
 		plan.Command = "backup.plan.saf-stage"
+		plan.Warnings = append(plan.Warnings, "Provider maximum file size and available capacity are unknown; publication must be verified.")
+		for _, stagePath := range []string{*spec.Destination, os.TempDir()} {
+			fs, e := validation.ObserveFilesystem(stagePath)
+			if e != nil {
+				return Result{}, e
+			}
+			split, _, e := fs.ResolveArchiveSplit(nil)
+			if e != nil {
+				return Result{}, e
+			}
+			if split != nil {
+				return Result{}, berror.Validation("SAF publication requires an unsplit staging filesystem", nil)
+			}
+		}
 		if plan.TotalBytes > 8*1024*1024*1024 {
 			return Result{}, berror.Validation("SAF staging exceeds the 8 GiB source limit", nil)
 		}
@@ -422,7 +467,7 @@ func (d *Dispatcher) backupCreate(ctx OperationContext, p map[string]any) (Resul
 		emitDetailed(ctx, e.Stage, fmt.Sprintf("%s: %d files, %d bytes.", title(e.Stage), e.Files, e.Bytes), f, int64Ptr(e.Files), int64Ptr(plan.TotalFiles), int64Ptr(e.Bytes), int64Ptr(plan.TotalBytes))
 	}})
 	if err != nil {
-		if errors.Is(err, backupops.ErrCancelled) {
+		if errors.Is(err, backupops.ErrCancelled) || errors.Is(err, context.Canceled) {
 			return Result{}, ErrCancelled
 		}
 		return Result{}, err
@@ -436,6 +481,11 @@ func (d *Dispatcher) backupCreate(ctx OperationContext, p map[string]any) (Resul
 	}
 	arts := []Artifact{}
 	for _, path := range r.ArchivePaths {
+		if stageOnly {
+			if _, e := os.Lstat(path + ".bkx-parts.json"); e == nil || !os.IsNotExist(e) {
+				return Result{}, berror.Validation("SAF publication cannot consume a multipart archive", nil)
+			}
+		}
 		digest := r.Checksums[filepath.Base(path)]
 		if digest == "" {
 			digest = r.Checksums["archive"]
@@ -713,27 +763,27 @@ func (d *Dispatcher) archiveInfo(ctx OperationContext, p map[string]any) (Result
 	if err != nil {
 		return Result{}, err
 	}
-	materialized, err := materializeArchive(ctx, identity.Path)
+	var r archiveio.InfoResult
+	if identity.ProviderRef != nil {
+		r, err = archiveio.InfoProvider(ctx.ProviderSources[identity.ProviderRef.ID])
+	} else {
+		materialized, e := materializeArchive(ctx, identity.Path)
+		if e != nil {
+			return Result{}, e
+		}
+		defer materialized.Cleanup()
+		r, err = archiveio.Info(materialized.Path)
+	}
 	if err != nil {
 		return Result{}, err
 	}
-	defer materialized.Cleanup()
-	r, err := archiveio.Info(materialized.Path)
-	if err != nil {
-		return Result{}, err
-	}
-	return success(fmt.Sprintf("Archive: %d entries, %d uncompressed bytes, format %s.", r.TotalEntries, r.UncompressedSize, r.Format), nil, []Artifact{archiveBoundArtifact("archive", identity.Path, "", identity)}), nil
+	return success(fmt.Sprintf("Archive: %d entries, %d uncompressed bytes, format %s.", r.TotalEntries, r.UncompressedSize, r.Format), nil, []Artifact{archiveBoundArtifact("archive", identity.locator(), "", identity)}), nil
 }
 func (d *Dispatcher) archiveBrowse(ctx OperationContext, p map[string]any) (Result, error) {
 	identity, err := archiveIdentity(p)
 	if err != nil {
 		return Result{}, err
 	}
-	materialized, err := materializeArchive(ctx, identity.Path)
-	if err != nil {
-		return Result{}, err
-	}
-	defer materialized.Cleanup()
 	page, err := mapping(p, "page", map[string]any{})
 	if err != nil {
 		return Result{}, err
@@ -749,7 +799,17 @@ func (d *Dispatcher) archiveBrowse(ctx OperationContext, p map[string]any) (Resu
 			return Result{}, berror.Validation("page_token must be an integer offset", nil)
 		}
 	}
-	r, err := archiveio.Browse(materialized.Path, archiveio.BrowseOptions{Limit: size, Offset: offset, SortBy: "path", SortOrder: "asc"})
+	var r archiveio.BrowseResult
+	if identity.ProviderRef != nil {
+		r, err = archiveio.BrowseProvider(ctx.ProviderSources[identity.ProviderRef.ID], archiveio.BrowseOptions{Limit: size, Offset: offset, SortBy: "path", SortOrder: "asc"})
+	} else {
+		materialized, e := materializeArchive(ctx, identity.Path)
+		if e != nil {
+			return Result{}, e
+		}
+		defer materialized.Cleanup()
+		r, err = archiveio.Browse(materialized.Path, archiveio.BrowseOptions{Limit: size, Offset: offset, SortBy: "path", SortOrder: "asc"})
+	}
 	if err != nil {
 		return Result{}, err
 	}
@@ -783,16 +843,21 @@ func (d *Dispatcher) archiveVerify(ctx OperationContext, p map[string]any) (Resu
 		return Result{}, err
 	}
 	emit(ctx, "verifying", "Preparing archive verification.", floatPtr(.05))
-	materialized, err := materializeArchive(ctx, identity.Path)
-	if err != nil {
-		return Result{}, err
-	}
-	defer materialized.Cleanup()
 	emit(ctx, "verifying", "Verifying archive structure and contents.", floatPtr(.35))
 	if err := checkCancelled(ctx, "archive verification"); err != nil {
 		return Result{}, err
 	}
-	r, err := archiveio.Verify(materialized.Path, []string{"sha256"})
+	var r archiveio.VerifyResult
+	if identity.ProviderRef != nil {
+		r, err = archiveio.VerifyProvider(ctx.ProviderSources[identity.ProviderRef.ID])
+	} else {
+		materialized, e := materializeArchive(ctx, identity.Path)
+		if e != nil {
+			return Result{}, e
+		}
+		defer materialized.Cleanup()
+		r, err = archiveio.Verify(materialized.Path, []string{"sha256"})
+	}
 	if err != nil {
 		return Result{}, err
 	}
@@ -814,7 +879,7 @@ func (d *Dispatcher) archiveVerify(ctx OperationContext, p map[string]any) (Resu
 	if status == StatusSuccess {
 		word = "passed"
 	}
-	return Result{Status: status, Summary: fmt.Sprintf("Archive verification %s; checked %d entries.", word, r.EntriesChecked), Errors: issues, Artifacts: []Artifact{archiveBoundArtifact("archive_verification", identity.Path, r.ArchiveChecksums["sha256"], identity)}}, nil
+	return Result{Status: status, Summary: fmt.Sprintf("Archive verification %s; checked %d entries.", word, r.EntriesChecked), Errors: issues, Artifacts: []Artifact{archiveBoundArtifact("archive_verification", identity.locator(), r.ArchiveChecksums["sha256"], identity)}}, nil
 }
 func (d *Dispatcher) archiveList(ctx OperationContext, p map[string]any) (Result, error) {
 	roots, err := stringSliceDefault(p, "roots", []string{})
@@ -1037,7 +1102,7 @@ func (d *Dispatcher) restoreExtract(ctx OperationContext, p map[string]any) (Res
 	if err := checkCancelled(ctx, "restore verification"); err != nil {
 		return Result{}, err
 	}
-	r, err := archiveio.ExtractRestore(spec, func(phase string, files int, bytes int64) {
+	r, err := archiveio.ExtractRestoreWithCancellation(spec, func(phase string, files int, bytes int64) {
 		var f *float64
 		if total > 0 {
 			v := float64(files) / float64(total)
@@ -1051,11 +1116,11 @@ func (d *Dispatcher) restoreExtract(ctx OperationContext, p map[string]any) (Res
 		filesDone := int64(files)
 		filesTotal := int64(total)
 		emitDetailed(ctx, phase, fmt.Sprintf("%s: %d of %d files (%d bytes).", title(phase), files, total, bytes), f, &filesDone, &filesTotal, int64Ptr(bytes), int64Ptr(preview.TotalSize))
-	})
+	}, ctx.Cancelled)
 	if err != nil {
-		return Result{}, err
-	}
-	if err := checkCancelled(ctx, "restore publication"); err != nil {
+		if errors.Is(err, archiveio.ErrPublicationCancelled) && !errors.Is(err, archiveio.ErrPublicationPending) {
+			return Result{}, ErrCancelled
+		}
 		return Result{}, err
 	}
 	emit(ctx, "publishing", "Restore files published safely.", floatPtr(.95))
@@ -1359,6 +1424,7 @@ func (d *Dispatcher) filesystemStat(ctx OperationContext, p map[string]any) (Res
 		return Result{}, err
 	}
 	var e fsutil.Entry
+	metadata := map[string]string{"max_file_bytes_state": "unknown", "preserve_posix_metadata": "unknown"}
 	identity := optionalString(p[privilegedMountBinding])
 	write, err := boolDefault(p, "privileged_mount_write", false)
 	if err != nil {
@@ -1377,6 +1443,9 @@ func (d *Dispatcher) filesystemStat(ctx OperationContext, p map[string]any) (Res
 			return Result{}, openErr
 		}
 		defer f.Close()
+		if fs, probeErr := validation.ObserveFilesystemFD(int(f.Fd())); probeErr == nil {
+			metadata = fs.Metadata()
+		}
 		e, err = descriptorEntry(f, location)
 		if err != nil {
 			return Result{}, err
@@ -1397,12 +1466,15 @@ func (d *Dispatcher) filesystemStat(ctx OperationContext, p map[string]any) (Res
 		}
 	} else {
 		e, err = fsutil.Stat(location)
+		if fs, probeErr := validation.ObserveFilesystem(location); probeErr == nil {
+			metadata = fs.Metadata()
+		}
 	}
 	if err != nil {
 		return Result{}, err
 	}
 	sz, mt := e.SizeBytes, e.ModifiedAtEpochMillis
-	return success(fmt.Sprintf("%s: %s, %d bytes, mode %04o, uid %d, gid %d.", e.Path, e.Kind, e.SizeBytes, e.Mode, e.UID, e.GID), nil, []Artifact{{Label: e.Kind, Path: e.Path, SizeBytes: &sz, ModifiedAtEpochMillis: &mt}}), nil
+	return success(fmt.Sprintf("%s: %s, %d bytes, mode %04o, uid %d, gid %d.", e.Path, e.Kind, e.SizeBytes, e.Mode, e.UID, e.GID), nil, []Artifact{{Label: e.Kind, Path: e.Path, SizeBytes: &sz, ModifiedAtEpochMillis: &mt, Metadata: metadata}}), nil
 }
 
 func (d *Dispatcher) storage(_ map[string]any) (Result, error) {
@@ -1597,6 +1669,13 @@ func backupBridgeSources(p map[string]any) ([]string, error) {
 		source, ok := value.(map[string]any)
 		if !ok {
 			return nil, berror.Validation("Each backup source must be an object", nil)
+		}
+		ref, err := providerRef(source)
+		if err != nil {
+			return nil, err
+		}
+		if ref != nil {
+			continue
 		}
 		if plural {
 			// Never interpret conflicting aliases or a non-string alias as a different source.
@@ -1886,15 +1965,27 @@ func materializeArchive(ctx OperationContext, source string) (remotearchive.Mate
 }
 
 type archiveRequestIdentity struct {
-	ID    string
-	Label string
-	Path  string
+	ProviderRef *providerstream.Ref
+	ID          string
+	Label       string
+	Path        string
 }
 
 func archiveIdentity(p map[string]any) (archiveRequestIdentity, error) {
 	m, err := mapping(p, "archive", nil)
 	if err != nil {
 		return archiveRequestIdentity{}, err
+	}
+	ref, err := providerRef(m)
+	if err != nil {
+		return archiveRequestIdentity{}, err
+	}
+	if ref != nil {
+		id := optionalString(m["archive_id"])
+		if id == "" {
+			id = "provider:" + ref.ID
+		}
+		return archiveRequestIdentity{ID: id, Label: ref.Name, ProviderRef: ref}, nil
 	}
 	path, err := stringAlias(m, "path", "staged_path")
 	if err != nil {
@@ -1908,11 +1999,17 @@ func archiveIdentity(p map[string]any) (archiveRequestIdentity, error) {
 	return archiveRequestIdentity{ID: id, Label: label, Path: path}, nil
 }
 
+func (a archiveRequestIdentity) locator() string {
+	if a.ProviderRef != nil {
+		return "embedded://provider/" + a.ProviderRef.ID
+	}
+	return a.Path
+}
 func archiveBoundArtifact(label, path, digest string, identity archiveRequestIdentity) Artifact {
 	item := artifact(label, path, digest)
 	item.Metadata = map[string]string{
 		"archive_id":   identity.ID,
-		"archive_path": identity.Path,
+		"archive_path": identity.locator(),
 	}
 	if identity.Label != "" {
 		item.Metadata["archive_label"] = identity.Label
@@ -1971,6 +2068,15 @@ func storageMetadata(path string) map[string]string {
 		metadata["unavailable_reason"] = policy.RestrictedReason
 	}
 	metadata["effective_uid"] = strconv.Itoa(os.Geteuid())
+	metadata["max_file_bytes_state"] = "unknown"
+	metadata["preserve_posix_metadata"] = "unknown"
+	if policy.RestrictedReason == "" {
+		if fs, e := validation.ObserveFilesystem(path); e == nil {
+			for k, v := range fs.Metadata() {
+				metadata[k] = v
+			}
+		}
+	}
 	return metadata
 }
 

@@ -48,6 +48,13 @@ import com.mikeyphw.bkx.android.core.files.PickerProviderKind
 import com.mikeyphw.bkx.android.core.files.StorageEndpoint
 import com.mikeyphw.bkx.android.storage.AndroidStorageVolumeWatcher
 import com.mikeyphw.bkx.android.core.files.StoragePickerPolicy
+import com.mikeyphw.bkx.android.core.files.StorageLibrary
+import com.mikeyphw.bkx.android.core.files.StorageLibraryPolicy
+import com.mikeyphw.bkx.android.core.files.StorageLocationRef
+import com.mikeyphw.bkx.android.core.files.LocationStatus
+import com.mikeyphw.bkx.android.core.files.StorageCapability
+import android.content.ClipData
+import android.content.ClipboardManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
@@ -59,6 +66,10 @@ fun FilesystemBrowserDialog(
     state: FilesystemBrowserUiState,
     onEvent: (BkxHomeEvent) -> Unit,
     providerBusy: Boolean = false,
+    storageLibrary: StorageLibrary = StorageLibrary(),
+    storageLibraryReady: Boolean = false,
+    storageLibraryError: String? = null,
+    operationStates: List<String> = emptyList(),
 ) {
     // Register both launchers even when the dialog is closed, so stale activity results can be
     // discarded by request identity rather than accidentally delivered to a newly opened picker.
@@ -131,6 +142,16 @@ fun FilesystemBrowserDialog(
     var manualPath by remember(state.requestId, state.currentPath) { mutableStateOf(state.currentPath) }
     var showLocations by remember(state.requestId) { mutableStateOf(true) }
     var showManual by remember(state.requestId) { mutableStateOf(false) }
+    var showSavedLocations by remember(state.requestId) { mutableStateOf(false) }
+    var showDiagnostics by remember(state.requestId) { mutableStateOf(false) }
+    var repairRef by remember(state.requestId) { mutableStateOf<StorageLocationRef?>(null) }
+    var diagnosticCopyResult by remember(state.requestId) { mutableStateOf<String?>(null) }
+    val pendingRepair = repairRef?.takeIf { it in storageLibrary.favorites }
+    val currentRef = if (state.listingCurrent && !state.catalogRefreshing) StorageLibraryPolicy.folder(state.currentPath, state.storageLibraryCatalog) else null
+    fun pin(providerUri: String? = null) {
+        onEvent(BkxHomeEvent.PinStorageLocation(state.requestId, providerUri, pendingRepair))
+        repairRef = null
+    }
     val providerAvailable = !providerBusy && pendingTree == null && pendingDocument == null
     val parent = parentOf(state.currentPath)
     val canGoUp = state.currentPath.isNotBlank() && parent != state.currentPath &&
@@ -176,6 +197,60 @@ fun FilesystemBrowserDialog(
                         OutlinedButton(onClick = { showLocations = !showLocations }) { Text(if (showLocations) "Hide locations" else "Locations") }
                         OutlinedButton(onClick = { showManual = !showManual }) { Text("Enter path") }
                     }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = { showSavedLocations = !showSavedLocations }) { Text("Favorites / recent") }
+                        OutlinedButton(onClick = { showDiagnostics = !showDiagnostics }) { Text("Diagnostics") }
+                    }
+                    storageLibraryError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                    if (pendingRepair != null) {
+                        Text("Replace the selected favorite by opening a new folder or choosing a currently granted provider below. This will not run a job.")
+                        OutlinedButton(onClick = { repairRef = null }) { Text("Cancel replacement") }
+                    }
+                }
+                if (showSavedLocations) {
+                    item {
+                        Text("Favorites", style = MaterialTheme.typography.titleSmall)
+                        if (!storageLibraryReady) Text("Private location library is not loaded.")
+                        else if (storageLibrary.favorites.isEmpty()) Text("No favorite locations yet. Open a folder and pin it, or pin a granted provider.")
+                    }
+                    items(storageLibrary.favorites, key = { "favorite:${it.kind}:${it.identity}" }) { ref ->
+                        StorageLibraryRow(ref, state, providerAvailable, onOpen = { onEvent(BkxHomeEvent.OpenStorageLocation(state.requestId, ref)) },
+                            onRemove = { onEvent(BkxHomeEvent.RemoveStorageFavorite(state.requestId, ref)) },
+                            onRepair = { repairRef = ref })
+                    }
+                    item {
+                        Text("Recently opened folders / retained provider selections", style = MaterialTheme.typography.titleSmall)
+                        if (storageLibrary.recent.isEmpty()) Text("No recent locations.")
+                        else OutlinedButton(onClick = { onEvent(BkxHomeEvent.ClearStorageVisits(state.requestId)) }) { Text("Clear recent locations") }
+                    }
+                    items(storageLibrary.recent, key = { "recent:${it.ref.kind}:${it.ref.identity}" }) { visit ->
+                        StorageLibraryRow(visit.ref, state, providerAvailable, onOpen = { onEvent(BkxHomeEvent.OpenStorageLocation(state.requestId, visit.ref)) },
+                            onRemove = { onEvent(BkxHomeEvent.ForgetStorageVisit(state.requestId, visit.ref)) })
+                    }
+                }
+                if (showDiagnostics) item {
+                    Text("Storage diagnostics", style = MaterialTheme.typography.titleSmall)
+                    Text("Capabilities describe current observations, not a guarantee that an operation will succeed.")
+                    val report = state.currentVolume?.capabilities ?: state.storageCapabilities
+                    report?.let {
+                        it.filesystemType?.let { type -> Text("Filesystem: $type") }
+                        it.freeBytes?.let { bytes -> Text("Observed free space: $bytes bytes") }
+                        it.maxFileBytes?.let { bytes -> Text("Observed maximum file: $bytes bytes") }
+                        listOf(StorageCapability.List, StorageCapability.Read, StorageCapability.Write, StorageCapability.Seek, StorageCapability.AtomicPublication).forEach { cap ->
+                            Text("${cap.name}: ${it[cap].state.name} · ${it[cap].reason}", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                    Text("Recent operation outcomes (all operations): ${operationStates.take(5).joinToString().ifBlank { "none recorded" }}", style = MaterialTheme.typography.bodySmall)
+                    Text("For full operation details and recovery, use Activity. Export includes only bounded counts and fixed diagnostic codes, not names, paths, URIs, UUIDs or raw errors.", style = MaterialTheme.typography.bodySmall)
+                    OutlinedButton(onClick = {
+                        val reportText = StorageLibraryPolicy.diagnosticExport(storageLibrary, target, state.storageLibraryCatalog, state.boundary, state.catalogRefreshing, operationStates)
+                        diagnosticCopyResult = try {
+                            val clipboard = context.getSystemService(ClipboardManager::class.java) ?: error("Clipboard unavailable")
+                            clipboard.setPrimaryClip(ClipData.newPlainText("BKX redacted diagnostics", reportText))
+                            "Redacted diagnostics copied."
+                        } catch (_: Exception) { "Could not copy diagnostics." }
+                    }, enabled = storageLibraryReady) { Text("Copy redacted diagnostics") }
+                    diagnosticCopyResult?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 }
                 if (showLocations) {
                     item {
@@ -206,6 +281,11 @@ fun FilesystemBrowserDialog(
                                 choice.unavailableReason?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                             }
                         }
+                        if (providerKind != null) OutlinedButton(
+                            onClick = { pin(choice.path) },
+                            enabled = storageLibraryReady && choice.enabled && providerAvailable && !state.catalogRefreshing,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text(if (pendingRepair == null) "Pin granted provider" else "Replace favorite with this provider") }
                     }
                     if (state.choices.isEmpty()) item {
                         Text("No additional eligible locations discovered. Browse a path or use the Android picker when available.", style = MaterialTheme.typography.bodySmall)
@@ -259,6 +339,9 @@ fun FilesystemBrowserDialog(
                     Text(if (state.isRemote) "Current remote folder" else "Current folder", style = MaterialTheme.typography.labelMedium)
                     Text(state.currentPath.ifBlank { "Choose a location above" }, style = MaterialTheme.typography.bodySmall)
                     (state.currentVolume?.endpoint ?: state.storageEndpoint)?.let { Text(StoragePickerPolicy.routeLabel(it), style = MaterialTheme.typography.labelSmall) }
+                    OutlinedButton(onClick = { pin() }, enabled = storageLibraryReady && currentRef != null && !state.volumeVerificationPending,
+                        modifier = Modifier.fillMaxWidth()) { Text(if (pendingRepair == null) "Pin current folder" else "Replace favorite with current folder") }
+                    if (state.listingCurrent && currentRef == null) Text("This folder lacks a safe persistent storage identity; it cannot be pinned.", style = MaterialTheme.typography.bodySmall)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = { navigate(parent) }, enabled = canGoUp) { Text("Up") }
                         OutlinedButton(onClick = { onEvent(BkxHomeEvent.ToggleFilesystemHidden) }, enabled = state.currentPath.isNotBlank()) { Text(if (state.showHidden) "Hide dotfiles" else "Show dotfiles") }
@@ -293,6 +376,23 @@ fun FilesystemBrowserDialog(
         },
         dismissButton = { OutlinedButton(onClick = { onEvent(BkxHomeEvent.CloseFilesystemBrowser) }) { Text("Cancel") } },
     )
+}
+
+@Composable
+private fun StorageLibraryRow(ref: StorageLocationRef, state: FilesystemBrowserUiState, providerAvailable: Boolean,
+                              onOpen: () -> Unit, onRemove: () -> Unit, onRepair: (() -> Unit)? = null) {
+    val target = state.target ?: return
+    val resolved = StorageLibraryPolicy.resolve(ref, target, state.storageLibraryCatalog, state.boundary, state.catalogRefreshing)
+    Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(ref.displayName, style = MaterialTheme.typography.bodyMedium)
+        Text("${ref.kind.name} · ${resolved.status.description}", style = MaterialTheme.typography.bodySmall)
+        OutlinedButton(onClick = onOpen, enabled = resolved.status == LocationStatus.ReadyToCheck && providerAvailable && !state.volumeVerificationPending,
+            modifier = Modifier.fillMaxWidth()) { Text(if (resolved.provider == null) "Open folder" else "Choose granted provider") }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = onRemove) { Text(if (onRepair == null) "Forget" else "Unpin") }
+            if (onRepair != null) OutlinedButton(onClick = onRepair) { Text("Replace") }
+        }
+    }
 }
 
 @Composable

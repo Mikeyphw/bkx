@@ -1,5 +1,6 @@
 package com.mikeyphw.bkx.android.core.backup
 
+import com.mikeyphw.bkx.android.core.files.payload
 import com.mikeyphw.bkx.android.core.bridge.BridgeRequestEnvelope
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.add
@@ -55,8 +56,11 @@ fun BackupPlanDraft.toPlanPayload(extra: JsonObject = buildJsonObject { }): Json
     val safeSources = sources.map { item -> buildJsonObject {
         put("source_id", item.sourceId)
         put("label", item.label)
-        put("staged_path", requireNotNull(item.filesystemPath) { "Go backup payload requires a filesystem source." })
-        item.originalUri?.let { put("original_uri", it) }
+        val stream = item.providerStream
+        if (stream != null) put("provider_document", stream.ref.payload()) else {
+            put("staged_path", requireNotNull(item.filesystemPath) { "Go backup payload requires a filesystem source." })
+            item.originalUri?.let { put("original_uri", it) }
+        }
     } }
     val safeDestination = requireNotNull(destination)
     return buildJsonObject {

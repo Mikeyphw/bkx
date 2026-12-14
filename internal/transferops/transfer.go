@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -25,6 +26,7 @@ import (
 	"bkx/internal/models"
 	"bkx/internal/rcloneops"
 	"bkx/internal/runstore"
+	"bkx/internal/storageguard"
 	"bkx/internal/validation"
 )
 
@@ -244,7 +246,7 @@ func PlanTransfer(spec models.TransferSpec) (Plan, error) {
 		steps = append(steps, PlanStep{StepType: "verify", Description: "Verify transfer integrity", Source: nil, Destination: &dest, FilesAffected: int64ptr(files), BytesAffected: int64ptr(bytes), Details: map[string]any{}, Warnings: []string{}})
 	}
 	bounded, more := boundedMappings(mappings)
-	return Plan{Command: "transfer " + valid.Direction, DryRun: true, Steps: steps, Mappings: bounded, MappingsMore: more, TotalFiles: files, TotalBytes: bytes, TimingEstimate: "unknown", Warnings: []string{}}, nil
+	return Plan{Command: "transfer " + valid.Direction, DryRun: true, Steps: steps, Mappings: bounded, MappingsMore: more, TotalFiles: files, TotalBytes: bytes, TimingEstimate: "unknown", Warnings: transferStorageWarnings(mappings)}, nil
 }
 
 func planRcloneTransfer(valid models.TransferSpec) (Plan, error) {
@@ -256,14 +258,42 @@ func planRcloneTransfer(valid models.TransferSpec) (Plan, error) {
 	defer cancel()
 	var files, bytes int64
 	for _, source := range valid.Sources {
-		_, size, err := runtime.Measure(ctx, source)
+		entry, size, err := runtime.Measure(ctx, source)
 		if err != nil {
 			return Plan{}, berror.WrapExternal("planning rclone transfer", source, "rclone", err)
+		}
+		if size.Files < 0 || size.Bytes < 0 || size.Files > math.MaxInt64-files || size.Bytes > math.MaxInt64-bytes {
+			return Plan{}, berror.Validation("Rclone transfer estimate overflow", nil)
+		}
+		if !validation.IsRemoteLocation(valid.Destination) {
+			fs, e := validation.ObserveFilesystem(valid.Destination)
+			if e != nil {
+				return Plan{}, e
+			}
+			if !entry.IsDir {
+				if e = fs.CheckFileSize(valid.Destination, size.Bytes); e != nil {
+					return Plan{}, e
+				}
+			}
 		}
 		files += size.Files
 		bytes += size.Bytes
 	}
 	warnings := []string{}
+	if validation.IsRemoteLocation(valid.Destination) {
+		warnings = append(warnings, "Remote destination filesystem and maximum object size are unknown; rclone publication is authoritative.")
+	} else {
+		fs, e := validation.ObserveFilesystem(valid.Destination)
+		if e != nil {
+			return Plan{}, e
+		}
+		if e = fs.CheckCapacity(valid.Destination, bytes); e != nil {
+			return Plan{}, e
+		}
+		if fs.POSIXMetadataUnavailable {
+			warnings = append(warnings, "Destination filesystem cannot preserve independent POSIX permissions.")
+		}
+	}
 	if !valid.Overwrite && valid.Direction != "sync" {
 		warnings = append(warnings, "Existing destination files are skipped unless Replace existing files is enabled.")
 	}
@@ -359,7 +389,75 @@ func PlanMappings(spec models.TransferSpec) ([]Mapping, error) {
 	if err := validateMappingSet(mappings, valid.Overwrite); err != nil {
 		return nil, err
 	}
+	if err := preflightMappings(mappings, validation.ObserveFilesystem); err != nil {
+		return nil, err
+	}
 	return mappings, nil
+}
+
+// Check each output and aggregate staging requirements per filesystem.
+func preflightMappings(mappings []Mapping, observe func(string) (validation.FilesystemObservation, error)) error {
+	var total int64
+	type group struct {
+		fs    validation.FilesystemObservation
+		path  string
+		bytes int64
+	}
+	groups := map[uint64]group{}
+	for _, m := range mappings {
+		if m.SizeBytes < 0 || m.SizeBytes > math.MaxInt64-total {
+			return berror.Validation("Transfer byte estimate overflow", nil)
+		}
+		total += m.SizeBytes
+		if _, err := validation.RequireSafeLocalWriteDestination(m.Destination); err != nil {
+			return err
+		}
+		if err := ensureNoDestinationSymlink(m.Destination); err != nil {
+			return err
+		}
+		fs, err := observe(m.Destination)
+		if err != nil {
+			return err
+		}
+		if err = fs.CheckFileSize(m.Destination, m.SizeBytes); err != nil {
+			return err
+		}
+		p := filepath.Dir(m.Destination)
+		for {
+			st, err := os.Stat(p)
+			if err == nil {
+				sys, ok := st.Sys().(*syscall.Stat_t)
+				if !ok {
+					return fmt.Errorf("filesystem device identity unavailable")
+				}
+				g, ok := groups[uint64(sys.Dev)]
+				if !ok {
+					g.fs, err = observe(p)
+					if err != nil {
+						return err
+					}
+					g.path = p
+				}
+				g.bytes += m.SizeBytes
+				groups[uint64(sys.Dev)] = g
+				break
+			}
+			if !os.IsNotExist(err) {
+				return err
+			}
+			next := filepath.Dir(p)
+			if next == p {
+				return err
+			}
+			p = next
+		}
+	}
+	for _, g := range groups {
+		if err := g.fs.CheckCapacity(g.path, g.bytes); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func Run(spec models.TransferSpec, options Options) (Result, error) {
@@ -371,15 +469,30 @@ func Run(spec models.TransferSpec, options Options) (Result, error) {
 	if usesRclone(valid) {
 		return runRcloneTransfer(valid, options, started)
 	}
+	roots, err := storageguard.BindSources(valid.Sources)
+	if err != nil {
+		return Result{}, err
+	}
+	defer roots.Close()
+	destAnchorPath := filepath.Dir(valid.Destination)
+	if st, e := os.Stat(valid.Destination); e == nil && st.IsDir() {
+		destAnchorPath = valid.Destination
+	}
+	destinationAnchor, err := storageguard.OpenAncestor(destAnchorPath)
+	if err != nil {
+		return Result{}, err
+	}
+	defer destinationAnchor.Close()
 	mappings, err := PlanMappings(valid)
 	if err != nil {
 		return Result{}, err
 	}
 	totalFiles, totalBytes := totals(mappings)
+	warnings := transferStorageWarnings(mappings)
 	first := valid.Sources[0]
 	destination := valid.Destination
 	if valid.DryRun {
-		return Result{Success: true, Direction: valid.Direction, DryRun: true, FilesTransferred: totalFiles, BytesTransferred: totalBytes, Source: &first, Destination: &destination, Warnings: []string{"Dry run - transfer not executed"}, Errors: []string{}, DurationMS: time.Since(started).Milliseconds()}, nil
+		return Result{Success: true, Direction: valid.Direction, DryRun: true, FilesTransferred: totalFiles, BytesTransferred: totalBytes, Source: &first, Destination: &destination, Warnings: append([]string{"Dry run - transfer not executed"}, warnings...), Errors: []string{}, DurationMS: time.Since(started).Milliseconds()}, nil
 	}
 
 	runID := options.RunID
@@ -408,13 +521,22 @@ func Run(spec models.TransferSpec, options Options) (Result, error) {
 	}
 
 	var doneFiles, doneBytes int64
+	metadataDifferences := 0
 	for _, mapping := range mappings {
+		if err := roots.Check(); err != nil {
+			complete("failed", doneFiles, doneBytes, err)
+			return Result{}, err
+		}
+		if err := destinationAnchor.Check(); err != nil {
+			complete("failed", doneFiles, doneBytes, err)
+			return Result{}, err
+		}
 		if isCancelled(options) {
 			complete("cancelled", doneFiles, doneBytes, ErrCancelled)
 			return Result{}, ErrCancelled
 		}
 		if mapping.Directory {
-			if err := createDirectoryMapping(mapping, valid); err != nil {
+			if err := createDirectoryMappingBound(mapping, valid, destinationAnchor); err != nil {
 				complete("failed", doneFiles, doneBytes, err)
 				return Result{}, err
 			}
@@ -429,13 +551,18 @@ func Run(spec models.TransferSpec, options Options) (Result, error) {
 				current := mapping.Source
 				options.Progress(ProgressEvent{CurrentFile: &current, FilesTransferred: doneFiles, BytesTransferred: doneBytes + copied, TotalFiles: totalFiles, TotalBytes: totalBytes})
 			}
-		}, options); err != nil {
+		}, options, destinationAnchor, roots); err != nil {
 			status := "failed"
 			if errors.Is(err, ErrCancelled) {
 				status = "cancelled"
 			}
 			complete(status, doneFiles, doneBytes, err)
 			return Result{}, err
+		}
+		srcInfo, srcErr := os.Stat(mapping.Source)
+		dstInfo, dstErr := os.Stat(mapping.Destination)
+		if srcErr != nil || dstErr != nil || srcInfo.Mode().Perm() != dstInfo.Mode().Perm() || !srcInfo.ModTime().Equal(dstInfo.ModTime()) {
+			metadataDifferences++
 		}
 		doneFiles++
 		doneBytes += mapping.SizeBytes
@@ -444,9 +571,20 @@ func Run(spec models.TransferSpec, options Options) (Result, error) {
 			options.Progress(ProgressEvent{CurrentFile: &current, FilesTransferred: doneFiles, BytesTransferred: doneBytes, TotalFiles: totalFiles, TotalBytes: totalBytes})
 		}
 	}
+	if err := roots.Check(); err != nil {
+		complete("failed", doneFiles, doneBytes, err)
+		return Result{}, err
+	}
+	if err := destinationAnchor.Check(); err != nil {
+		complete("failed", doneFiles, doneBytes, err)
+		return Result{}, err
+	}
+	if metadataDifferences > 0 {
+		warnings = append(warnings, fmt.Sprintf("Mode or modification timestamp could not be preserved exactly for %d transferred files.", metadataDifferences))
+	}
 	verification := boolptrIf(valid.Verify, true)
 	checksum := boolptrIf(valid.Verify || valid.Checksum != nil, true)
-	result := Result{Success: true, Direction: valid.Direction, DryRun: false, FilesTransferred: doneFiles, BytesTransferred: doneBytes, Source: &first, Destination: &destination, VerificationPassed: verification, ChecksumVerified: checksum, Warnings: []string{}, Errors: []string{}, DurationMS: time.Since(started).Milliseconds()}
+	result := Result{Success: true, Direction: valid.Direction, DryRun: false, FilesTransferred: doneFiles, BytesTransferred: doneBytes, Source: &first, Destination: &destination, VerificationPassed: verification, ChecksumVerified: checksum, Warnings: warnings, Errors: []string{}, DurationMS: time.Since(started).Milliseconds()}
 	if options.RunStore != nil {
 		_, _ = options.RunStore.RecordPhase(runID, "finalizing")
 	}
@@ -583,27 +721,24 @@ func plannedAction(destination string, overwrite bool) string {
 	return "create"
 }
 
-func createDirectoryMapping(mapping Mapping, spec models.TransferSpec) error {
+func createDirectoryMappingBound(mapping Mapping, spec models.TransferSpec, anchor *storageguard.Directory) error {
 	if err := ensureNoDestinationSymlink(mapping.Destination); err != nil {
 		return err
 	}
-	if !spec.Overwrite {
-		if st, err := os.Lstat(mapping.Destination); err == nil {
-			if st.IsDir() {
-				return nil
-			}
-			return berror.Validation("Transfer destination already exists and overwrite is disabled", map[string]any{"destination": mapping.Destination})
-		} else if err != nil && !os.IsNotExist(err) {
-			return berror.WrapExternal("checking transfer destination", mapping.Destination, "go-os", err)
-		}
+	if st, err := os.Lstat(mapping.Destination); err == nil && !st.IsDir() {
+		return berror.Validation("Transfer directory destination exists as a non-directory", nil)
+	} else if err != nil && !os.IsNotExist(err) {
+		return err
 	}
-	if err := os.MkdirAll(mapping.Destination, 0o755); err != nil {
-		return berror.WrapExternal("creating transfer directory", mapping.Destination, "go-os", err)
+	d, err := anchor.CreateDirectory(mapping.Destination)
+	if err != nil {
+		return err
 	}
-	return ensureNoDestinationSymlink(mapping.Destination)
+	defer d.Close()
+	return d.Check()
 }
 
-func copyOne(mapping Mapping, spec models.TransferSpec, progress func(int64), options Options) error {
+func copyOne(mapping Mapping, spec models.TransferSpec, progress func(int64), options Options, anchor *storageguard.Directory, roots *storageguard.Sources) error {
 	if err := ensureNoDestinationSymlink(mapping.Destination); err != nil {
 		return err
 	}
@@ -614,15 +749,43 @@ func copyOne(mapping Mapping, spec models.TransferSpec, progress func(int64), op
 			return berror.WrapExternal("checking transfer destination", mapping.Destination, "go-os", err)
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(mapping.Destination), 0o755); err != nil {
-		return berror.WrapExternal("creating transfer destination directory", filepath.Dir(mapping.Destination), "go-os", err)
-	}
-	in, err := os.Open(mapping.Source)
+	directory, err := anchor.CreateDirectory(filepath.Dir(mapping.Destination))
 	if err != nil {
-		return berror.WrapExternal("opening transfer source", mapping.Source, "go-os", err)
+		return err
 	}
+	defer directory.Close()
+	source, err := storageguard.BindSources([]string{mapping.Source})
+	if err != nil {
+		return err
+	}
+	defer source.Close()
+	fd, err := syscall.Open(mapping.Source, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	in := os.NewFile(uintptr(fd), mapping.Source)
 	defer in.Close()
-	out, err := os.CreateTemp(filepath.Dir(mapping.Destination), "."+filepath.Base(mapping.Destination)+".*.bkx-copy")
+	if err := source.MatchFile(in); err != nil {
+		return err
+	}
+	info, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() != mapping.SizeBytes {
+		return berror.Validation("Transfer source size or type changed", nil)
+	}
+	fs, err := validation.ObserveFilesystem(filepath.Dir(mapping.Destination))
+	if err != nil {
+		return err
+	}
+	if err = fs.CheckFileSize(mapping.Destination, info.Size()); err != nil {
+		return err
+	}
+	if err = fs.CheckCapacity(mapping.Destination, info.Size()); err != nil {
+		return err
+	}
+	out, err := os.CreateTemp(directory.FDPath(), "."+filepath.Base(mapping.Destination)+".*.bkx-copy")
 	if err != nil {
 		return berror.WrapExternal("creating transfer staging file", mapping.Destination, "go-os", err)
 	}
@@ -630,16 +793,13 @@ func copyOne(mapping Mapping, spec models.TransferSpec, progress func(int64), op
 	published := false
 	defer func() {
 		_ = out.Close()
-		if !published {
+		if !published && directory.Check() == nil {
 			_ = os.Remove(tmp)
 		}
 	}()
-	info, err := os.Stat(mapping.Source)
-	if err != nil {
-		return berror.WrapExternal("stating transfer source", mapping.Source, "go-os", err)
-	}
-	_ = out.Chmod(info.Mode().Perm())
+
 	buf := make([]byte, 1024*1024)
+	hash := sha256.New()
 	var copied int64
 	for {
 		if isCancelled(options) {
@@ -647,7 +807,10 @@ func copyOne(mapping Mapping, spec models.TransferSpec, progress func(int64), op
 		}
 		n, readErr := in.Read(buf)
 		if n > 0 {
-			if _, err := out.Write(buf[:n]); err != nil {
+			if int64(n) > mapping.SizeBytes-copied {
+				return berror.Validation("Transfer source grew during copy", nil)
+			}
+			if _, err := io.MultiWriter(out, hash).Write(buf[:n]); err != nil {
 				return berror.WrapExternal("writing transfer staging file", tmp, "go-os", err)
 			}
 			copied += int64(n)
@@ -662,6 +825,9 @@ func copyOne(mapping Mapping, spec models.TransferSpec, progress func(int64), op
 			return berror.WrapExternal("reading transfer source", mapping.Source, "go-os", readErr)
 		}
 	}
+	if copied != mapping.SizeBytes {
+		return berror.Validation("Transfer source shrank during copy", nil)
+	}
 	if err := out.Sync(); err != nil {
 		return berror.WrapExternal("syncing transfer staging file", tmp, "go-os", err)
 	}
@@ -671,23 +837,61 @@ func copyOne(mapping Mapping, spec models.TransferSpec, progress func(int64), op
 	if err := os.Chtimes(tmp, info.ModTime(), info.ModTime()); err != nil {
 		return berror.WrapExternal("preserving transfer timestamp", tmp, "go-os", err)
 	}
+	// Commit integrity is independent of the optional requested checksum.
+	staged, err := os.Lstat(tmp)
+	if err != nil || !staged.Mode().IsRegular() || staged.Size() != copied {
+		return storageguard.ErrChanged
+	}
+	actual, err := fileDigest(tmp, "sha256")
+	if err != nil {
+		return err
+	}
+	if actual != hex.EncodeToString(hash.Sum(nil)) {
+		return fmt.Errorf("transfer staging readback mismatch")
+	}
 	if spec.Verify || spec.Checksum != nil {
 		if err := verifyCopy(mapping.Source, tmp, spec.Checksum); err != nil {
 			return err
 		}
 	}
+
 	if isCancelled(options) {
 		return ErrCancelled
 	}
+	if err := source.MatchFile(in); err != nil {
+		return err
+	}
+	if err := roots.Check(); err != nil {
+		return err
+	}
+	if err := directory.Check(); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmp, info.Mode().Perm())
+	// Overwrite is explicit; rename of a complete file is atomic on the bound
+	// filesystem. No O_EXCL streaming fallback to a public final filename.
+	final := filepath.Join(directory.FDPath(), filepath.Base(mapping.Destination))
 	if spec.Overwrite {
-		if err := os.Rename(tmp, mapping.Destination); err != nil {
-			return berror.WrapExternal("publishing transfer", mapping.Destination, "go-os", err)
+		if err := os.Rename(tmp, final); err != nil {
+			return err
 		}
-	} else if err := publishNoReplace(tmp, mapping.Destination); err != nil {
+	} else if err := directory.RenameNoReplace(filepath.Base(tmp), filepath.Base(final)); err != nil {
 		return err
 	}
 	published = true
-	_ = syncDir(filepath.Dir(mapping.Destination))
+	if now, err := os.Lstat(final); err != nil || !os.SameFile(now, staged) || now.Size() != copied {
+		return storageguard.ErrChanged
+	}
+	if err := directory.Sync(); err != nil {
+		return err
+	}
+	if err := directory.Check(); err != nil {
+		return err
+	}
+	if err := roots.Check(); err != nil {
+		return err
+	}
+
 	return nil
 }
 
@@ -903,6 +1107,7 @@ func copyNoReplace(tmp, dst string) error {
 	if _, err := io.Copy(out, in); err != nil {
 		return berror.WrapExternal("copying transfer staging file", dst, "go-os", err)
 	}
+	_ = out.Chmod(info.Mode().Perm()) // final readback reports actual mode
 	if err := os.Chtimes(dst, info.ModTime(), info.ModTime()); err != nil {
 		return berror.WrapExternal("preserving transfer timestamp", dst, "go-os", err)
 	}
@@ -999,4 +1204,22 @@ func syncDir(path string) error {
 }
 func snapshotSpec(spec models.TransferSpec) map[string]any {
 	return map[string]any{"type": "TransferSpec", "values": map[string]any{"sources": append([]string(nil), spec.Sources...), "destination": spec.Destination, "direction": spec.Direction, "verify": spec.Verify, "checksum": spec.Checksum, "dry_run": spec.DryRun, "overwrite": spec.Overwrite, "delete_extraneous_on_sync": spec.DeleteExtraneousOnSync, "sync_delete_limit": spec.SyncDeleteLimit}}
+}
+
+func transferStorageWarnings(mappings []Mapping) []string {
+	metadata, unknown := false, false
+	for _, m := range mappings {
+		if f, e := validation.ObserveFilesystem(m.Destination); e == nil {
+			metadata = metadata || f.POSIXMetadataUnavailable
+			unknown = unknown || (m.SizeBytes > validation.FATMaxFileBytes && f.MaxFileBytes == nil)
+		}
+	}
+	w := []string{}
+	if metadata {
+		w = append(w, "Destination filesystem cannot preserve independent POSIX permissions.")
+	}
+	if unknown {
+		w = append(w, "Large transfer file: maximum file size is unknown; successful write is required.")
+	}
+	return w
 }

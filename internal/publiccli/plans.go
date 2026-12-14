@@ -60,6 +60,25 @@ func archivePlan(spec models.ArchiveCreateSpec, implicitDefault bool) (execution
 	}
 	files := int64(len(manifest.Files()))
 	bytes := manifest.TotalSize()
+	if _, err := validation.RequireSafeLocalWriteDestination(output); err != nil {
+		return executionPlan{}, err
+	}
+	f, err := validation.ObserveFilesystem(output)
+	if err != nil {
+		return executionPlan{}, err
+	}
+	if err := f.CheckCapacity(output, bytes); err != nil {
+		return executionPlan{}, err
+	}
+	effective, splitWarnings, err := f.ResolveArchiveSplit(valid.SplitSize)
+	if err != nil {
+		return executionPlan{}, err
+	}
+	valid.SplitSize = effective
+	warnings = append(warnings, splitWarnings...)
+	if err := archiveio.RequireArchiveOutputSetAbsent(output); err != nil {
+		return executionPlan{}, err
+	}
 	var source *string
 	if len(manifest.Roots) == 1 {
 		value := manifest.Roots[0]

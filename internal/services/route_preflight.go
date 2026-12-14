@@ -156,6 +156,9 @@ func (d *Dispatcher) savedRouteRequirements(r *routeRequirements, spec models.Op
 func (d *Dispatcher) operationRouteRequirements(op string, p map[string]any) (routeRequirements, error) {
 	var r routeRequirements
 	var err error
+	if _, err := providerRefs(op, p); err != nil {
+		return r, err
+	}
 	switch op {
 	case "filesystem.list", "filesystem.stat":
 		var path string
@@ -263,7 +266,12 @@ func (d *Dispatcher) operationRouteRequirements(op string, p map[string]any) (ro
 			var spec models.OperationSpecV2
 			spec, err = applyOperationExecutionOverrides(job.Operation, p["overrides"], optionalString(p["repository_ref"]))
 			if err == nil {
-				err = d.savedRouteRequirements(&r, spec)
+				var proofs []any
+				spec, proofs, _, err = resolveSavedStorage(job, p, spec)
+				if err == nil {
+					r.References = append(r.References, proofs...)
+					err = d.savedRouteRequirements(&r, spec)
+				}
 			}
 		}
 	case "runs.replay":
@@ -469,6 +477,9 @@ func (d *Dispatcher) storageRoutePreflight(ctx OperationContext, p map[string]an
 	payload, err := mapping(p, "payload", nil)
 	if err != nil {
 		return Result{}, err
+	}
+	if _, present := payload[savedStorageResolutionField]; present && (ctx.Owner != "android" || (op != "jobs.run" && op != "jobs.plan")) {
+		return Result{}, storageResolutionError("Saved storage resolution is reserved for app-owned saved jobs")
 	}
 	if _, ok := payload[routeBindingField]; ok {
 		return Result{}, berror.Validation("Reserved storage route binding", nil)

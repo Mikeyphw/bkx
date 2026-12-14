@@ -1,12 +1,16 @@
 package rcloneops
 
 import (
+	"bkx/internal/validation"
 	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -119,6 +123,9 @@ func (r Runtime) Transfer(ctx context.Context, mode string, sources []string, de
 		if mode == "sync" && !entry.IsDir {
 			return TransferResult{}, fmt.Errorf("rclone sync requires a directory source")
 		}
+		if size.Files < 0 || size.Bytes < 0 || size.Files > math.MaxInt64-total.Files || size.Bytes > math.MaxInt64-total.Bytes {
+			return TransferResult{}, fmt.Errorf("rclone transfer estimate overflow")
+		}
 		total.Files += size.Files
 		total.Bytes += size.Bytes
 		target := destination
@@ -136,7 +143,37 @@ func (r Runtime) Transfer(ctx context.Context, mode string, sources []string, de
 			return TransferResult{}, fmt.Errorf("rclone transfer would write multiple sources to %s (%s and %s)", target, prior, source)
 		}
 		seenTargets[targetKey] = source
+		if !IsLocation(target) {
+			if _, err := validation.RequireSafeLocalWriteDestination(target); err != nil {
+				return TransferResult{}, err
+			}
+			fs, err := validation.ObserveFilesystem(target)
+			if err != nil {
+				return TransferResult{}, err
+			}
+			if err = fs.CheckCapacity(target, size.Bytes); err != nil {
+				return TransferResult{}, err
+			}
+			if !entry.IsDir {
+				if err = fs.CheckFileSize(target, size.Bytes); err != nil {
+					return TransferResult{}, err
+				}
+			} else if fs.MaxFileBytes != nil && size.Bytes > *fs.MaxFileBytes {
+				if err = r.preflightDirectoryLimit(ctx, source, target, fs, size); err != nil {
+					return TransferResult{}, err
+				}
+			}
+		}
 		mappings = append(mappings, transferMapping{source: source, destination: target, sourceEntry: entry})
+	}
+	if !IsLocation(destination) {
+		fs, err := validation.ObserveFilesystem(destination)
+		if err != nil {
+			return TransferResult{}, err
+		}
+		if err = fs.CheckCapacity(destination, total.Bytes); err != nil {
+			return TransferResult{}, err
+		}
 	}
 	emitTransferProgress(options, Progress{FilesTotal: total.Files, BytesTotal: total.Bytes})
 
@@ -320,4 +357,116 @@ func max64(a, b int64) int64 {
 		return a
 	}
 	return b
+}
+
+// Only confirmed file-size ceilings demand a complete directory inventory.
+// Bounded failure is preferable to silently omitting a possibly oversized file.
+func (r Runtime) preflightDirectoryLimit(ctx context.Context, source, target string, fs validation.FilesystemObservation, expected Size) error {
+	var count, total int64
+	check := func(name string, size int64) error {
+		if count >= 100000 || size < 0 || size > math.MaxInt64-total {
+			return fmt.Errorf("cannot qualify complete rclone file-size inventory")
+		}
+		rel, err := validation.NormalizeArchiveMember(filepath.ToSlash(name))
+		if err != nil {
+			return err
+		}
+		path := filepath.Join(target, filepath.FromSlash(rel))
+		f, err := validation.ObserveFilesystem(path)
+		if err != nil {
+			return err
+		}
+		if err = fs.CheckFileSize(path, size); err != nil {
+			return err
+		}
+		if err = f.CheckFileSize(path, size); err != nil {
+			return err
+		}
+		count++
+		total += size
+		return nil
+	}
+	if IsLocation(source) {
+		resolved, err := commandLocation(source)
+		if err != nil {
+			return err
+		}
+		args := append([]string{"lsjson", resolved, "--recursive", "--files-only", "--no-mimetype"}, r.baseArgs()...)
+		cmd := execCommandContext(ctx, r.Executable, args...)
+		pipe, err := cmd.StdoutPipe()
+		if err != nil {
+			return err
+		}
+		cmd.Stderr = io.Discard
+		if err = cmd.Start(); err != nil {
+			return err
+		}
+		limited := &io.LimitedReader{R: pipe, N: 64*1024*1024 + 1}
+		dec := json.NewDecoder(limited)
+		token, err := dec.Token()
+		if err == nil && token == json.Delim('[') {
+			for dec.More() {
+				var entry Entry
+				if err = dec.Decode(&entry); err != nil {
+					break
+				}
+				if entry.IsDir {
+					err = fmt.Errorf("unexpected directory in file inventory")
+					break
+				}
+				if err = check(entry.Path, entry.Size); err != nil {
+					break
+				}
+			}
+			if err == nil {
+				_, err = dec.Token()
+				if err == nil {
+					var extra any
+					if e := dec.Decode(&extra); e != io.EOF {
+						err = fmt.Errorf("invalid trailing inventory")
+					}
+				}
+			}
+		} else if err == nil {
+			err = fmt.Errorf("invalid rclone inventory")
+		}
+		if err == nil && limited.N == 0 {
+			err = fmt.Errorf("rclone inventory exceeds byte limit")
+		}
+		if err != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			return err
+		}
+		if err = cmd.Wait(); err != nil {
+			return err
+		}
+	} else {
+		if err := filepath.WalkDir(source, func(p string, d os.DirEntry, e error) error {
+			if e != nil {
+				return e
+			}
+			if d.IsDir() {
+				return nil
+			}
+			if !d.Type().IsRegular() {
+				return fmt.Errorf("unsupported local transfer source type")
+			}
+			info, e := d.Info()
+			if e != nil {
+				return e
+			}
+			rel, e := filepath.Rel(source, p)
+			if e != nil {
+				return e
+			}
+			return check(rel, info.Size())
+		}); err != nil {
+			return err
+		}
+	}
+	if count != expected.Files || total != expected.Bytes {
+		return fmt.Errorf("rclone file inventory changed during preflight")
+	}
+	return nil
 }

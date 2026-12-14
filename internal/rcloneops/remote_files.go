@@ -1,6 +1,7 @@
 package rcloneops
 
 import (
+	"bkx/internal/validation"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -57,9 +58,20 @@ func (r Runtime) CopyTo(ctx context.Context, source, destination string, options
 	if err != nil {
 		return TransferResult{}, err
 	}
-	_, size, err := r.Measure(ctx, source)
+	entry, size, err := r.Measure(ctx, source)
 	if err != nil {
 		return TransferResult{}, fmt.Errorf("inspect rclone copy source: %w", err)
+	}
+	if !IsLocation(destination) {
+		if entry.IsDir {
+			return TransferResult{}, fmt.Errorf("copyto requires a file source")
+		}
+		if err := validation.CheckDestinationFileSize(destination, size.Bytes); err != nil {
+			return TransferResult{}, err
+		}
+		if err := validation.EnsureCapacityForWriteDestination(destination, size.Bytes); err != nil {
+			return TransferResult{}, err
+		}
 	}
 	emitTransferProgress(options, Progress{FilesTotal: size.Files, BytesTotal: size.Bytes})
 	args := []string{"copyto", src, dst}

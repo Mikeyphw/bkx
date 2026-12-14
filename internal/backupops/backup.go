@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -24,6 +25,7 @@ import (
 	"bkx/internal/rcloneops"
 	"bkx/internal/remotearchive"
 	"bkx/internal/runstore"
+	"bkx/internal/storageguard"
 	"bkx/internal/validation"
 )
 
@@ -163,11 +165,20 @@ func Normalize(spec models.BackupSpec) (models.BackupSpec, *string, string, *str
 	if valid.ArchiveName != nil {
 		name = *valid.ArchiveName
 	} else {
-		prefix := filepath.Base(sources[0])
+		prefix := "backup"
+		if len(sources) > 0 {
+			prefix = filepath.Base(sources[0])
+		} else {
+			prefix = valid.ProviderSources[0].Ref.Name
+		}
 		if prefix == "." || prefix == string(filepath.Separator) || prefix == "" {
 			prefix = "backup"
 		}
-		name = validation.DeterministicName(prefix, sources...)
+		names := append([]string(nil), sources...)
+		for _, d := range valid.ProviderSources {
+			names = append(names, "provider:"+d.Ref.ID+":"+d.Ref.Name)
+		}
+		name = validation.DeterministicName(prefix, names...)
 		valid.ArchiveName = &name
 	}
 
@@ -195,6 +206,42 @@ func Normalize(spec models.BackupSpec) (models.BackupSpec, *string, string, *str
 	return valid, destination, name, archivePath, nil
 }
 
+// Resolve the destination policy on both preview and execution. Do not bind
+// fluctuating free bytes into the preview token; size policy and source bytes
+// are stable evidence, and capacity is checked again before publication.
+func destinationArchivePolicy(path string, requested *int64, estimated int64, observe func(string) (validation.FilesystemObservation, error)) (*int64, []string, error) {
+	split := requested
+	warnings := []string{}
+	if !rcloneops.IsLocation(path) {
+		f, err := observe(path)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err = f.CheckCapacity(path, estimated); err != nil {
+			return nil, nil, err
+		}
+		split, warnings, err = f.ResolveArchiveSplit(requested)
+		if err != nil {
+			return nil, nil, err
+		}
+		if f.POSIXMetadataUnavailable {
+			warnings = append(warnings, "Archive member metadata is stored inside the archive; destination POSIX metadata is limited.")
+		}
+	}
+	stage, err := validation.ObserveFilesystem(os.TempDir())
+	if err != nil {
+		return nil, nil, err
+	}
+	if err = stage.CheckCapacity(os.TempDir(), estimated); err != nil {
+		return nil, nil, err
+	}
+	split, stageWarnings, err := stage.ResolveArchiveSplit(split)
+	if err != nil {
+		return nil, nil, err
+	}
+	return split, append(warnings, stageWarnings...), nil
+}
+
 func PlanBackup(spec models.BackupSpec) (Plan, error) {
 	valid, destination, name, archivePath, err := Normalize(spec)
 	if err != nil {
@@ -207,13 +254,21 @@ func PlanBackup(spec models.BackupSpec) (Plan, error) {
 	if valid.SkipSymlinks {
 		policy = fsutil.SymlinkSkip
 	}
-	manifest, err := fsutil.BuildSourceManifest(valid.Sources, valid.Includes, valid.Excludes, *archivePath, policy)
+	manifest, err := fsutil.BuildProviderManifest(valid.Sources, valid.ProviderSources, valid.Includes, valid.Excludes, *archivePath, policy)
 	if err != nil {
 		return Plan{}, err
 	}
 	files, bytes := int64(len(manifest.Files())), manifest.TotalSize()
-	if archivePath != nil && !rcloneops.IsLocation(*archivePath) && bytes > 0 {
-		if err := validation.EnsureCapacityForWriteDestination(*archivePath, bytes); err != nil {
+	split, storageWarnings, err := destinationArchivePolicy(*archivePath, valid.SplitSize, bytes, validation.ObserveFilesystem)
+	if err != nil {
+		return Plan{}, err
+	}
+	valid.SplitSize = split
+	if len(valid.ProviderSources) > 0 {
+		storageWarnings = append(storageWarnings, "Direct provider documents preserve content, not original POSIX ownership, permissions or timestamps.")
+	}
+	if !rcloneops.IsLocation(*archivePath) {
+		if err := archiveio.RequireArchiveOutputSetAbsent(*archivePath); err != nil {
 			return Plan{}, err
 		}
 	}
@@ -229,7 +284,17 @@ func PlanBackup(spec models.BackupSpec) (Plan, error) {
 	archiveStep := PlanStep{
 		StepType: "archive", Description: "Create archive " + outputName, Source: source, Destination: archivePath,
 		FilesAffected: int64ptr(files), BytesAffected: int64ptr(bytes),
-		Details: map[string]any{"compression": valid.Compression.Algorithm, "split_size": valid.SplitSize}, Warnings: []string{},
+		Details: map[string]any{"compression": valid.Compression.Algorithm, "split_size": valid.SplitSize}, Warnings: append([]string{}, storageWarnings...),
+	}
+	if len(valid.ProviderSources) > 0 {
+		identities := []map[string]any{}
+		for _, doc := range valid.ProviderSources {
+			if err := doc.Seal(); err != nil {
+				return Plan{}, err
+			}
+			identities = append(identities, map[string]any{"ref": doc.Ref, "sha256": doc.SHA256})
+		}
+		archiveStep.Details["provider_documents"] = identities
 	}
 	steps := []PlanStep{archiveStep}
 	if destination != nil {
@@ -245,10 +310,13 @@ func PlanBackup(spec models.BackupSpec) (Plan, error) {
 		})
 	}
 	_ = name
-	return Plan{Command: "backup create", DryRun: true, Steps: steps, TotalFiles: files, TotalBytes: bytes, TimingEstimate: "unknown", Warnings: []string{}}, nil
+	return Plan{Command: "backup create", DryRun: true, Steps: steps, TotalFiles: files, TotalBytes: bytes, TimingEstimate: "unknown", Warnings: append([]string{}, storageWarnings...)}, nil
 }
 
 func Create(spec models.BackupSpec, implicitDefault bool, options Options) (Result, error) {
+	return createWithDestinationFilesystem(spec, implicitDefault, options, validation.ObserveFilesystem)
+}
+func createWithDestinationFilesystem(spec models.BackupSpec, implicitDefault bool, options Options, observe func(string) (validation.FilesystemObservation, error)) (Result, error) {
 	started := time.Now()
 	valid, destination, name, archivePath, err := Normalize(spec)
 	if err != nil {
@@ -257,9 +325,51 @@ func Create(spec models.BackupSpec, implicitDefault bool, options Options) (Resu
 	if destination == nil || archivePath == nil {
 		return Result{}, berror.Validation("backup destination is required", map[string]any{"field": "destination"})
 	}
+	var destinationAnchor *storageguard.Directory
+	if !rcloneops.IsLocation(*archivePath) {
+		if err := ensureNoDestinationSymlink(*archivePath); err != nil {
+			return Result{}, err
+		}
+		destinationAnchor, err = storageguard.OpenAncestor(filepath.Dir(*archivePath))
+		if err != nil {
+			return Result{}, err
+		}
+		defer destinationAnchor.Close()
+	}
+	localSources := make([]string, 0, len(valid.Sources))
+	for _, src := range valid.Sources {
+		p, e := validation.AbsoluteLocalPath(src)
+		if e != nil {
+			return Result{}, e
+		}
+		localSources = append(localSources, p)
+	}
+	sourceRoots, err := storageguard.BindSources(localSources)
+	if err != nil {
+		return Result{}, err
+	}
+	defer sourceRoots.Close()
+	policy := fsutil.SymlinkReject
+	if valid.SkipSymlinks {
+		policy = fsutil.SymlinkSkip
+	}
+	manifest, err := fsutil.BuildProviderManifest(valid.Sources, valid.ProviderSources, valid.Includes, valid.Excludes, *archivePath, policy)
+	if err != nil {
+		return Result{}, err
+	}
+	split, storageWarnings, err := destinationArchivePolicy(*archivePath, valid.SplitSize, manifest.TotalSize(), observe)
+	if err != nil {
+		return Result{}, err
+	}
+	valid.SplitSize = split
+	if !rcloneops.IsLocation(*archivePath) {
+		if err := archiveio.RequireArchiveOutputSetAbsent(*archivePath); err != nil {
+			return Result{}, err
+		}
+	}
 	if valid.DryRun {
 		steps := map[string]bool{"archive": true, "transfer": destination != nil, "verify": valid.Verify}
-		return Result{Success: true, DryRun: true, ArchivePaths: []string{}, Warnings: []string{}, Errors: []string{}, StepResults: steps, Checksums: map[string]string{}, DurationMS: time.Since(started).Milliseconds()}, nil
+		return Result{Success: true, DryRun: true, ArchivePaths: []string{}, Warnings: append([]string{}, storageWarnings...), Errors: []string{}, StepResults: steps, Checksums: map[string]string{}, DurationMS: time.Since(started).Milliseconds()}, nil
 	}
 
 	runID := options.RunID
@@ -318,14 +428,22 @@ func Create(spec models.BackupSpec, implicitDefault bool, options Options) (Resu
 	}
 
 	archiveSpec := models.ArchiveCreateSpec{
-		Sources: valid.Sources, OutputPath: output, Includes: valid.Includes, Excludes: valid.Excludes,
+		Sources: valid.Sources, ProviderSources: valid.ProviderSources, OutputPath: output, Includes: valid.Includes, Excludes: valid.Excludes,
 		SplitSize: valid.SplitSize, Compression: valid.Compression, Verify: valid.Verify, DryRun: false, SkipSymlinks: valid.SkipSymlinks,
 	}
+	if err = sourceRoots.Check(); err != nil {
+		complete("failed", nil, err)
+		return Result{}, err
+	}
 	emit(options, "archiving", 0, 0)
-	archiveResult, err := archiveio.Create(archiveSpec, implicitDefault, func(files int, bytes int64) {
+	archiveResult, err := archiveio.CreateWithCancellation(archiveSpec, implicitDefault, func(files int, bytes int64) {
 		emit(options, "archiving", int64(files), bytes)
-	})
+	}, options.Cancelled)
 	if err != nil {
+		if errors.Is(err, archiveio.ErrPublicationCancelled) && !errors.Is(err, archiveio.ErrPublicationPending) {
+			complete("cancelled", nil, ErrCancelled)
+			return Result{}, ErrCancelled
+		}
 		complete("failed", nil, err)
 		return Result{}, err
 	}
@@ -344,7 +462,7 @@ func Create(spec models.BackupSpec, implicitDefault bool, options Options) (Resu
 	}
 
 	steps := map[string]bool{"archive": archiveResult.Success}
-	warnings := append([]string{}, archiveResult.Warnings...)
+	warnings := append(append([]string{}, storageWarnings...), archiveResult.Warnings...)
 	if valid.Verify {
 		ok := archiveResult.VerificationPassed != nil && *archiveResult.VerificationPassed
 		steps["verify_archive"] = ok
@@ -372,8 +490,16 @@ func Create(spec models.BackupSpec, implicitDefault bool, options Options) (Resu
 		}
 		checksums[filepath.Base(part)] = partHash.Checksum
 	}
+	publicationParts := append([]string{}, archiveParts...)
+	if archiveResult.MultipartManifestPath != "" {
+		publicationParts = append(publicationParts, archiveResult.MultipartManifestPath)
+	}
 	finalPaths := []string{output}
 	transferredBytes := int64(0)
+	if err = sourceRoots.Check(); err != nil {
+		complete("failed", nil, err)
+		return Result{}, err
+	}
 	emit(options, "publishing", 0, 0)
 	if destination != nil && rcloneops.IsLocation(*destination) {
 		final := *archivePath
@@ -382,13 +508,34 @@ func Create(spec models.BackupSpec, implicitDefault bool, options Options) (Resu
 			complete("failed", nil, runtimeErr)
 			return Result{}, runtimeErr
 		}
-		finalParts := make([]string, len(archiveParts))
-		for i, part := range archiveParts {
+		finalParts := make([]string, len(publicationParts))
+		for i, part := range publicationParts {
 			suffix := strings.TrimPrefix(part, output)
 			if i == 0 {
 				suffix = ""
 			}
 			finalParts[i] = final + suffix
+		}
+		parent, parentErr := rcloneops.ParentURI(final)
+		if parentErr != nil {
+			complete("failed", nil, parentErr)
+			return Result{}, parentErr
+		}
+		entries, listErr := runtime.List(context.Background(), parent)
+		if listErr != nil {
+			exists, checkErr := runtime.Exists(context.Background(), parent)
+			if checkErr != nil || exists {
+				complete("failed", nil, listErr)
+				return Result{}, listErr
+			}
+		} else {
+			for _, entry := range entries {
+				if archiveio.ArchiveOutputMemberName(rcloneops.BaseName(final), entry.Name) {
+					err = berror.Validation("Remote archive output set already exists", map[string]any{"destination": entry.Name})
+					complete("failed", nil, err)
+					return Result{}, err
+				}
+			}
 		}
 		for _, candidate := range finalParts {
 			exists, existsErr := runtime.Exists(context.Background(), candidate)
@@ -402,8 +549,8 @@ func Create(spec models.BackupSpec, implicitDefault bool, options Options) (Resu
 				return Result{}, err
 			}
 		}
-		order := make([]int, 0, len(archiveParts))
-		for i := 1; i < len(archiveParts); i++ {
+		order := make([]int, 0, len(publicationParts))
+		for i := 1; i < len(publicationParts); i++ {
 			order = append(order, i)
 		}
 		order = append(order, 0)
@@ -419,7 +566,7 @@ func Create(spec models.BackupSpec, implicitDefault bool, options Options) (Resu
 				complete("cancelled", nil, ErrCancelled)
 				return Result{}, ErrCancelled
 			}
-			partResult, copyErr := runtime.CopyTo(context.Background(), archiveParts[i], finalParts[i], rcloneops.TransferOptions{
+			partResult, copyErr := runtime.CopyTo(context.Background(), publicationParts[i], finalParts[i], rcloneops.TransferOptions{
 				Overwrite: false, Verify: valid.Verify, Cancelled: options.Cancelled,
 				Progress: func(p rcloneops.Progress) { emit(options, "publishing", p.FilesDone, transferredBytes+p.BytesDone) },
 			})
@@ -464,8 +611,8 @@ func Create(spec models.BackupSpec, implicitDefault bool, options Options) (Resu
 			return Result{}, ErrCancelled
 		}
 
-		finalParts := make([]string, len(archiveParts))
-		for i, part := range archiveParts {
+		finalParts := make([]string, len(publicationParts))
+		for i, part := range publicationParts {
 			suffix := strings.TrimPrefix(part, output)
 			if i == 0 {
 				suffix = ""
@@ -484,57 +631,65 @@ func Create(spec models.BackupSpec, implicitDefault bool, options Options) (Resu
 			}
 		}
 
-		// Publish sidecars first and the logical base last so archive discovery
-		// never observes an incomplete split archive.
-		order := make([]int, 0, len(archiveParts))
-		for i := 1; i < len(archiveParts); i++ {
-			order = append(order, i)
+		if err := archiveio.RequireArchiveOutputSetAbsent(final); err != nil {
+			complete("failed", nil, err)
+			return Result{}, err
 		}
-		order = append(order, 0)
-		published := make([]string, 0, len(order))
-		for _, i := range order {
-			if isCancelled(options) {
-				for _, path := range published {
-					_ = os.Remove(path)
-				}
-				complete("cancelled", nil, ErrCancelled)
-				return Result{}, ErrCancelled
-			}
-			partBytes, publishErr := publishFile(archiveParts[i], finalParts[i], valid.Verify, func(bytes int64) {
-				emit(options, "publishing", 1, transferredBytes+bytes)
-			})
-			if publishErr != nil {
-				for _, path := range published {
-					_ = os.Remove(path)
-				}
-				complete("failed", nil, publishErr)
-				return Result{}, publishErr
-			}
-			transferredBytes += partBytes
-			published = append(published, finalParts[i])
+		observation, obsErr := observe(final)
+		if obsErr != nil {
+			complete("failed", nil, obsErr)
+			return Result{}, obsErr
 		}
-		steps["transfer"] = true
-		finalPaths = []string{final}
-		rollbackPublished := func() {
-			for _, path := range published {
-				_ = os.Remove(path)
+		var publicationBytes int64
+		for i, part := range publicationParts {
+			st, statErr := os.Stat(part)
+			if statErr != nil {
+				complete("failed", nil, statErr)
+				return Result{}, statErr
 			}
-		}
-		if valid.Verify {
-			verifyResult, verifyErr := archiveio.Verify(final, []string{"sha256"})
-			if verifyErr != nil {
-				rollbackPublished()
-				complete("failed", nil, verifyErr)
-				return Result{}, verifyErr
-			}
-			if !verifyResult.Success || !strings.EqualFold(verifyResult.ArchiveChecksums["sha256"], logicalHash.Checksum) {
-				rollbackPublished()
-				err = berror.Validation("Transferred split archive verification failed", map[string]any{"archive_path": final})
+			if err := observation.CheckFileSize(finalParts[i], st.Size()); err != nil {
 				complete("failed", nil, err)
 				return Result{}, err
 			}
+			if st.Size() > math.MaxInt64-publicationBytes {
+				err := berror.Validation("Archive publication size overflow", nil)
+				complete("failed", nil, err)
+				return Result{}, err
+			}
+			publicationBytes += st.Size()
+		}
+		if err := observation.CheckCapacity(final, publicationBytes); err != nil {
+			complete("failed", nil, err)
+			return Result{}, err
+		}
+
+		directory, bindErr := destinationAnchor.CreateDirectory(filepath.Dir(final))
+		if bindErr != nil {
+			complete("failed", nil, bindErr)
+			return Result{}, bindErr
+		}
+		defer directory.Close()
+		transferredBytes, err = archiveio.PublishArchiveSet(directory, publicationParts, finalParts, options.Cancelled, func(bytes int64) { emit(options, "publishing", 1, bytes) })
+		if err != nil {
+			if errors.Is(err, archiveio.ErrPublicationCancelled) && !errors.Is(err, archiveio.ErrPublicationPending) {
+				complete("cancelled", nil, ErrCancelled)
+				return Result{}, ErrCancelled
+			}
+			complete("failed", nil, err)
+			return Result{}, err
+		}
+		steps["transfer"] = true
+		finalPaths = []string{final}
+		if valid.Verify {
+			// Semantic verification already succeeded on the staged archive; the
+			// transaction verifies every published part byte-for-byte before commit.
 			steps["verify_transfer"] = true
 		}
+		if err = directory.Check(); err != nil {
+			complete("failed", nil, err)
+			return Result{}, err
+		}
+
 	} else {
 		steps["transfer"] = true
 		if valid.Verify {
@@ -554,103 +709,9 @@ func Create(spec models.BackupSpec, implicitDefault bool, options Options) (Resu
 	return result, nil
 }
 
-func publishFile(source, destination string, verify bool, progress func(int64)) (int64, error) {
-	src, err := validation.CanonicalLocalPath(source)
-	if err != nil {
-		return 0, err
-	}
-	dst, err := validation.AbsoluteLocalPath(destination)
-	if err != nil {
-		return 0, err
-	}
-	if err := ensureNoDestinationSymlink(dst); err != nil {
-		return 0, err
-	}
-	if _, err := os.Lstat(dst); err == nil {
-		return 0, berror.Validation("Transfer destination already exists", map[string]any{"destination": dst})
-	} else if !os.IsNotExist(err) {
-		return 0, berror.WrapExternal("checking transfer destination", dst, "go-os", err)
-	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return 0, berror.WrapExternal("creating transfer destination directory", filepath.Dir(dst), "go-os", err)
-	}
-	in, err := os.Open(src)
-	if err != nil {
-		return 0, berror.WrapExternal("opening transfer source", src, "go-os", err)
-	}
-	defer in.Close()
-	out, err := os.CreateTemp(filepath.Dir(dst), "."+filepath.Base(dst)+".*.tmp")
-	if err != nil {
-		return 0, berror.WrapExternal("creating transfer staging file", dst, "go-os", err)
-	}
-	tmp := out.Name()
-	published := false
-	defer func() {
-		_ = out.Close()
-		if !published {
-			_ = os.Remove(tmp)
-		}
-	}()
-	if err := out.Chmod(0o600); err != nil {
-		return 0, err
-	}
-	buf := make([]byte, 1024*1024)
-	var total int64
-	for {
-		n, readErr := in.Read(buf)
-		if n > 0 {
-			if _, err := out.Write(buf[:n]); err != nil {
-				return 0, berror.WrapExternal("writing transfer staging file", tmp, "go-os", err)
-			}
-			total += int64(n)
-			if progress != nil {
-				progress(total)
-			}
-		}
-		if errors.Is(readErr, io.EOF) {
-			break
-		}
-		if readErr != nil {
-			return 0, berror.WrapExternal("reading transfer source", src, "go-os", readErr)
-		}
-	}
-	if err := out.Sync(); err != nil {
-		return 0, err
-	}
-	if err := out.Close(); err != nil {
-		return 0, err
-	}
-	if verify {
-		a, err := hashing.File(src, "sha256")
-		if err != nil {
-			return 0, err
-		}
-		b, err := hashing.File(tmp, "sha256")
-		if err != nil {
-			return 0, err
-		}
-		if a.Checksum != b.Checksum {
-			return 0, berror.Validation("Transfer verification failed", map[string]any{"source": src, "destination": dst, "algorithm": "sha256"})
-		}
-	}
-	// Prefer renameat2(RENAME_NOREPLACE): unlike os.Rename it cannot clobber a
-	// destination created after the preflight check, and unlike hard-link based
-	// publication it works on Android/Termux filesystems which deny link(2).
-	// If the syscall/flag is unavailable or blocked, fall back to an O_EXCL
-	// copy from the already-fsynced staging file. The fallback is non-clobbering
-	// and removes a partial destination on copy/sync failure.
-	if err := publishNoReplace(tmp, dst); err != nil {
-		return 0, err
-	}
-	published = true
-	_ = syncDir(filepath.Dir(dst))
-	return total, nil
-}
-
-func publishNoReplace(tmp, dst string) error {
-	return publishNoReplaceWith(tmp, dst, renameNoReplace)
-}
-
+// Legacy no-replace fallback regression fixtures retain this helper.
+// Production archive publication uses archiveio.PublishArchiveSet and does not
+// stream directly into a public final filename.
 func publishNoReplaceWith(tmp, dst string, renameFn func(string, string) error) error {
 	err := renameFn(tmp, dst)
 	if err == nil {
@@ -825,6 +886,9 @@ func snapshotSpec(spec models.BackupSpec, destination, archivePath *string) map[
 		"verify":      spec.Verify, "dry_run": spec.DryRun, "skip_symlinks": spec.SkipSymlinks,
 		"_resolved_destination": destination, "_archive_path": archivePath,
 	}
+	if len(spec.ProviderSources) > 0 {
+		values["provider_reselection_required"] = true
+	}
 	return map[string]any{"type": "BackupSpec", "values": values}
 }
 
@@ -869,12 +933,4 @@ func boolptrIf(enabled bool, v bool) *bool {
 		return nil
 	}
 	return &v
-}
-func syncDir(path string) error {
-	d, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
 }

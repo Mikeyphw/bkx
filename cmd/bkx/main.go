@@ -13,6 +13,7 @@ import (
 	"bkx/internal/bridge"
 	"bkx/internal/contracts"
 	"bkx/internal/executioncontrol"
+	"bkx/internal/providerstream"
 	"bkx/internal/publiccli"
 	"bkx/internal/runstore"
 )
@@ -113,6 +114,8 @@ const (
 // its own goroutine so progress and cancellation remain serviceable while a
 // long operation is active.
 func runConcurrentBridgeSession(rt *bridge.RuntimeAdapter) int {
+	registry := providerstream.NewRegistry()
+	defer registry.Close()
 	scanner := bufio.NewScanner(os.Stdin)
 	buffer := make([]byte, 0, 64*1024)
 	scanner.Buffer(buffer, maxBridgeSessionCommandBytes)
@@ -162,7 +165,25 @@ func runConcurrentBridgeSession(rt *bridge.RuntimeAdapter) int {
 			case "readiness":
 				value = rt.Readiness()
 			case "execute":
-				value = rt.Execute(string(command.Request))
+				value = rt.ExecuteWithProviders(string(command.Request), registry)
+			case "provider.offer":
+				var request struct {
+					Operation string             `json:"operation"`
+					Ref       providerstream.Ref `json:"ref"`
+				}
+				if err := json.Unmarshal(command.Request, &request); err != nil {
+					value = map[string]any{"session_error": "Invalid provider offer"}
+				} else {
+					offer, err := registry.Offer(command.RequestID, request.Operation, request.Ref)
+					if err != nil {
+						value = map[string]any{"session_error": err.Error()}
+					} else {
+						value = offer
+					}
+				}
+			case "provider.release":
+				registry.Release(command.RequestID)
+				value = map[string]any{"released": true}
 			case "progress":
 				progress, err := rt.Progress(command.RequestID)
 				if err != nil {
@@ -171,6 +192,7 @@ func runConcurrentBridgeSession(rt *bridge.RuntimeAdapter) int {
 					value = progress
 				}
 			case "cancel":
+				registry.Release(command.RequestID)
 				value = rt.Cancel(command.RequestID)
 			default:
 				value = map[string]any{"session_error": "unknown bridge session entrypoint"}

@@ -1,5 +1,6 @@
 package com.mikeyphw.bkx.android.core.archives
 
+import com.mikeyphw.bkx.android.core.files.payload
 import com.mikeyphw.bkx.android.core.bridge.BridgeRequestEnvelope
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonObjectBuilder
@@ -70,7 +71,7 @@ class ArchiveRequestBuilder {
             putJsonObject("archive") {
                 put("archive_id", it.archiveId)
                 put("display_name", it.displayName)
-                put("staged_path", it.stagedPath)
+                if (it.providerStream != null) put("provider_document", it.providerStream.ref.payload()) else put("staged_path", it.stagedPath)
             }
         }
         extra()

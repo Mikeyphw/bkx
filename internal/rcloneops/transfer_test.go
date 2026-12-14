@@ -1,6 +1,7 @@
 package rcloneops
 
 import (
+	"bkx/internal/validation"
 	"context"
 	"errors"
 	"os"
@@ -76,5 +77,28 @@ func TestBR33TransferRejectsDuplicateDestinationTargets(t *testing.T) {
 	_, err := runtime.Transfer(context.Background(), "push", []string{sourceA, sourceB}, t.TempDir(), TransferOptions{})
 	if err == nil || !strings.Contains(err.Error(), "multiple sources") {
 		t.Fatalf("expected duplicate target collision, got %v", err)
+	}
+}
+
+func TestSTG10DirectoryInventoryChecksEveryFile(t *testing.T) {
+	root, dest := t.TempDir(), t.TempDir()
+	limit := int64(4096)
+	fs := validation.FilesystemObservation{Type: "fat", MaxFileBytes: &limit, FreeBytes: 1 << 40}
+	p := filepath.Join(root, "large")
+	if err := os.WriteFile(p, make([]byte, 4097), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r := Runtime{}
+	if err := r.preflightDirectoryLimit(context.Background(), root, dest, fs, Size{Files: 1, Bytes: 4097}); err == nil {
+		t.Fatal("oversized directory member accepted")
+	}
+	if err := os.Truncate(p, 4096); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.preflightDirectoryLimit(context.Background(), root, dest, fs, Size{Files: 1, Bytes: 4096}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.preflightDirectoryLimit(context.Background(), root, dest, fs, Size{Files: 2, Bytes: 4096}); err == nil {
+		t.Fatal("incomplete inventory accepted")
 	}
 }

@@ -80,6 +80,12 @@ func ValidateOperationSpecV2(spec OperationSpecV2) error {
 	if err := rejectInlineSecrets(spec.Parameters, "parameters"); err != nil {
 		return err
 	}
+	if _, err := SavedStorageReferences(spec); err != nil {
+		return err
+	}
+	if _, ok := spec.Parameters["saved_storage_resolutions"]; ok {
+		return fmt.Errorf("execution storage resolutions cannot be persisted")
+	}
 	if spec.RepositoryRef != nil {
 		if !referenceIDPattern.MatchString(*spec.RepositoryRef) {
 			return fmt.Errorf("repository_ref must be a non-secret stable reference id")

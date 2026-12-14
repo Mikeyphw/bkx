@@ -26,22 +26,27 @@ data class BackupSourceSelection(
     val providerGrant: PersistedUriGrantRecord? = null,
     val stagingLeaseId: String? = null,
     val stagingExpiresAt: Long? = null,
+    val providerStream: com.mikeyphw.bkx.android.core.files.ProviderStreamSelection? = null,
+    val providerBytes: Long? = null,
 ) {
     init {
         require(sourceId.isNotBlank()) { "Backup source id must not be blank." }
         require(label.isNotBlank()) { "Backup source label must not be blank." }
+        require(providerBytes == null || providerBytes in 0..com.mikeyphw.bkx.android.core.files.MAX_PROVIDER_STAGED_BYTES)
+        require(providerStream == null || providerBytes == providerStream.ref.size)
         when (kind) {
             BackupSourceKind.Filesystem -> {
-                require(!stagedPath.isNullOrBlank()) { "Filesystem backup source staged path must not be blank." }
+                require((!stagedPath.isNullOrBlank()) != (providerStream != null)) { "Select a path or one provider document." }
+                require(providerStream == null || (providerStream.uri == originalUri && providerStream.grant == providerGrant && providerKind == UserSelectionKind.Document && stagingLeaseId == null))
                 require(chrootName == null) { "Filesystem backup source must not carry a chroot name." }
-                ContentUriPathPolicy.requireNotContentUriPath(requireNotNull(stagedPath))
+                stagedPath?.let(ContentUriPathPolicy::requireNotContentUriPath)
                 require(providerGrant == null || (providerGrant.uri == originalUri && providerGrant.kind == providerKind && providerGrant.read))
                 require((stagingLeaseId == null) == (stagingExpiresAt == null))
                 require(stagingLeaseId == null || (originalUri != null && providerKind != null && stagingLeaseId.isNotBlank() && requireNotNull(stagingExpiresAt) > 0))
                 require(originalUri != null || (providerKind == null && providerGrant == null))
             }
             BackupSourceKind.Chroot -> {
-                require(stagedPath == null) { "Chroot backup source must not masquerade as a filesystem path." }
+                require(stagedPath == null && providerStream == null) { "Chroot backup source must not masquerade as a filesystem path." }
                 require(originalUri == null && providerKind == null && providerGrant == null && stagingLeaseId == null) { "Chroot backup source must not carry a provider URI or staging lease." }
                 require(!chrootName.isNullOrBlank()) { "Chroot backup source requires a chroot name." }
                 require(sourceId == "chroot:$chrootName") { "Chroot backup source id must be derived from its chroot name." }
@@ -63,7 +68,12 @@ data class BackupSourceSelection(
         fun provider(item: ProviderStagedItem): BackupSourceSelection = BackupSourceSelection(
             sourceId = "provider:${item.leaseId}", label = item.displayName, stagedPath = item.stagedPath,
             originalUri = item.sourceUri, providerKind = item.kind, providerGrant = item.grant,
-            stagingLeaseId = item.leaseId, stagingExpiresAt = item.leaseExpiresAtEpochMillis,
+            stagingLeaseId = item.leaseId, stagingExpiresAt = item.leaseExpiresAtEpochMillis, providerBytes = item.bytesCopied,
+        )
+
+        fun streaming(item: com.mikeyphw.bkx.android.core.files.ProviderStreamSelection): BackupSourceSelection = BackupSourceSelection(
+            sourceId = "provider:${item.ref.id}", label = item.ref.name, originalUri = item.uri, providerKind = UserSelectionKind.Document,
+            providerGrant = item.grant, providerStream = item, providerBytes = item.ref.size,
         )
 
         fun chroot(name: String, label: String = name): BackupSourceSelection = BackupSourceSelection(
@@ -167,7 +177,9 @@ data class BackupPlanDraft(
     fun validationIssues(): List<BackupPlanIssue> = buildList {
         if (source == null) add(BackupPlanIssue.MissingSource)
         if (sources.size > MAX_BACKUP_SOURCES || sources.distinctBy { it.identity }.size != sources.size ||
-            (sources.size > 1 && sources.any { it.kind == BackupSourceKind.Chroot })) add(BackupPlanIssue.InvalidSourceSet)
+            (sources.size > 1 && sources.any { it.kind == BackupSourceKind.Chroot }) ||
+            sources.sumOf { it.providerBytes ?: 0L } > com.mikeyphw.bkx.android.core.files.MAX_PROVIDER_STAGED_BYTES) add(BackupPlanIssue.InvalidSourceSet)
+        if (sources.any { it.providerStream != null } && engine != BackupEngineKind.Bakery) add(BackupPlanIssue.ProviderStreamRequiresBakery)
         if (engine == BackupEngineKind.Bakery && destination == null) add(BackupPlanIssue.MissingDestination)
         if (engine == BackupEngineKind.Restic && repositoryId.isNullOrBlank()) add(BackupPlanIssue.MissingRepository)
         if (source?.kind == BackupSourceKind.Chroot && engine != BackupEngineKind.Chrootctl) add(BackupPlanIssue.ChrootRequiresNativeExport)
@@ -196,7 +208,7 @@ data class BackupPlanDraft(
         sources.joinToString("") { item ->
             listOf(item.sourceId, item.label, item.kind.name, item.filesystemPath.orEmpty(), item.chrootName.orEmpty(),
                 item.originalUri.orEmpty(), item.providerKind?.name.orEmpty(), item.providerGrant?.state?.name.orEmpty(),
-                item.stagingLeaseId.orEmpty(), item.stagingExpiresAt?.toString().orEmpty()).joinToString("") { "${it.length}:$it" }
+                item.stagingLeaseId.orEmpty(), item.stagingExpiresAt?.toString().orEmpty(), item.providerStream?.ref?.id.orEmpty(), item.providerBytes?.toString().orEmpty()).joinToString("") { "${it.length}:$it" }
         },
         destination?.destinationId.orEmpty(),
         destination?.stagedDirectoryPath.orEmpty(),
@@ -271,6 +283,11 @@ data class BackupCliIntent(
 sealed interface BackupPlanIssue {
     val code: String
     val message: String
+
+    data object ProviderStreamRequiresBakery : BackupPlanIssue {
+        override val code = "provider_stream_requires_bakery"
+        override val message = "Stage provider documents before switching to this engine."
+    }
 
     data object InvalidSourceSet : BackupPlanIssue {
         override val code = "invalid_source_set"

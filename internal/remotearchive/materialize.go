@@ -1,8 +1,10 @@
 package remotearchive
 
 import (
+	"bkx/internal/validation"
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -68,11 +70,17 @@ func Acquire(ctx context.Context, archive string, options Options) (Materialized
 		size  int64
 	}
 	candidates := make([]candidate, 0, 4)
+	var manifest *candidate
 	for _, entry := range entries {
 		if entry.IsDir {
 			continue
 		}
 		switch {
+		case entry.Name == baseName+".bkx-parts.json":
+			if manifest != nil || entry.Size < 1 || entry.Size > 32*1024*1024 {
+				return Materialized{}, fmt.Errorf("invalid remote multipart manifest")
+			}
+			manifest = &candidate{name: entry.Name, size: entry.Size}
 		case entry.Name == baseName:
 			candidates = append(candidates, candidate{index: 1, name: entry.Name, size: entry.Size})
 		case strings.HasPrefix(entry.Name, baseName+".part"):
@@ -89,6 +97,9 @@ func Acquire(ctx context.Context, archive string, options Options) (Materialized
 		}
 	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].index < candidates[j].index })
+	if len(candidates) > 100000 {
+		return Materialized{}, fmt.Errorf("too many remote archive parts")
+	}
 	if len(candidates) == 0 || candidates[0].index != 1 {
 		return Materialized{}, fmt.Errorf("remote archive does not exist: %s", archive)
 	}
@@ -106,8 +117,33 @@ func Acquire(ctx context.Context, archive string, options Options) (Materialized
 	localBase := filepath.Join(tempDir, baseName)
 	totalBytes := int64(0)
 	for _, part := range candidates {
-		if part.size > 0 {
-			totalBytes += part.size
+		if part.size < 0 || part.size > math.MaxInt64-totalBytes {
+			_ = os.RemoveAll(tempDir)
+			return Materialized{}, fmt.Errorf("invalid remote archive size")
+		}
+		totalBytes += part.size
+	}
+	fs, err := validation.ObserveFilesystem(tempDir)
+	if err != nil {
+		_ = os.RemoveAll(tempDir)
+		return Materialized{}, err
+	}
+	required := totalBytes
+	if manifest != nil {
+		if manifest.size > math.MaxInt64-required {
+			_ = os.RemoveAll(tempDir)
+			return Materialized{}, fmt.Errorf("remote archive size overflow")
+		}
+		required += manifest.size
+	}
+	if err = fs.CheckCapacity(tempDir, required); err != nil {
+		_ = os.RemoveAll(tempDir)
+		return Materialized{}, err
+	}
+	for _, p := range candidates {
+		if err = fs.CheckFileSize(p.name, p.size); err != nil {
+			_ = os.RemoveAll(tempDir)
+			return Materialized{}, err
 		}
 	}
 	emit(options, Progress{FilesTotal: int64(len(candidates)), BytesTotal: totalBytes})
@@ -140,12 +176,33 @@ func Acquire(ctx context.Context, archive string, options Options) (Materialized
 			_ = os.RemoveAll(tempDir)
 			return Materialized{}, fmt.Errorf("download remote archive part %s: %w", part.name, copyErr)
 		}
-		if info, statErr := os.Stat(localPart); statErr == nil {
-			bytesDone += info.Size()
-		} else {
-			bytesDone += part.size
+		if info, statErr := os.Stat(localPart); statErr != nil || info.Size() != part.size {
+			_ = os.RemoveAll(tempDir)
+			return Materialized{}, fmt.Errorf("remote archive part changed during acquisition: %s", part.name)
 		}
+		bytesDone += part.size
 		emit(options, Progress{FilesDone: int64(i + 1), FilesTotal: int64(len(candidates)), BytesDone: bytesDone, BytesTotal: totalBytes})
+	}
+	if manifest != nil {
+		if cancelled(options) || ctx.Err() != nil {
+			_ = os.RemoveAll(tempDir)
+			return Materialized{}, context.Canceled
+		}
+		remoteManifest, err := rcloneops.JoinURI(parent, manifest.name)
+		if err != nil {
+			_ = os.RemoveAll(tempDir)
+			return Materialized{}, err
+		}
+		localManifest := localBase + ".bkx-parts.json"
+		if _, err := runtime.CopyTo(ctx, remoteManifest, localManifest, rcloneops.TransferOptions{Overwrite: false, Cancelled: options.Cancelled}); err != nil {
+			_ = os.RemoveAll(tempDir)
+			return Materialized{}, err
+		}
+		st, err := os.Stat(localManifest)
+		if err != nil || st.Size() != manifest.size {
+			_ = os.RemoveAll(tempDir)
+			return Materialized{}, fmt.Errorf("remote multipart manifest changed during acquisition")
+		}
 	}
 	return Materialized{Path: localBase, Source: archive, Remote: true, PartCount: len(candidates), cleanupDir: tempDir}, nil
 }

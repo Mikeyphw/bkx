@@ -1,0 +1,19 @@
+# STG11 — Disconnect and transaction recovery
+
+## Operation boundaries
+
+Native operations bind selected source roots and destination directories to opened descriptors, kernel mount IDs, directory identities and the current mount namespace. Revalidation rejects a disconnected/replaced root before further publication. Descendant publication opens parents without following symlinks or crossing nested mounts. The bound mount, not a reused path or volume label, authorizes the live operation. Reinserted media must be selected again; stable saved-job identity remains STG12.
+
+Local archive creation and backup publication use fsynced hidden staging, an exclusive durable journal, no-replace atomic renames and SHA-256 readback of every part. Sidecars precede the base. The journal protects the output set until the verified commit decision is recorded. Cancellation before commit rolls back only proven owned files on the unchanged original mount; uncertain outcomes retain the journal. Unsupported atomic primitives refuse rather than copying into visible output names. Ordinary archive reads and dry runs do not remove journals.
+
+After interruption, `bkx --dry-run archive recover ARCHIVE` verifies a durable commit decision against the original boot, namespace, mount, directory and member identities, exact bytes and complete roster. `bkx archive recover ARCHIVE` retires only that verified marker. It never replays copying or deletes archive members. Active, incomplete, corrupt, changed, or remounted transactions remain pending. This is not proof of persistent removable-media identity across unmount/reboot.
+
+Restore stages and verifies complete member bytes before publication; fresh output uses an atomic no-replace directory rename. Existing output uses bound parent descriptors, atomic no-replace member publication and a retained rollback journal. Rollback is limited to verified owned members on the unchanged destination. A failed or interrupted rollback preserves original data and journal for review; subsequent restore to that destination refuses the unresolved journal. No automatic destructive rollback after process death or remount is claimed. Local transfer similarly verifies complete staged file content and commits one file atomically; earlier completed files remain intact if a later file is interrupted. An interrupted multi-file transfer is not reported as a successful whole operation.
+
+## Android SAF
+
+Provider output staging is app-private durable storage rather than disposable cache. An independent bounded journal records exact provider tree, transaction, root, child identities, content digests and mutation phases before provider writes. After a restart or reselection, recovery checks the persisted read/write grant and reopens the exact verified final objects and contents. A durable committed record may be acknowledged after independent verification; an unproven commit or uncertain creation/rename is reported for inspection. Incomplete objects and recovery evidence are retained rather than deleted by name. The previous history result is not silently promoted to success. Uncertain transaction IDs are never reused. No provider-specific guarantee of atomic rename, or cancellation during a blocked provider read, is claimed.
+
+## Acceptance boundaries
+
+The host tests exercise directory substitution, cross-directory rename refusal, atomic no-replace publication, torn/active/interrupted journals, changed/missing/extra/replaced members, cancellation, rollback evidence retention, and provider journal restart/reopen and permission/identity failures. These are not physical USB/SD or Android DocumentsProvider/SELinux acceptance. Remote Rclone/Restic lifecycle, persistent saved-job media identity, USB-triggered jobs, and release qualification retain their separate existing scope. No native Gradle build is required locally.

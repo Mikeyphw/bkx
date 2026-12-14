@@ -1,6 +1,7 @@
 package fsutil
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -8,6 +9,7 @@ import (
 	"strings"
 
 	"bkx/internal/berror"
+	"bkx/internal/providerstream"
 	"bkx/internal/validation"
 )
 
@@ -20,13 +22,14 @@ const (
 )
 
 type TraversalEntry struct {
-	SourceRoot  string `json:"source_root"`
-	Path        string `json:"path"`
-	ArchiveName string `json:"archive_name"`
-	IsDir       bool   `json:"is_dir"`
-	Size        int64  `json:"size"`
-	MtimeNS     int64  `json:"mtime_ns"`
-	IsSymlink   bool   `json:"is_symlink"`
+	Provider    *providerstream.Source `json:"-"`
+	SourceRoot  string                 `json:"source_root"`
+	Path        string                 `json:"path"`
+	ArchiveName string                 `json:"archive_name"`
+	IsDir       bool                   `json:"is_dir"`
+	Size        int64                  `json:"size"`
+	MtimeNS     int64                  `json:"mtime_ns"`
+	IsSymlink   bool                   `json:"is_symlink"`
 }
 
 type SourceManifest struct {
@@ -62,6 +65,22 @@ func (m SourceManifest) TotalSize() int64 {
 		}
 	}
 	return total
+}
+
+// CheckedTotalSize is used at the build boundary so all downstream totals
+// and progress counters operate on representable, nonnegative source sizes.
+func (m SourceManifest) CheckedTotalSize() (int64, error) {
+	var total int64
+	for _, entry := range m.Entries {
+		if entry.IsDir {
+			continue
+		}
+		if entry.Size < 0 || entry.Size > math.MaxInt64-total {
+			return 0, berror.Validation("Source selection exceeds supported byte range", nil)
+		}
+		total += entry.Size
+	}
+	return total, nil
 }
 
 func BuildSourceManifest(sources, includes, excludes []string, outputPath string, policy SymlinkPolicy) (SourceManifest, error) {
@@ -198,7 +217,11 @@ func BuildSourceManifest(sources, includes, excludes []string, outputPath string
 			return SourceManifest{}, err
 		}
 	}
-	return SourceManifest{Roots: roots, Entries: entries}, nil
+	manifest := SourceManifest{Roots: roots, Entries: entries}
+	if _, err := manifest.CheckedTotalSize(); err != nil {
+		return SourceManifest{}, err
+	}
+	return manifest, nil
 }
 
 func traversalEntry(root, path, archiveName string, policy SymlinkPolicy, isDirOverride *bool) (TraversalEntry, error) {
@@ -344,4 +367,59 @@ func SortedFiles(m SourceManifest) []TraversalEntry {
 	files := m.Files()
 	sort.Slice(files, func(i, j int) bool { return files[i].ArchiveName < files[j].ArchiveName })
 	return files
+}
+
+// BuildProviderManifest keeps descriptors separate from native filesystem paths.
+func BuildProviderManifest(paths []string, docs []*providerstream.Source, includes, excludes []string, output string, policy SymlinkPolicy) (SourceManifest, error) {
+	if len(docs) == 0 {
+		return BuildSourceManifest(paths, includes, excludes, output, policy)
+	}
+	var m SourceManifest
+	var err error
+	if len(paths) > 0 {
+		m, err = BuildSourceManifest(paths, includes, excludes, output, policy)
+		if err != nil {
+			return m, err
+		}
+	}
+	inc, exc, err := validation.ValidatePatternSets(includes, excludes)
+	if err != nil {
+		return m, err
+	}
+	var bytes int64
+	seen := map[string]bool{}
+	if len(docs) > providerstream.MaxDocuments {
+		return m, berror.Validation("Too many provider documents", nil)
+	}
+	for _, d := range docs {
+		if err := d.Validate(); err != nil {
+			return m, err
+		}
+		if seen[d.Ref.ID] || bytes > providerstream.MaxBytes-d.Ref.Size {
+			return m, berror.Validation("Provider selection exceeds its budget or is duplicated", nil)
+		}
+		seen[d.Ref.ID] = true
+		bytes += d.Ref.Size
+		name, err := validation.NormalizeArchiveMember(d.Ref.Name)
+		if err != nil {
+			return m, err
+		}
+		if name != d.Ref.Name {
+			return m, berror.Validation("Invalid provider member name", nil)
+		}
+		if !patternSelected(name, false, inc, exc) {
+			continue
+		}
+		for _, e := range m.Entries {
+			old := strings.TrimSuffix(e.ArchiveName, "/")
+			if old == name || strings.HasPrefix(old, name+"/") {
+				return m, berror.Validation("Provider member collides with existing source", nil)
+			}
+		}
+		m.Entries = append(m.Entries, TraversalEntry{Provider: d, ArchiveName: name, Size: d.Ref.Size})
+	}
+	if _, err := m.CheckedTotalSize(); err != nil {
+		return SourceManifest{}, err
+	}
+	return m, nil
 }

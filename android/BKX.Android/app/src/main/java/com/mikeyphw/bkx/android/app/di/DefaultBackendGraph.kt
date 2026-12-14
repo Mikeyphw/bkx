@@ -96,13 +96,18 @@ object DefaultBackendGraph {
         backendInstance ?: run {
             val appContext = context.stableApplicationContext()
             val settings = sharedSettingsStore(appContext)
-            val local = GoNativeGateway(appContext)
+            val local = GoNativeGateway(appContext, providerStaging = providerStaging(appContext))
             val root = rootClient(appContext)
             EmbeddedBkxBackend(
-                gateway = RootAwareGateway(
-                    localGateway = local,
-                    rootClient = root,
-                    modeProvider = { settings.readNow().rootAccessMode },
+                gateway = com.mikeyphw.bkx.android.embedded.SavedStorageGateway(
+                    delegate = RootAwareGateway(
+                        localGateway = local,
+                        rootClient = root,
+                        modeProvider = { settings.readNow().rootAccessMode },
+                    ),
+                    staging = providerStaging(appContext),
+                    destinationPort = providerDestination(appContext),
+                    freshCatalog = { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { AndroidStorageAccessManager(appContext).discoverEndpointCapabilities(rootAvailable = false) } },
                 ),
             ).also { backendInstance = it }
         }
@@ -228,7 +233,7 @@ object DefaultBackendGraph {
                     val result = BridgeJson.parseFinalResult(root.executeJson(BridgeJson.encodeRequest(request)), request.requestId)
                     if (result.status != BridgeResultStatus.Success || settings.readNow().rootAccessMode == RootAccessMode.Disabled) emptyList()
                     else result.artifacts.filter { it.label == "privileged_removable_mount" }.map {
-                        PrivilegedMountObservation(it.path, it.metadata["identity"].orEmpty(), it.metadata["access"].orEmpty(), it.metadata["filesystem"].orEmpty())
+                        PrivilegedMountObservation(it.path, it.metadata["identity"].orEmpty(), it.metadata["access"].orEmpty(), it.metadata["filesystem"].orEmpty(), it.metadata["free_bytes"]?.toLongOrNull(), it.metadata["max_file_bytes"]?.toLongOrNull())
                     }
                 }
             } catch (cancelled: CancellationException) { throw cancelled }

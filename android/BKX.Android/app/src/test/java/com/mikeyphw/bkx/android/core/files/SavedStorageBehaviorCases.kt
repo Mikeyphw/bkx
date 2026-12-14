@@ -20,6 +20,27 @@ object SavedStorageBehaviorCases {
             check(runCatching { SavedStoragePolicy.reference(it, false) }.isFailure) { it }
         }
     }
+    fun integrationBoundaries() {
+        val old = entry("/storage/OLD", "1234-abcd")
+        val live = entry("/storage/NEW", "1234-abcd")
+        val fresh = listOf(live)
+        val history = RemovableVolumePolicy.reconcileCatalog(listOf(old), fresh)
+        check(history.size == 2)
+        check(SavedStoragePolicy.persistPath("/storage/NEW/photos", fresh, false) == "bkx-volume://1234-abcd/photos")
+        check(runCatching { SavedStoragePolicy.persistPath("/storage/OLD/photos", history, false) }.isFailure)
+        check(runCatching { SavedStoragePolicy.persistPath("/storage/NEW/photos", history, false) }.isFailure)
+        listOf("/data/user/0/app/cache/bkx/provider-staging", "/data/user/0/app/files/bkx-provider-output", "/data/user/0/app/files/bkx/requests", "/data/user/0/app/files/bkx/requests/x", "/data/user/0/app/cache/bkx/a/../provider-staging").forEach {
+            check(runCatching { SavedStoragePolicy.requirePersistablePath(it) }.isFailure)
+            check(runCatching { SavedStoragePolicy.persistPath(it, emptyList(), false) }.isFailure)
+        }
+        listOf("/storage/emulated/0/Documents/requests", "/storage/emulated/0/Documents/provider-staging", "/storage/emulated/0/Documents/bkx-provider-output-old").forEach {
+            SavedStoragePolicy.requirePersistablePath(it)
+            check(StorageLibraryPolicy.folder(it, emptyList()) != null)
+        }
+        listOf("content://docs/document/a?", "content://docs/document/a#", "bkx-volume://abc/" + "é".repeat(3000)).forEach {
+            check(runCatching { SavedStoragePolicy.reference(it, false) }.isFailure)
+        }
+    }
     fun providerRoutes() {
         val uri = "content://documents/document/a"
         val tree = "content://documents/tree/a"
@@ -36,7 +57,7 @@ object SavedStorageBehaviorCases {
         check(!StoragePickerPolicy.acceptsProvider(FilesystemSelectionTarget.SavedJobSource, PickerProviderKind.Document, uri))
     }
     @JvmStatic fun main(args: Array<String>) {
-        identities(); providerRoutes()
-        println("STG12 saved storage identity behavior: PASS (2 groups)")
+        identities(); providerRoutes(); integrationBoundaries()
+        println("STG12/STG15 saved storage identity behavior: PASS (3 groups)")
     }
 }

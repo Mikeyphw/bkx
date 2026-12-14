@@ -204,11 +204,30 @@ object ProviderDestinationBehaviorCases {
         check(interrupted?.phase == ProviderRecoveryPhase.Pending)
         check(reconcileProviderPublication(detached, detached.root, checkNotNull(interrupted)) == ProviderRecoveryDisposition.PendingReview)
     }
+    fun refuseUnsyncedIntent() = fixture { dir, file, payload ->
+        val journalDir = Files.createTempDirectory("bkx-provider-failed-sync").toFile().canonicalFile
+        try {
+            val tree = Tree()
+            val uri = "content://documents/tree/USB%3A"
+            val store = ProviderRecoveryStore(journalDir) { error("Directory synchronization failed") }
+            val result = runCatching {
+                ProviderArchivePublisher(tree).publish(tree.root, dir, file.path, hash(payload), transaction, record = { record ->
+                    store.write(ProviderRecoveryEntry(uri, record))
+                })
+            }
+            check(result.isFailure && tree.creates == 0 && tree.deletes == 0)
+            // The atomic journal rename may already be visible. Retain the
+            // intent for review; never treat it as a successful provider write.
+            val observed = ProviderRecoveryStore(journalDir) {}.read(transaction)
+            check(observed?.record?.phase == ProviderRecoveryPhase.Intent)
+            check(reconcileProviderPublication(tree, tree.root, checkNotNull(observed).record) == ProviderRecoveryDisposition.PendingReview)
+        } finally { journalDir.deleteRecursively() }
+    }
     @JvmStatic fun main(args: Array<String>) {
         ProviderSourceBehaviorCases.main(args)
         verifiedPublication(); splitPublication(); localPreflight(); noOverwrite(); verificationAndRollback(); cancellation(); grantAndPicker()
         println("STG04 provider destination behavior: 7 groups PASS")
-        durableRecovery(); retainOnCommitJournalFailure()
-        println("STG11 provider recovery behavior: 2 groups PASS")
+        durableRecovery(); retainOnCommitJournalFailure(); refuseUnsyncedIntent()
+        println("STG11 provider recovery behavior: 3 groups PASS")
     }
 }

@@ -37,6 +37,7 @@ var reviewedOperationalPython = map[string]bool{
 	"scripts/test-bkx-rel09-consolidated.py":              true,
 	"scripts/test_rel11_rel13.py":                         true,
 	"scripts/verify-android-editions.py":                  true,
+	"scripts/verify-android-provider-sdk.py":              true,
 	"scripts/verify-bclone-source-lock.py":                true,
 	"scripts/verify-bkx-go-android-executable.py":         true,
 	"scripts/verify-bkx-rel03-gates.py":                   true,
@@ -91,6 +92,17 @@ func TestReviewedCIPythonHookIsExact(t *testing.T) {
 	}
 	if _, ok := reviewedCIPythonHook(invocation); !ok {
 		t.Fatal("exact reviewed CI unittest refused")
+	}
+}
+
+func TestProviderSDKValidationExceptionIsExact(t *testing.T) {
+	if !allowedOperationalPython("scripts/verify-android-provider-sdk.py") {
+		t.Fatal("reviewed SDK-only validation tool refused")
+	}
+	for _, path := range []string{"src/bkx/verify-android-provider-sdk.py", "scripts/verify-android-provider-sdk-copy.py", "scripts/runtime/verify-android-provider-sdk.py"} {
+		if allowedOperationalPython(path) {
+			t.Fatalf("unreviewed Python path accepted: %s", path)
+		}
 	}
 }
 

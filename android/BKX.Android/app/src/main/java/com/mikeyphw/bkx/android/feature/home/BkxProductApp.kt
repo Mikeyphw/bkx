@@ -153,7 +153,9 @@ fun BkxProductApp(
                 DestinationContent(state, ::dispatch, Modifier.fillMaxSize().padding(innerPadding))
             }
         }
-        FilesystemBrowserDialog(state.filesystemBrowser, ::dispatch, providerBusy = state.providerImportInProgress)
+        FilesystemBrowserDialog(state.filesystemBrowser, ::dispatch, providerBusy = state.providerImportInProgress,
+            storageLibrary = state.storageLibrary, storageLibraryReady = state.storageLibraryReady,
+            storageLibraryError = state.storageLibraryError, operationStates = state.recentRuns.map { it.status.name })
     }
 }
 

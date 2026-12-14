@@ -109,3 +109,16 @@ func TestSavedProviderDestinationIsStageOnly(t *testing.T) {
 		t.Fatalf("unpublished stage recorded as run: %+v %v", record, err)
 	}
 }
+
+func TestSavedStoragePrivateNamespacesAndAliases(t *testing.T) {
+	for _, p := range []string{"/data/user/0/app/cache/bkx/provider-staging", "/data/user/0/app/files/bkx-provider-output", "/data/user/0/app/files/bkx/requests", "/data/user/0/app/files/bkx/requests/x", "/data/user/0/app/cache/bkx/a/../provider-staging", "/storage/USB/photos", "/mnt/media_rw"} {
+		if !legacyUnstableSavedPath(p) {
+			t.Errorf("accepted unstable path %q", p)
+		}
+	}
+	for _, p := range []string{"/storage/emulated/0/Documents/requests", "/storage/emulated/0/Documents/provider-staging", "/storage/emulated/0/Documents/bkx-provider-output-old", "/storage/SDCARD0/photos"} {
+		if legacyUnstableSavedPath(p) {
+			t.Errorf("rejected ordinary path %q", p)
+		}
+	}
+}

@@ -3,9 +3,7 @@ package com.mikeyphw.bkx.android.files
 import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
-import android.system.Os
-import android.system.OsConstants
-import androidx.core.net.toUri
+import android.annotation.SuppressLint
 import com.mikeyphw.bkx.android.core.files.PersistedUriGrantRecord
 import com.mikeyphw.bkx.android.core.files.ProviderArchivePublisher
 import com.mikeyphw.bkx.android.core.files.ProviderDestinationPort
@@ -38,10 +36,7 @@ class AndroidProviderDestinationManager(context: Context) : ProviderDestinationP
     // Output recovery must survive cache eviction; imports keep their existing cache route.
     private val stagingRoot = File(app.filesDir.canonicalFile, "bkx-provider-output")
     private val access = AndroidSafFileAccessAdapter(app)
-    private val recovery = ProviderRecoveryStore(File(app.filesDir.canonicalFile, "bkx-provider-recovery")) { directory ->
-        val descriptor = Os.open(directory.path, OsConstants.O_RDONLY or OsConstants.O_DIRECTORY or OsConstants.O_CLOEXEC, 0)
-        try { Os.fsync(descriptor) } finally { Os.close(descriptor) }
-    }
+    private val recovery = ProviderRecoveryStore(File(app.filesDir.canonicalFile, "bkx-provider-recovery"), ::syncAndroidRecoveryDirectory)
     private val recovering = ConcurrentHashMap.newKeySet<String>()
     private data class Lease(val selection: ProviderDestinationSelection, val claimed: Boolean = false)
     private val leases = ConcurrentHashMap<String, Lease>()
@@ -54,6 +49,7 @@ class AndroidProviderDestinationManager(context: Context) : ProviderDestinationP
         var selected: ProviderDestinationSelection? = null
         try {
             return withContext(Dispatchers.IO) {
+                requireAndroidRecoveryDirectorySupport()
                 require(isProviderTreeRoot(uri)) { "Choose an Android provider folder." }
                 if (grant(uri) == null && persistable) access.persistGrant(SafGrantRequest(uri, UserSelectionKind.Tree, read = true, write = true, persistedAtEpochMillis = System.currentTimeMillis()))
                 val permission = checkNotNull(grant(uri)) { "Android did not retain read and write access. Choose a writable provider folder again." }
@@ -149,6 +145,7 @@ class AndroidProviderDestinationManager(context: Context) : ProviderDestinationP
     override suspend fun recoverInterruptedPublications(): List<String> = withContext(Dispatchers.IO) { recoverPublications(null) }
 
     private fun recoverPublications(selectedTree: String?): List<String> {
+        if (runCatching { requireAndroidRecoveryDirectorySupport() }.isFailure) return listOf("Provider recovery requires Android 8.1 or newer; prior output was not replayed.")
         val messages = mutableListOf<String>()
         val pending = runCatching { recovery.pendingIds() }.getOrElse { return listOf("Provider recovery records are unavailable; prior output was not replayed.") }
         // Recovery is bounded per invocation; leave unprocessed evidence intact.
@@ -186,7 +183,8 @@ class AndroidProviderDestinationManager(context: Context) : ProviderDestinationP
     }
 
     private inner class AndroidTreeTransport(private val rawTree: String) : ProviderOutputTransport {
-        private val tree = rawTree.toUri()
+        @SuppressLint("UseKtx")
+        private val tree = Uri.parse(rawTree)
         private val rootId = DocumentsContract.getTreeDocumentId(tree)
         private val rootUri = DocumentsContract.buildDocumentUriUsingTree(tree, rootId)
         private val columns = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE, DocumentsContract.Document.COLUMN_FLAGS)
@@ -198,7 +196,8 @@ class AndroidProviderDestinationManager(context: Context) : ProviderDestinationP
             require(uri == canonical || uri == DocumentsContract.buildDocumentUri(tree.authority.orEmpty(), DocumentsContract.getDocumentId(uri))) { "Provider returned a mismatched tree URI." }
             return canonical
         }
-        private fun uri(node: ProviderOutputNode): Uri = scoped(node.uri.toUri())
+        @SuppressLint("UseKtx")
+        private fun uri(node: ProviderOutputNode): Uri = scoped(Uri.parse(node.uri))
         private fun node(id: String, name: String, mime: String, flags: Int): ProviderOutputNode = ProviderOutputNode(
             DocumentsContract.buildDocumentUriUsingTree(tree, id).toString(), name, mime == DocumentsContract.Document.MIME_TYPE_DIR,
             canCreate = flags and DocumentsContract.Document.FLAG_DIR_SUPPORTS_CREATE != 0,

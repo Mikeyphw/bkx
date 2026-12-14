@@ -136,6 +136,7 @@ fun SavedJobsScreen(
                     onSnapshots = { onEvent(BkxHomeEvent.OpenBackupRoute(BackupRoute.Snapshots)) },
                     onDelete = { deleteTarget = job },
                 )
+                VolumeBackupTriggerControls(job)
             }
         }
         state.savedJobs.lastActionMessage?.takeIf { it.isNotBlank() }?.let { message ->

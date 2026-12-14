@@ -9,5 +9,6 @@ class ProviderDestinationBehaviorTest {
     @Test fun noOverwrite() = ProviderDestinationBehaviorCases.noOverwrite()
     @Test fun verificationAndRollback() = ProviderDestinationBehaviorCases.verificationAndRollback()
     @Test fun cancellation() = ProviderDestinationBehaviorCases.cancellation()
+    @Test fun refuseUnsyncedIntent() = ProviderDestinationBehaviorCases.refuseUnsyncedIntent()
     @Test fun grantAndPicker() = ProviderDestinationBehaviorCases.grantAndPicker()
 }

@@ -123,6 +123,21 @@ object RemovableVolumePolicy {
         }.maxByOrNull { (it.endpoint as StorageEndpoint.RemovableVolume).mountPath.length }
     }
 
+    /** An interactive selection must match exactly one observed mount or public non-removable
+     * volume. Unobserved removable-shaped paths cannot acquire a route by guessing. */
+    fun observedSelection(path: String, catalog: List<StorageCatalogEntry>): StorageCatalogEntry? {
+        if (!isObservedVolumePath(path)) return null
+        val normalized = AndroidPathPolicy.canonicalize(path)
+        return catalog.filter { entry ->
+            val root = when (val endpoint = entry.endpoint) {
+                is StorageEndpoint.RemovableVolume -> endpoint.mountPath
+                is StorageEndpoint.NativePath -> publicRoot(endpoint.path)
+                else -> null
+            } ?: return@filter false
+            normalized == root || normalized.startsWith("$root/")
+        }.singleOrNull()
+    }
+
     fun isPublicVolumePath(path: String): Boolean {
         if (!path.startsWith('/')) return false
         val normalized = AndroidPathPolicy.canonicalize(path)

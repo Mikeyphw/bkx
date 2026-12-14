@@ -33,7 +33,7 @@ func savedReference(value string, destination bool) (*SavedStorageReference, err
 	r := &SavedStorageReference{Value: value, Destination: destination}
 	if strings.HasPrefix(value, "content://") {
 		u, e := url.Parse(value)
-		if e != nil || u.Host == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" || u.Path == "" {
+		if e != nil || u.Host == "" || u.User != nil || strings.Contains(value, "#") || u.ForceQuery || u.RawQuery != "" || u.Path == "" {
 			return nil, fmt.Errorf("invalid saved provider identity")
 		}
 		raw := strings.Split(u.EscapedPath(), "/")

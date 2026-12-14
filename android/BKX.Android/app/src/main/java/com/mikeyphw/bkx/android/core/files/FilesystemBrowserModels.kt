@@ -142,7 +142,8 @@ object StoragePickerPolicy {
             if (boundary == null || path.trimEnd('/') == boundary.trimEnd('/')) return "Choose a folder below the managed Drive root."
             if (path.removePrefix("$boundary/").contains("..")) return "The repository child path is not supported."
         }
-        val mount = if (path.startsWith('/')) RemovableVolumePolicy.containingMount(AndroidPathPolicy.canonicalize(path), catalog) else null
+        val mount = RemovableVolumePolicy.observedSelection(path, catalog)
+        if (RemovableVolumePolicy.isObservedVolumePath(path) && mount == null) return "Choose a currently discovered storage volume."
         if (RemovableVolumePolicy.isPrivilegedVolumePath(path) && (mount?.endpoint as? StorageEndpoint.RemovableVolume)?.mountIdentity == null) return "Choose a currently discovered privileged mount."
         mount?.capabilities?.get(StorageCapability.List)?.takeIf { it.state == CapabilityState.Unavailable }?.let { return it.reason }
         if (target.destination && path.startsWith('/')) {
@@ -164,6 +165,8 @@ data class FilesystemBrowserUiState(
     val folderOnlyOverride: Boolean? = null,
     val listedPath: String? = null,
     val storageCatalog: List<StorageCatalogEntry> = emptyList(),
+    // Current discovery only: disconnected historical mount rows must never be durable UUID candidates.
+    val storageLibraryCatalog: List<StorageCatalogEntry> = emptyList(),
     val requestId: String = "",
     val editorKey: String? = null,
     val boundary: String? = null,

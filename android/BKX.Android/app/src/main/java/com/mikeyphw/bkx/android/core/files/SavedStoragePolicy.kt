@@ -19,7 +19,7 @@ object SavedStoragePolicy {
             require(!value.trim().startsWith("content:", true) && !value.trim().startsWith("bkx-volume:", true)) { "Invalid saved storage scheme." }
             return null
         }
-        require(value.length <= 4096 && value == value.trim() && value.none { it == '\\' || it.isISOControl() }) { "Invalid saved storage identity." }
+        require(value.toByteArray(Charsets.UTF_8).size <= 4096 && value == value.trim() && value.none { it == '\\' || it.isISOControl() }) { "Invalid saved storage identity." }
         if (value.startsWith(CONTENT_URI_PREFIX)) {
             val uri = URI(value)
             require(!uri.rawAuthority.isNullOrBlank() && uri.rawUserInfo == null && uri.rawFragment == null && uri.rawQuery == null && !uri.rawPath.isNullOrBlank()) { "Invalid saved provider identity." }
@@ -47,7 +47,10 @@ object SavedStoragePolicy {
 
     /** Convert only a currently observed, unique public volume. No UUID is guessed from a path. */
     fun persistPath(path: String, catalog: List<StorageCatalogEntry>, destination: Boolean): String {
-        if (!RemovableVolumePolicy.isObservedVolumePath(path)) return path
+        if (!RemovableVolumePolicy.isObservedVolumePath(path)) {
+            requirePersistablePath(path)
+            return path
+        }
         val entry = RemovableVolumePolicy.containingMount(path, catalog)
         val volume = entry?.endpoint as? StorageEndpoint.RemovableVolume
         require(volume != null && !volume.privileged && volume.volumeUuid != null && uuidPattern.matches(volume.volumeUuid) && RemovableVolumePolicy.usable(entry, destination)) {
@@ -71,8 +74,16 @@ object SavedStoragePolicy {
         return SavedVolumeResolution(path, volume.mountPath)
     }
 
+    /** Exact reserved namespaces, including the roots themselves. Ordinary user
+     * folders named requests or provider-staging are not private BKX leases. */
+    fun isPrivateTransientPath(path: String): Boolean {
+        if (!path.startsWith('/')) return false
+        val canonical = AndroidPathPolicy.canonicalize(path).trimEnd('/') + "/"
+        return listOf("/bkx/provider-staging/", "/bkx-provider-output/", "/bkx/requests/").any { it in canonical }
+    }
+
     fun requirePersistablePath(path: String) {
-        require(!RemovableVolumePolicy.isObservedVolumePath(path) && !path.contains("/bkx/provider-staging/") && !path.contains("/bkx-provider-output/")) {
+        require(!RemovableVolumePolicy.isObservedVolumePath(path) && !isPrivateTransientPath(path)) {
             "Saved jobs cannot keep a temporary staging path or an unbound removable mount. Reselect it."
         }
     }

@@ -1,5 +1,6 @@
 package com.mikeyphw.bkx.android.embedded
 
+import com.mikeyphw.bkx.android.automation.BkxVolumeBackupTrigger
 import com.mikeyphw.bkx.android.core.bridge.BridgeArtifact
 import com.mikeyphw.bkx.android.core.bridge.BridgeError
 import com.mikeyphw.bkx.android.core.bridge.BridgeJson
@@ -76,6 +77,7 @@ class SavedStorageGateway(
         var output: ProviderDestinationSelection? = null
         var claimed = false
         var reviewedRefs = emptyList<SavedStorageReference>()
+        var reviewedJob: com.mikeyphw.bkx.android.core.jobs.SavedJob? = null
         var result: BridgeResultEnvelope? = null
         val cleanupErrors = mutableListOf<BridgeError>()
         try {
@@ -89,13 +91,15 @@ class SavedStorageGateway(
                     check(read.status == BridgeResultStatus.Success) { "Could not resolve the saved job." }
                     val job = SavedJobBridgeCodec.decodeArtifacts(read.artifacts).single()
                     check(job.jobId == jobId) { "Saved job lookup returned a different identity." }
+                    BkxVolumeBackupTrigger.requireAuthorized(request.requestId, job)
+                    reviewedJob = job
                     val params = job.operation.parameters
                     val sources = (params["sources"] as? JsonArray)?.map { (it as? JsonPrimitive)?.takeIf { v -> v.isString }?.contentOrNull ?: error("Saved source must be a path or persistent identity.") }.orEmpty()
                     val dest = (params["destination"] as? JsonPrimitive)?.contentOrNull
                     val refs = SavedStoragePolicy.references(job.operation.operation, sources, dest, (params["direction"] as? JsonPrimitive)?.contentOrNull)
+                    (sources + listOfNotNull(dest)).forEach(SavedStoragePolicy::requirePersistablePath)
                     if (refs.isEmpty()) return@async request
                     reviewedRefs = refs
-                    (sources + listOfNotNull(dest)).forEach(SavedStoragePolicy::requirePersistablePath)
                     val expected = request.payload["expected_revision"]?.let { (it as? JsonPrimitive)?.longOrNull ?: error("Invalid expected saved-job revision.") }
                     check(expected == null || expected == job.revision) { "The saved job changed. Reopen it before running." }
                     check(request.operation == "jobs.plan" || job.enabled) { "The saved job is disabled." }
@@ -143,6 +147,7 @@ class SavedStorageGateway(
             synchronized(session) { session.checkpoint(); session.phase = Phase.Executing }
             val engineRaw = if (SavedStoragePolicy.RESOLUTIONS !in prepared.payload) delegate.executeJson(BridgeJson.encodeRequest(prepared)) else delegate.executeWithStorageReview(BridgeJson.encodeRequest(prepared)) {
                 session.checkpoint()
+                reviewedJob?.let { BkxVolumeBackupTrigger.requireAuthorized(request.requestId, it) }
                 val resolutions = prepared.payload.getValue(SavedStoragePolicy.RESOLUTIONS) as JsonObject
                 val volumes = reviewedRefs.filterNot { it.provider }
                 if (volumes.isNotEmpty()) {
@@ -166,11 +171,19 @@ class SavedStorageGateway(
             val selection = output
             result = if (selection != null && request.operation == "jobs.run") {
                 if (engine.status != BridgeResultStatus.Success) engine.copy(artifacts = emptyList()) else {
+                    reviewedJob?.let { BkxVolumeBackupTrigger.requireAuthorized(request.requestId, it) }
                     synchronized(session) { session.checkpoint(); session.phase = Phase.Publishing }
                     val artifact = engine.artifacts.single()
                     check(artifact.label == "backup_archive" && artifact.metadata["saf_stage_only"] == "true") { "Native engine did not return an explicitly staged archive." }
-                    val published = destinationPort.publish(selection, artifact.path, requireNotNull(artifact.sha256), session::checkpoint) {
-                        synchronized(session) { session.checkpoint(); session.phase = Phase.Committed }
+                    val published = destinationPort.publish(selection, artifact.path, requireNotNull(artifact.sha256), {
+                        session.checkpoint()
+                        BkxVolumeBackupTrigger.requireClaimPresent(request.requestId)
+                    }) {
+                        synchronized(session) {
+                            session.checkpoint()
+                            BkxVolumeBackupTrigger.requireClaimPresent(request.requestId)
+                            session.phase = Phase.Committed
+                        }
                     }
                     engine.copy(summary = "Saved backup published and reopened successfully.", artifacts = published.parts.map { part ->
                         BridgeArtifact(label = "backup_archive", path = part.uri, sha256 = part.sha256, sizeBytes = part.size,

@@ -28,11 +28,13 @@ var savedInputDir = regexp.MustCompile(`^item-[0-9]+-[a-f0-9]{32}$`)
 func storageResolutionError(message string) error { return berror.Validation(message, nil) }
 func legacyUnstableSavedPath(value string) bool {
 	p := filepath.Clean(value)
-	if strings.Contains(p, "/bkx/provider-staging/") || strings.Contains(p, "/bkx-provider-output/") || p == "/mnt/media_rw" || strings.HasPrefix(p, "/mnt/media_rw/") {
+	// Match the reserved directory itself as well as any child. Normalize before matching.
+	bounded := strings.TrimRight(p, "/") + "/"
+	if strings.Contains(bounded, "/bkx/provider-staging/") || strings.Contains(bounded, "/bkx-provider-output/") || strings.Contains(bounded, "/bkx/requests/") || p == "/mnt/media_rw" || strings.HasPrefix(p, "/mnt/media_rw/") {
 		return true
 	}
 	if strings.HasPrefix(p, "/storage/") {
-		root := strings.Split(strings.TrimPrefix(p, "/storage/"), "/")[0]
+		root := strings.ToLower(strings.Split(strings.TrimPrefix(p, "/storage/"), "/")[0])
 		return root != "emulated" && root != "self" && root != "sdcard0" && root != "sdcard"
 	}
 	return false

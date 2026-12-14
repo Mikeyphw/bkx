@@ -56,7 +56,10 @@ class RootAwareGateway internal constructor(
         }
     }
 
-    override suspend fun executeJson(requestJson: String): String {
+    override suspend fun executeJson(requestJson: String): String = executeWithStorageReview(requestJson) { }
+
+    /** Revalidate app-owned grants and the UUID observation after the native mount probe. */
+    internal suspend fun executeWithStorageReview(requestJson: String, review: suspend () -> Unit): String {
         val request = BridgeJson.json.decodeFromString<BridgeRequestEnvelope>(requestJson)
         val id = request.requestId
         require(BINDING !in request.payload && request.operation != PROBE) { "Route preflight fields are reserved for the gateway." }
@@ -70,7 +73,7 @@ class RootAwareGateway internal constructor(
         try {
             val mode = modeProvider()
             val providerStream = com.mikeyphw.bkx.android.core.files.providerDocumentRefs(request.operation, request.payload).isNotEmpty()
-            val safOnly = providerStream || (request.payload["saf_stage_only"] as? JsonPrimitive)?.booleanOrNull == true
+            val safOnly = com.mikeyphw.bkx.android.core.files.SavedStoragePolicy.RESOLUTIONS in request.payload || providerStream || (request.payload["saf_stage_only"] as? JsonPrimitive)?.booleanOrNull == true
             if (session.isCancelled()) return cancelled(id)
             var binding: String? = null
             var route = RootExecutionRoute.Local
@@ -96,6 +99,10 @@ class RootAwareGateway internal constructor(
                     val verified = assessment(privileged, request.operation)
                     if (verified.first || verified.second != binding) return failure(id, "validation", "Storage identity changed or root access could not be verified; preview again.")
                 }
+            }
+            if (safOnly) {
+                if (route != RootExecutionRoute.Local) return denied(id, true)
+                review()
             }
             if (!session.beginExecution(route, id)) return cancelled(id)
             val bound = if (binding == null) request else request.copy(payload = JsonObject(request.payload + (BINDING to JsonPrimitive(binding))))

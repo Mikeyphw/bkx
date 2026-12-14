@@ -689,7 +689,7 @@ private fun BackupOptionsSection(
             if (draft.engine == BackupEngineKind.Bakery) {
             BkxSettingSwitch(
                 title = "Split large backups",
-                summary = if (draft.destination?.providerDestination != null) "SAF archive destinations require an unsplit archive until multipart provider restore is supported." else if (splitSupported) "Create 1 GB parts for constrained filesystems." else "This BKX engine does not support split archives.",
+                summary = if (draft.destination?.providerDestination != null) "SAF archive destinations require an unsplit archive until multipart provider restore is supported." else if (splitSupported) "Use 1 GiB parts manually. Confirmed FAT limits and a portable FUSE sizing policy apply automatically." else "This BKX engine does not support split archives.",
                 checked = draft.split.enabled,
                 enabled = splitSupported && draft.destination?.providerDestination == null,
                 onCheckedChange = { enabled ->
@@ -733,7 +733,7 @@ private fun BackupReviewSection(
             }
             if (preview.bytesTotal != null && destinationFreeBytes != null && draft.destination?.stagedDirectoryPath?.startsWith("rclone://", ignoreCase = true) != true) {
                 val enough = destinationFreeBytes > preview.bytesTotal
-                BkxStatusPill(if (draft.destination?.providerDestination != null) { if (enough) "STAGING SPACE" else "LOW STAGING SPACE" } else if (enough) "SPACE AVAILABLE" else "LOW SPACE", if (enough) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
+                BkxStatusPill(if (draft.destination?.providerDestination != null) { if (enough) "STAGING SPACE" else "LOW STAGING SPACE" } else if (enough) "ESTIMATE FITS" else "LOW ESTIMATED SPACE", if (enough) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
             }
             preview.warnings.forEach { Text(it.message, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         }

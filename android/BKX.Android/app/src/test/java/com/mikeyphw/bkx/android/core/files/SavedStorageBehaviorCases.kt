@@ -1,0 +1,42 @@
+package com.mikeyphw.bkx.android.core.files
+
+object SavedStorageBehaviorCases {
+    private fun entry(path: String, uuid: String?, readOnly: Boolean = false): StorageCatalogEntry {
+        val volume = StorageEndpoint.RemovableVolume(path, uuid)
+        return StorageCatalogEntry("USB", StorageCapabilityDiscovery.local(volume, true, null,
+            LocalStorageObservation(exists = true, directory = true, mounted = true, readOnlyMount = readOnly)))
+    }
+    fun identities() {
+        val old = entry("/storage/usb", "1234-abcd")
+        val stable = SavedStoragePolicy.persistPath("/storage/usb/photos/a b", listOf(old), false)
+        check(stable == "bkx-volume://1234-abcd/photos/a b")
+        val ref = requireNotNull(SavedStoragePolicy.reference(stable, false))
+        check(SavedStoragePolicy.resolveVolume(ref, listOf(entry("/storage/new", "1234-abcd"))).path == "/storage/new/photos/a b")
+        check(runCatching { SavedStoragePolicy.resolveVolume(ref, listOf(entry("/storage/usb", "different"))) }.isFailure)
+        check(runCatching { SavedStoragePolicy.resolveVolume(ref, listOf(old, entry("/storage/other", "1234-abcd"))) }.isFailure)
+        check(runCatching { SavedStoragePolicy.resolveVolume(ref.copy(destination = true), listOf(entry("/storage/usb", "1234-abcd", true))) }.isFailure)
+        check(runCatching { SavedStoragePolicy.persistPath("/storage/usb/a", listOf(entry("/storage/usb", null)), false) }.isFailure)
+        listOf("bkx-volume://abc/../x", "bkx-volume://ABC/x", "bkx-volume://abc/a//b", "bkx-volume://abc/%2e%2e", "CONTENT://docs/document/a").forEach {
+            check(runCatching { SavedStoragePolicy.reference(it, false) }.isFailure) { it }
+        }
+    }
+    fun providerRoutes() {
+        val uri = "content://documents/document/a"
+        val tree = "content://documents/tree/a"
+        check(SavedStoragePolicy.references("backup.create", listOf(uri), tree, null).size == 2)
+        check(SavedStoragePolicy.references("transfer.run", listOf(uri), "/tmp/out", "push").size == 1)
+        check(runCatching { SavedStoragePolicy.references("backup.snapshot", listOf(uri), null, null) }.isFailure)
+        check(runCatching { SavedStoragePolicy.references("transfer.run", listOf(uri), "/tmp/out", "sync") }.isFailure)
+        check(runCatching { SavedStoragePolicy.references("backup.create", listOf(uri), uri, null) }.isFailure)
+        listOf("/storage/usb/path", "/mnt/media_rw/usb/a", "/data/user/0/bkx/cache/bkx/provider-staging/item-a/file", "/data/user/0/bkx/files/bkx-provider-output/export-a").forEach {
+            check(runCatching { SavedStoragePolicy.requirePersistablePath(it) }.isFailure)
+        }
+        check(StoragePickerPolicy.acceptsProvider(FilesystemSelectionTarget.SavedArchiveSource, PickerProviderKind.Document, uri))
+        check(StoragePickerPolicy.acceptsProvider(FilesystemSelectionTarget.SavedArchiveDestination, PickerProviderKind.Tree, tree))
+        check(!StoragePickerPolicy.acceptsProvider(FilesystemSelectionTarget.SavedJobSource, PickerProviderKind.Document, uri))
+    }
+    @JvmStatic fun main(args: Array<String>) {
+        identities(); providerRoutes()
+        println("STG12 saved storage identity behavior: PASS (2 groups)")
+    }
+}

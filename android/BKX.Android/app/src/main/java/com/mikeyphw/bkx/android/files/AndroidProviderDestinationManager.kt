@@ -3,6 +3,8 @@ package com.mikeyphw.bkx.android.files
 import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
+import android.system.Os
+import android.system.OsConstants
 import androidx.core.net.toUri
 import com.mikeyphw.bkx.android.core.files.PersistedUriGrantRecord
 import com.mikeyphw.bkx.android.core.files.ProviderArchivePublisher
@@ -11,6 +13,11 @@ import com.mikeyphw.bkx.android.core.files.ProviderDestinationSelection
 import com.mikeyphw.bkx.android.core.files.ProviderOutputNode
 import com.mikeyphw.bkx.android.core.files.ProviderOutputTransport
 import com.mikeyphw.bkx.android.core.files.ProviderPublicationResult
+import com.mikeyphw.bkx.android.core.files.ProviderRecoveryDisposition
+import com.mikeyphw.bkx.android.core.files.ProviderRecoveryEntry
+import com.mikeyphw.bkx.android.core.files.ProviderRecoveryPhase
+import com.mikeyphw.bkx.android.core.files.ProviderRecoveryStore
+import com.mikeyphw.bkx.android.core.files.reconcileProviderPublication
 import com.mikeyphw.bkx.android.core.files.SafGrantRequest
 import com.mikeyphw.bkx.android.core.files.UriGrantState
 import com.mikeyphw.bkx.android.core.files.UserSelectionKind
@@ -28,8 +35,14 @@ import kotlinx.coroutines.withContext
 class AndroidProviderDestinationManager(context: Context) : ProviderDestinationPort {
     private val app = context.applicationContext ?: context
     private val resolver = app.contentResolver
-    private val stagingRoot = File(app.cacheDir, "bkx/provider-staging")
+    // Output recovery must survive cache eviction; imports keep their existing cache route.
+    private val stagingRoot = File(app.filesDir.canonicalFile, "bkx-provider-output")
     private val access = AndroidSafFileAccessAdapter(app)
+    private val recovery = ProviderRecoveryStore(File(app.filesDir.canonicalFile, "bkx-provider-recovery")) { directory ->
+        val descriptor = Os.open(directory.path, OsConstants.O_RDONLY or OsConstants.O_DIRECTORY or OsConstants.O_CLOEXEC, 0)
+        try { Os.fsync(descriptor) } finally { Os.close(descriptor) }
+    }
+    private val recovering = ConcurrentHashMap.newKeySet<String>()
     private data class Lease(val selection: ProviderDestinationSelection, val claimed: Boolean = false)
     private val leases = ConcurrentHashMap<String, Lease>()
 
@@ -48,6 +61,7 @@ class AndroidProviderDestinationManager(context: Context) : ProviderDestinationP
                 val folder = transport.root()
                 check(folder.directory && folder.canCreate) { "This provider folder does not support document creation." }
                 transport.children(folder) // Actual read/list proof before a destination is accepted.
+                val recoveryWarnings = recoverPublications(uri)
                 check(stagingRoot.isDirectory || stagingRoot.mkdirs()) { "Cannot create private output staging." }
                 val canonical = stagingRoot.canonicalFile
                 val id = "export-" + UUID.randomUUID().toString().replace("-", "")
@@ -55,7 +69,7 @@ class AndroidProviderDestinationManager(context: Context) : ProviderDestinationP
                 check(stage.mkdir()) { "Cannot allocate private output staging." }
                 val selection = try {
                     check(stage.canonicalFile == stage) { "Output staging identity changed." }
-                    ProviderDestinationSelection(uri, folder.name.ifBlank { "Provider folder" }, permission, id, stage.path).also {
+                    ProviderDestinationSelection(uri, folder.name.ifBlank { "Provider folder" }, permission, id, stage.path, recoveryWarnings).also {
                         check(leases.putIfAbsent(id, Lease(it)) == null) { "Output lease collision." }
                     }
                 } catch (error: Throwable) {
@@ -94,16 +108,81 @@ class AndroidProviderDestinationManager(context: Context) : ProviderDestinationP
     private fun remove(selection: ProviderDestinationSelection, claimed: Boolean): Boolean {
         val current = leases[selection.leaseId] ?: return true
         if (current != Lease(selection, claimed)) return false
-        val dir = validDirectory(selection) ?: return false
-        if (!dir.deleteRecursively()) return false
-        return leases.remove(selection.leaseId, current)
+        // This lease has finished. Retire in-memory ownership even when the
+        // durable evidence is unresolved; later recovery may inspect it, but
+        // this operation can never claim or publish the lease again.
+        try {
+            return runCatching {
+                val id = selection.leaseId.removePrefix("export-")
+                val record = recovery.read(id)
+                if (record != null && (record.treeUri != selection.uri || record.record.phase !in setOf(ProviderRecoveryPhase.Committed, ProviderRecoveryPhase.RolledBack))) return false
+                if (!removePrivateStage(id)) return false
+                if (record != null) recovery.acknowledge(id)
+                true
+            }.getOrDefault(false)
+        } finally { leases.remove(selection.leaseId, current) }
     }
 
     override suspend fun publish(selection: ProviderDestinationSelection, archivePath: String, logicalSha256: String, checkpoint: () -> Unit, commit: () -> Unit): ProviderPublicationResult = withContext(Dispatchers.IO) {
         check(leases[selection.leaseId] == Lease(selection, true)) { "Output lease is not owned by this operation." }
         val stage = checkNotNull(validDirectory(selection)) { "Output staging lease was lost." }
         val transport = AndroidTreeTransport(selection.uri)
-        ProviderArchivePublisher(transport).publish(transport.root(), stage, archivePath, logicalSha256, selection.leaseId.removePrefix("export-"), checkpoint, commit)
+        ProviderArchivePublisher(transport).publish(transport.root(), stage, archivePath, logicalSha256, selection.leaseId.removePrefix("export-"), checkpoint, commit) { record ->
+            recovery.write(ProviderRecoveryEntry(selection.uri, record))
+        }
+    }
+
+    // Only app-private, direct regular files are eligible for cleanup. Never
+    // follow a symlink or recurse through an unexpected staging directory.
+    private fun removePrivateStage(id: String): Boolean = runCatching {
+        require(Regex("[0-9a-f]{32}").matches(id))
+        val parent = stagingRoot.canonicalFile
+        val stage = File(parent, "export-$id")
+        check(stage == stage.canonicalFile)
+        if (!stage.exists()) return true
+        check(stage.isDirectory)
+        val children = checkNotNull(stage.listFiles())
+        check(children.size <= 8192 && children.all { it.canonicalFile == it && it.parentFile == stage && it.isFile })
+        children.all { it.delete() } && stage.delete()
+    }.getOrDefault(false)
+
+    override suspend fun recoverInterruptedPublications(): List<String> = withContext(Dispatchers.IO) { recoverPublications(null) }
+
+    private fun recoverPublications(selectedTree: String?): List<String> {
+        val messages = mutableListOf<String>()
+        val pending = runCatching { recovery.pendingIds() }.getOrElse { return listOf("Provider recovery records are unavailable; prior output was not replayed.") }
+        // Recovery is bounded per invocation; leave unprocessed evidence intact.
+        var inspected = 0
+        for (id in pending) {
+            if (leases.containsKey("export-$id") || !recovering.add(id)) continue
+            try {
+                val observed = runCatching { recovery.read(id) }
+                if (observed.isFailure) {
+                    messages += "Provider transaction BKX-$id has unreadable recovery evidence; inspect it before retrying."
+                    continue
+                }
+                val entry = observed.getOrNull() ?: continue
+                if (selectedTree != null && entry.treeUri != selectedTree) continue
+                if (inspected++ >= 16) {
+                    messages += "Additional provider recovery records remain pending."
+                    break
+                }
+                val disposition = if (entry.record.phase == ProviderRecoveryPhase.RolledBack) ProviderRecoveryDisposition.RolledBack else runCatching {
+                    val transport = AndroidTreeTransport(entry.treeUri)
+                    reconcileProviderPublication(transport, transport.root(), entry.record)
+                }.getOrDefault(ProviderRecoveryDisposition.PendingReview)
+                when (disposition) {
+                    ProviderRecoveryDisposition.CommittedVerified, ProviderRecoveryDisposition.RolledBack -> {
+                        if (removePrivateStage(id) && runCatching { recovery.acknowledge(id) }.isSuccess) {
+                            if (disposition == ProviderRecoveryDisposition.CommittedVerified) messages += "Provider output BKX-$id was reopened and verified; the prior operation was not replayed."
+                        } else messages += "Provider transaction BKX-$id is resolved but private cleanup remains pending."
+                    }
+                    ProviderRecoveryDisposition.VerifiedUncommitted -> messages += "Provider output BKX-$id is verified, but its previous commit is unproven; inspect it before retrying."
+                    ProviderRecoveryDisposition.PendingReview -> messages += "Provider transaction BKX-$id is unresolved; incomplete or disconnected output was retained for review."
+                }
+            } finally { recovering.remove(id) }
+        }
+        return messages
     }
 
     private inner class AndroidTreeTransport(private val rawTree: String) : ProviderOutputTransport {

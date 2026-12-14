@@ -28,6 +28,8 @@ enum class FilesystemSelectionTarget(
     RepositoryRemote(true, true, allowRemote = true, destination = true, editor = true, remoteOnly = true),
     RepositoryManagedDrive(true, true, allowRemote = true, destination = true, editor = true, remoteOnly = true),
     SavedJobSource(false, true, editor = true),
+    SavedArchiveSource(false, true, providerKind = PickerProviderKind.Tree, editor = true),
+    SavedArchiveDestination(true, true, allowRemote = true, destination = true, providerKind = PickerProviderKind.Tree, editor = true),
     SavedTransferSource(false, true, allowRemote = true, editor = true),
     SavedTransferSyncSource(true, true, allowRemote = true, editor = true),
     SavedJobDestination(true, true, allowRemote = true, destination = true, editor = true),
@@ -102,7 +104,7 @@ object StoragePickerPolicy {
     }
 
     fun providerKinds(target: FilesystemSelectionTarget): List<PickerProviderKind> =
-        if (target == FilesystemSelectionTarget.BackupSource) listOf(PickerProviderKind.Document, PickerProviderKind.Tree)
+        if (target in setOf(FilesystemSelectionTarget.BackupSource, FilesystemSelectionTarget.SavedArchiveSource)) listOf(PickerProviderKind.Document, PickerProviderKind.Tree)
         else listOfNotNull(target.providerKind)
 
     fun acceptsProvider(target: FilesystemSelectionTarget, kind: PickerProviderKind, uri: String): Boolean =
@@ -127,7 +129,11 @@ object StoragePickerPolicy {
             val reason = assessment.takeIf { it.state == CapabilityState.Unavailable }?.reason
                 ?: if (target.destination && endpoint is StorageEndpoint.RemovableVolume) entry.capabilities[StorageCapability.Write]
                     .takeIf { it.state == CapabilityState.Unavailable }?.reason else null
-            StoragePickerChoice(entry.label, endpoint, path, reason, target.destination)
+            val label = if (target.destination && endpoint is StorageEndpoint.RemovableVolume && reason == null) {
+                val limit = entry.capabilities.maxFileBytes
+                if (limit == null) "${entry.label} · file limit unknown" else "${entry.label} · max $limit bytes/file"
+            } else entry.label
+            StoragePickerChoice(label, endpoint, path, reason, target.destination)
         }.distinctBy { it.endpoint }
 
     fun selectionIssue(target: FilesystemSelectionTarget, path: String, boundary: String?, catalog: List<StorageCatalogEntry>): String? {

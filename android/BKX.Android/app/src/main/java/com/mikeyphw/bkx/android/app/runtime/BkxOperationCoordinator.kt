@@ -195,8 +195,12 @@ class BkxOperationCoordinator(
         val interrupted = before.activeOperations.values
             .filter { operation -> operation.status in ACTIVE_STATUSES && !executions.containsKey(operation.requestId) }
         if (interrupted.isEmpty()) return before
+        val providerRecovery = runCatching { providerDestinationPort?.recoverInterruptedPublications().orEmpty() }
+            .getOrElse { listOf("Provider recovery evidence is unavailable; no transaction was replayed.") }
+        val recoveryDetail = providerRecovery.take(3).joinToString(" ")
         val failure = OperationFailureMapper.interrupted(
-            "BKX was interrupted before a final result was committed. Partial temporary artifacts were not promoted as successful output.",
+            "BKX was interrupted before a final result was committed. Partial temporary artifacts were not promoted as successful output." +
+                if (recoveryDetail.isEmpty()) "" else " $recoveryDetail" + if (providerRecovery.size > 3) " Additional provider records remain pending." else "",
         )
         val recovered = mutateState { state ->
             var next = state
@@ -356,8 +360,8 @@ class BkxOperationCoordinator(
         val released = port.release(selection)
         slot.outputReleased.set(released)
         return if (released) result else result.copy(
-            summary = result.summary + " Private output staging could not be removed.",
-            errors = result.errors + BridgeError("saf_staging_cleanup_failed", "Private output staging could not be removed.", "Inspect BKX temporary storage before another backup."),
+            summary = result.summary + " Private output staging was retained for recovery or cleanup review.",
+            errors = result.errors + BridgeError("saf_staging_cleanup_failed", "Private output staging was retained for recovery or cleanup review.", "Inspect the provider recovery warning and BKX temporary storage before another backup."),
         )
     }
 

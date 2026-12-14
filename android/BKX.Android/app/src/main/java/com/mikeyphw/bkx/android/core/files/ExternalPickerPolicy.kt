@@ -31,7 +31,7 @@ object ExternalPickerPolicy {
 
     fun actions(target: FilesystemSelectionTarget): List<ExternalPickerAction> =
         ExternalPickerAction.entries.filter { action ->
-            action.kind in StoragePickerPolicy.providerKinds(target) && (!target.destination || action == ExternalPickerAction.OpenTree)
+            action.kind in StoragePickerPolicy.providerKinds(target) && (!target.destination || action == ExternalPickerAction.OpenTree) && (!target.editor || !action.transientOnly)
         }
 
     /** One route per package and action. Prefer OPEN_DOCUMENT, but preserve an explicit transient alternative. */

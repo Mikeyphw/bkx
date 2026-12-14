@@ -108,7 +108,7 @@ enum class StorageRoute { Native, Root, Saf, Rclone, Skybind }
 enum class RemovableKind { Usb, Sd, Unknown }
 
 enum class StorageCapability {
-    Read, List, Metadata, Write, Seek, Rename, Delete, FreeSpace, PreserveMetadata, AtomicPublication,
+    Read, List, Metadata, Write, Seek, Rename, Delete, FreeSpace, PreserveMetadata, AtomicPublication, FileSizeLimit,
 }
 
 /** Positive observations are scoped to their endpoint and instant, not a durable grant. */
@@ -123,9 +123,12 @@ class StorageCapabilityReport(
     val endpoint: StorageEndpoint,
     observations: Map<StorageCapability, CapabilityAssessment> = emptyMap(),
     val freeBytes: Long? = null,
+    val maxFileBytes: Long? = null,
+    val filesystemType: String? = null,
 ) {
     private val assessments = observations.toMap()
     init {
+        require(maxFileBytes == null || (maxFileBytes > 0 && get(StorageCapability.FileSizeLimit).state == CapabilityState.Available))
         require(freeBytes == null || freeBytes >= 0)
         require(freeBytes == null || get(StorageCapability.FreeSpace).state == CapabilityState.Available)
     }
@@ -149,6 +152,9 @@ data class LocalStorageObservation(
     val freeBytes: Long? = null,
     val mounted: Boolean? = null,
     val readOnlyMount: Boolean = false,
+    val maxFileBytes: Long? = null,
+    val filesystemType: String? = null,
+    val posixMetadataUnavailable: Boolean = false,
 ) {
     init { require(freeBytes == null || freeBytes >= 0) }
 }
@@ -194,7 +200,9 @@ object StorageCapabilityDiscovery {
         }
         if (writeBlock != null) writeOperations.forEach { values[it] = unavailable(writeBlock) }
         observation.freeBytes?.let { values[StorageCapability.FreeSpace] = available("Filesystem capacity was observed.") }
-        return StorageCapabilityReport(endpoint, values, observation.freeBytes)
+        observation.maxFileBytes?.let { values[StorageCapability.FileSizeLimit] = available("A filesystem file-size ceiling was observed; quotas and write permissions still apply.") }
+        if (observation.posixMetadataUnavailable) values[StorageCapability.PreserveMetadata] = unavailable("Independent POSIX permissions are not supported by this filesystem.")
+        return StorageCapabilityReport(endpoint, values, observation.freeBytes, observation.maxFileBytes, observation.filesystemType)
     }
 
     fun saf(

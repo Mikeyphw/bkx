@@ -53,9 +53,28 @@ object PrivilegedMountBehaviorCases {
         check(StoragePickerPolicy.selectionIssue(FilesystemSelectionTarget.BackupDestination, "$ROOT/folder", null, listOf(writable)) == null)
     }
 
+    fun filesystemLimitTruthfulness() {
+        val fat = catalog(row.copy(filesystem = "vfat", freeBytes = 8_000_000_000L)).single()
+        check(fat.capabilities.maxFileBytes == 4_294_967_295L)
+        check(fat.capabilities[StorageCapability.FileSizeLimit].state == CapabilityState.Available)
+        check(fat.capabilities[StorageCapability.PreserveMetadata].state == CapabilityState.Unavailable)
+        check(fat.capabilities.freeBytes == 8_000_000_000L)
+        val exfat = catalog(row.copy(filesystem = "exfat")).single()
+        check(exfat.capabilities.maxFileBytes == null)
+        check(exfat.capabilities[StorageCapability.PreserveMetadata].state == CapabilityState.Unavailable)
+        val fuse = catalog(row.copy(filesystem = "fuseblk")).single()
+        check(fuse.capabilities[StorageCapability.FileSizeLimit].state == CapabilityState.Unknown)
+        check(StoragePickerPolicy.catalogChoices(FilesystemSelectionTarget.BackupDestination,listOf(fat),null).single().label.contains("4294967295"))
+        check(StoragePickerPolicy.catalogChoices(FilesystemSelectionTarget.BackupDestination,listOf(fuse),null).single().label.contains("file limit unknown"))
+        val disconnected = RemovableVolumePolicy.reconcileCatalog(listOf(fat),emptyList()).single()
+        check(disconnected.capabilities.maxFileBytes == null && disconnected.capabilities.freeBytes == null)
+    }
+
     @JvmStatic fun main(args: Array<String>) {
         RemovableVolumeBehaviorCases.main(args)
         discoveryScopeAndRootGate(); mountIdentityAndStaleSelection(); readOnlyDestinationGate()
         println("STG08 privileged mount policy and picker: 3 groups PASS")
+        filesystemLimitTruthfulness()
+        println("STG10 filesystem limit truthfulness: 1 group PASS")
     }
 }

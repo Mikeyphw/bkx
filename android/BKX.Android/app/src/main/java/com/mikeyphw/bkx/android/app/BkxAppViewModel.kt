@@ -1446,6 +1446,26 @@ class BkxAppViewModel(
             reject("The returned file or folder selection does not match this operation.")
             return
         }
+        if (target == FilesystemSelectionTarget.SavedArchiveDestination) {
+            val port = providerDestinationPort ?: run { reject("Provider publication is unavailable."); return }
+            val owner = browser.editorKey ?: return
+            val required = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+            if (flags != null && flags and required != required) { reject("Choose a folder with persistent read and write access."); return }
+            _state.update { it.copy(providerImportInProgress = true) }
+            viewModelScope.launch {
+                try {
+                    val selection = port.select(uris.single(), flags != null)
+                    check(port.discard(selection)) { "Could not release the temporary output lease." }
+                    if (_state.value.filesystemBrowser.requestId == requestId) {
+                        _state.update { it.copy(filesystemBrowser = FilesystemBrowserUiState(), editorStorageSelection = EditorStorageSelection(owner, target, selection.uri)) }
+                        filesystemListingSequence.incrementAndGet()
+                    }
+                } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                catch (error: Exception) { reject(error.message ?: "Could not retain provider output permission.") }
+                finally { _state.update { it.copy(providerImportInProgress = false) } }
+            }
+            return
+        }
         if (target == FilesystemSelectionTarget.BackupArchiveDestination) {
             if (_state.value.backupPlanning.draft.engine != BackupEngineKind.Bakery || providerDestinationPort == null) {
                 reject("Provider destinations are available only for Bakery archive backups.")
@@ -1480,6 +1500,13 @@ class BkxAppViewModel(
         // Persist immediately, while the picker grant is valid. No write permissions are acquired.
         val prepared = runCatching { uris.map { port.prepareReadSelection(ProviderReadSelection(it, selectionKind, persistable)) } }
         if (prepared.isFailure) { reject("Could not retain provider read access: ${prepared.exceptionOrNull()?.message.orEmpty()}"); return }
+        if (target == FilesystemSelectionTarget.SavedArchiveSource) {
+            val owner = browser.editorKey ?: return
+            if (!port.hasPersistedReadGrant(uris.single())) { reject("Saved jobs require a persistent read grant. Select a persistable document or folder."); return }
+            _state.update { it.copy(filesystemBrowser = FilesystemBrowserUiState(), editorStorageSelection = EditorStorageSelection(owner, target, uris.single())) }
+            filesystemListingSequence.incrementAndGet()
+            return
+        }
         _state.update { it.copy(filesystemBrowser = FilesystemBrowserUiState()) }
         filesystemListingSequence.incrementAndGet()
         when (target) {
@@ -1745,11 +1772,21 @@ class BkxAppViewModel(
                 onEvent(BkxHomeEvent.UpdateTransferDraft(draft.copy(destination = TransferEndpoint("path-${path.hashCode()}", filesystemDisplayName(path), path, isRemote = remote))))
             }
             FilesystemSelectionTarget.RepositoryLocal, FilesystemSelectionTarget.RepositoryRemote,
-            FilesystemSelectionTarget.RepositoryManagedDrive, FilesystemSelectionTarget.SavedJobSource,
+            FilesystemSelectionTarget.RepositoryManagedDrive, FilesystemSelectionTarget.SavedJobSource, FilesystemSelectionTarget.SavedArchiveSource,
             FilesystemSelectionTarget.SavedTransferSource, FilesystemSelectionTarget.SavedTransferSyncSource,
-            FilesystemSelectionTarget.SavedJobDestination, FilesystemSelectionTarget.SavedLocalDestination -> {
+            FilesystemSelectionTarget.SavedJobDestination, FilesystemSelectionTarget.SavedLocalDestination,
+            FilesystemSelectionTarget.SavedArchiveDestination -> {
                 val key = browser.editorKey ?: return
-                val value = if (target == FilesystemSelectionTarget.RepositoryManagedDrive) path.removePrefix("${GoogleDriveRcloneConfig.rootUri}/") else path
+                val value = try {
+                    when {
+                        target == FilesystemSelectionTarget.RepositoryManagedDrive -> path.removePrefix("${GoogleDriveRcloneConfig.rootUri}/")
+                        target.name.startsWith("Saved") -> com.mikeyphw.bkx.android.core.files.SavedStoragePolicy.persistPath(path, browser.storageCatalog, target.destination)
+                        else -> path
+                    }
+                } catch (error: Exception) {
+                    onEvent(BkxHomeEvent.FilesystemPickerError(browser.requestId, error.message ?: "Storage cannot be saved."))
+                    return
+                }
                 _state.update { it.copy(editorStorageSelection = EditorStorageSelection(key, target, value)) }
             }
         }
@@ -1909,7 +1946,9 @@ class BkxAppViewModel(
             check(draft.engine == BackupEngineKind.Bakery)
             onEvent(BkxHomeEvent.UpdateBackupDraft(draft.copy(destination = BackupDestinationSelection(selection.leaseId, selection.label, selection.stagingDirectory, selection), split = com.mikeyphw.bkx.android.core.backup.BackupSplitPolicy())))
             accepted = true
-            _state.update { it.copy(providerImportInProgress = false, providerImportMessage = "Provider destination selected. The backup will be reopened and verified before success.") }
+            val recovery = selection.recoveryWarnings.take(3).joinToString(" ")
+            val detail = if (recovery.isEmpty()) "" else " $recovery" + if (selection.recoveryWarnings.size > 3) " Additional provider records remain pending." else ""
+            _state.update { it.copy(providerImportInProgress = false, providerImportMessage = "Provider destination selected. The backup will be reopened and verified before success.$detail") }
         } finally {
             if (!accepted) withContext(NonCancellable + Dispatchers.IO) { check(port.discard(selection)) { "Could not release unused output staging." } }
         }

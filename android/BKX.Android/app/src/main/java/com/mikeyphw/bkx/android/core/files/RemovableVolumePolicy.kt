@@ -22,7 +22,7 @@ data class DiscoveredRemovableMount(
 )
 
 /** A current observation from the authenticated root engine, not a persistent UUID. */
-data class PrivilegedMountObservation(val path: String, val identity: String, val access: String, val filesystem: String)
+data class PrivilegedMountObservation(val path: String, val identity: String, val access: String, val filesystem: String, val freeBytes: Long? = null, val maxFileBytes: Long? = null)
 
 object RemovableVolumePolicy {
     const val PRIVILEGED_ROOT = "/mnt/media_rw"
@@ -56,9 +56,10 @@ object RemovableVolumePolicy {
         }.sortedBy { it.path }.map { row ->
             val endpoint = StorageEndpoint.RemovableVolume(row.path, null, privileged = true, mountIdentity = row.identity)
             val readOnly = row.access == "ro"
+            val limit = if (row.filesystem == "vfat") 4_294_967_295L else row.maxFileBytes?.takeIf { it > 0 }
             StorageCatalogEntry("Privileged mounted storage · ${row.path.substringAfterLast('/')} · ${if (readOnly) "read-only" else "mounted"}",
                 StorageCapabilityDiscovery.local(endpoint, true, AndroidPathPolicy.restrictedWriteReason(row.path),
-                    LocalStorageObservation(exists = true, directory = true, mounted = true, readOnlyMount = readOnly)))
+                    LocalStorageObservation(exists = true, directory = true, mounted = true, readOnlyMount = readOnly, freeBytes = row.freeBytes?.takeIf { it >= 0 }, maxFileBytes = limit, filesystemType = row.filesystem, posixMetadataUnavailable = row.filesystem in setOf("vfat", "exfat"))))
         }
     }
 

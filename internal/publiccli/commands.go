@@ -14,6 +14,7 @@ import (
 	"bkx/internal/models"
 	"bkx/internal/tools"
 	"bkx/internal/transferops"
+	"bkx/internal/validation"
 )
 
 type commandHandler func(*appContext, []string) int
@@ -24,6 +25,7 @@ var commandHandlers = map[string]commandHandler{
 	"archive info":        archiveInfo,
 	"archive list":        archiveList,
 	"archive verify":      archiveVerify,
+	"archive recover":     archiveRecover,
 	"backup create":       backupCreate,
 	"backup plan":         backupPlanCommand,
 	"repository add":      repositoryAdd,
@@ -638,6 +640,34 @@ func archiveVerify(c *appContext, args []string) int {
 		return commandErr(c, err)
 	}
 	return renderResult(c, result, "archive_verify")
+}
+
+// Recovery never replays writes; only an independently verified commit marker
+// can be retired. Dry-run leaves even that marker intact.
+func archiveRecover(c *appContext, args []string) int {
+	a, ok := parseFor(c, "archive recover", args, map[string]optionSpec{})
+	if !ok {
+		return berror.ExitOK
+	}
+	if err := requirePositionals(a.Positionals, 1, 1, "ARCHIVE"); err != nil {
+		return cliUsageError(c, err)
+	}
+	base, err := validation.RequireSafeLocalReadPath(a.Positionals[0])
+	if err != nil {
+		return commandErr(c, err)
+	}
+	if c.globals.DryRun {
+		err = archiveio.InspectArchivePublication(base)
+	} else {
+		base, err = validation.RequireSafeLocalWriteDestination(base)
+		if err == nil {
+			err = archiveio.ReconcileArchivePublication(base)
+		}
+	}
+	if err != nil {
+		return commandErr(c, err)
+	}
+	return renderResult(c, map[string]any{"success": true, "archive": base, "dry_run": c.globals.DryRun, "commit_verified": true, "journal_retired": !c.globals.DryRun}, "archive_recover")
 }
 
 func transferOptions() map[string]optionSpec {

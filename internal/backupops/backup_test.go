@@ -284,6 +284,9 @@ func TestCreateSplitPublishesAllPartsAndLogicalArchiveVerifies(t *testing.T) {
 	if len(parts) == 0 {
 		t.Fatal("expected split sidecars")
 	}
+	if _, err := os.Stat(base + ".bkx-parts.json"); err != nil {
+		t.Fatalf("missing integrity manifest: %v", err)
+	}
 	if result.Checksums[filepath.Base(base)] == "" || result.Checksums["archive"] == "" {
 		t.Fatalf("logical checksums missing: %v", result.Checksums)
 	}
@@ -302,5 +305,89 @@ func TestBR23BackupPlanRejectsProtectedLocalDestination(t *testing.T) {
 	_, err := PlanBackup(backupSpec(src, &dest))
 	if err == nil {
 		t.Fatal("protected Android/data destination accepted")
+	}
+}
+
+func TestSTG10AutomaticDestinationSplitPublishesManifest(t *testing.T) {
+	src := fixture(t)
+	dest := filepath.Join(t.TempDir(), "out")
+	name := "auto-limit"
+	limit := validation.MinSplitSizeBytes
+	data := make([]byte, int(limit*2+1234))
+	_, _ = rand.New(rand.NewSource(55)).Read(data)
+	if err := os.WriteFile(filepath.Join(src, "large"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	spec := backupSpec(src, &dest)
+	spec.ArchiveName = &name
+	probe := func(string) (validation.FilesystemObservation, error) {
+		return validation.FilesystemObservation{Type: "fat", MaxFileBytes: &limit, FreeBytes: 1 << 40}, nil
+	}
+	result, err := createWithDestinationFilesystem(spec, false, Options{}, probe)
+	if err != nil || !result.Success {
+		t.Fatalf("%+v %v", result, err)
+	}
+	base := result.ArchivePaths[0]
+	paths, err := filepath.Glob(base + ".part*")
+	if err != nil || len(paths) < 1 {
+		t.Fatal(paths, err)
+	}
+	for _, p := range append(paths, base) {
+		st, e := os.Stat(p)
+		if e != nil || st.Size() > limit {
+			t.Fatal(p, e)
+		}
+	}
+	if _, err = os.Stat(base + ".bkx-parts.json"); err != nil {
+		t.Fatal(err)
+	}
+	v, e := archiveio.Verify(base, []string{"sha256"})
+	if e != nil || !v.Success {
+		t.Fatal(v, e)
+	}
+	if e = os.Remove(paths[len(paths)-1]); e != nil {
+		t.Fatal(e)
+	}
+	v, e = archiveio.Verify(base, []string{"sha256"})
+	if e == nil && v.Success {
+		t.Fatal("missing part accepted")
+	}
+}
+
+func TestBackupDestinationReplacementDuringArchiveFailsWithoutPublication(t *testing.T) {
+	src := fixture(t)
+	dest := filepath.Join(t.TempDir(), "volume")
+	if err := os.Mkdir(dest, 0700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := runstore.New(filepath.Join(t.TempDir(), "runs.jsonl"), 20, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	swapped := false
+	result, err := Create(backupSpec(src, &dest), true, Options{RunStore: store, RunID: "stg11-remount", Progress: func(p ProgressEvent) {
+		if p.Stage == "archiving" && p.Files > 0 && !swapped {
+			swapped = true
+			if e := os.Rename(dest, dest+"-old"); e != nil {
+				t.Fatal(e)
+			}
+			if e := os.Mkdir(dest, 0700); e != nil {
+				t.Fatal(e)
+			}
+			if e := os.WriteFile(filepath.Join(dest, "sentinel"), []byte("replacement"), 0600); e != nil {
+				t.Fatal(e)
+			}
+		}
+	}})
+	if err == nil || result.Success {
+		t.Fatalf("backup incorrectly succeeded: %+v %v", result, err)
+	}
+	rows, e := os.ReadDir(dest)
+	if e != nil || len(rows) != 1 || rows[0].Name() != "sentinel" {
+		t.Fatalf("replacement mutated: %v %v", rows, e)
+	}
+	r, e := store.Get("stg11-remount")
+	if e != nil || r == nil || r.Status != "failed" {
+		t.Fatalf("incorrect run disposition: %+v %v", r, e)
 	}
 }

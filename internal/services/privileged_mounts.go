@@ -15,6 +15,7 @@ import (
 
 	"bkx/internal/berror"
 	"bkx/internal/fsutil"
+	"bkx/internal/validation"
 )
 
 const privilegedMediaRoot = "/mnt/media_rw"
@@ -396,7 +397,25 @@ func (d *Dispatcher) privilegedMounts(ctx OperationContext, p map[string]any) (R
 		if m.readOnly {
 			state = "ro"
 		}
-		arts = append(arts, Artifact{Label: "privileged_removable_mount", Path: m.path, Metadata: map[string]string{"identity": mountIdentity(namespace, m), "access": state, "filesystem": m.filesystem}})
+		metadata := map[string]string{"identity": mountIdentity(namespace, m), "access": state, "filesystem": m.filesystem, "max_file_bytes_state": "unknown", "preserve_posix_metadata": "unknown"}
+		f, e := openMediaPath(m.path, m, true)
+		if e != nil {
+			continue
+		}
+		fs, e := validation.ObserveFilesystemFD(int(f.Fd()))
+		f.Close()
+		if e == nil {
+			for k, v := range fs.Metadata() {
+				metadata[k] = v
+			}
+			if fs.ReadOnly {
+				metadata["access"] = "ro"
+			}
+		}
+		if verifyMediaPath(m.path, m) != nil {
+			continue
+		}
+		arts = append(arts, Artifact{Label: "privileged_removable_mount", Path: m.path, Metadata: metadata})
 	}
 	return success(fmt.Sprintf("Discovered %d privileged removable mounts.", len(arts)), nil, arts), nil
 }

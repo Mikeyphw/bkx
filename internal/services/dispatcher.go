@@ -76,13 +76,14 @@ type Progress struct {
 	BytesTotal *int64   `json:"bytes_total,omitempty"`
 }
 type OperationContext struct {
-	ProviderSources map[string]*providerstream.Source
-	RequestID       string
-	JobID           string
-	Owner           string
-	Cancelled       func() bool
-	Progress        func(Progress)
-	route           *routeRequirements
+	ProviderSources    map[string]*providerstream.Source
+	RequestID          string
+	JobID              string
+	Owner              string
+	Cancelled          func() bool
+	Progress           func(Progress)
+	route              *routeRequirements
+	savedStorageOutput bool
 }
 type StorageLocation struct {
 	Label string
@@ -128,6 +129,9 @@ func (d *Dispatcher) Dispatch(ctx OperationContext, operation string, raw json.R
 		return Result{}, err
 	}
 	operation = strings.TrimSpace(operation)
+	if _, present := p[savedStorageResolutionField]; present && (ctx.Owner != "android" || (operation != "jobs.run" && operation != "jobs.plan")) {
+		return Result{}, storageResolutionError("Saved storage resolution is reserved for app-owned saved jobs")
+	}
 	if operation == routePreflightOperation {
 		return d.storageRoutePreflight(ctx, p)
 	}
@@ -373,6 +377,20 @@ func (d *Dispatcher) backupPlan(ctx OperationContext, p map[string]any) (Result,
 	plan.Command = "backup.plan"
 	if stageOnly {
 		plan.Command = "backup.plan.saf-stage"
+		plan.Warnings = append(plan.Warnings, "Provider maximum file size and available capacity are unknown; publication must be verified.")
+		for _, stagePath := range []string{*spec.Destination, os.TempDir()} {
+			fs, e := validation.ObserveFilesystem(stagePath)
+			if e != nil {
+				return Result{}, e
+			}
+			split, _, e := fs.ResolveArchiveSplit(nil)
+			if e != nil {
+				return Result{}, e
+			}
+			if split != nil {
+				return Result{}, berror.Validation("SAF publication requires an unsplit staging filesystem", nil)
+			}
+		}
 		if plan.TotalBytes > 8*1024*1024*1024 {
 			return Result{}, berror.Validation("SAF staging exceeds the 8 GiB source limit", nil)
 		}
@@ -409,6 +427,20 @@ func (d *Dispatcher) backupCreate(ctx OperationContext, p map[string]any) (Resul
 	plan.Command = "backup.plan"
 	if stageOnly {
 		plan.Command = "backup.plan.saf-stage"
+		plan.Warnings = append(plan.Warnings, "Provider maximum file size and available capacity are unknown; publication must be verified.")
+		for _, stagePath := range []string{*spec.Destination, os.TempDir()} {
+			fs, e := validation.ObserveFilesystem(stagePath)
+			if e != nil {
+				return Result{}, e
+			}
+			split, _, e := fs.ResolveArchiveSplit(nil)
+			if e != nil {
+				return Result{}, e
+			}
+			if split != nil {
+				return Result{}, berror.Validation("SAF publication requires an unsplit staging filesystem", nil)
+			}
+		}
 		if plan.TotalBytes > 8*1024*1024*1024 {
 			return Result{}, berror.Validation("SAF staging exceeds the 8 GiB source limit", nil)
 		}
@@ -449,6 +481,11 @@ func (d *Dispatcher) backupCreate(ctx OperationContext, p map[string]any) (Resul
 	}
 	arts := []Artifact{}
 	for _, path := range r.ArchivePaths {
+		if stageOnly {
+			if _, e := os.Lstat(path + ".bkx-parts.json"); e == nil || !os.IsNotExist(e) {
+				return Result{}, berror.Validation("SAF publication cannot consume a multipart archive", nil)
+			}
+		}
 		digest := r.Checksums[filepath.Base(path)]
 		if digest == "" {
 			digest = r.Checksums["archive"]
@@ -1065,7 +1102,7 @@ func (d *Dispatcher) restoreExtract(ctx OperationContext, p map[string]any) (Res
 	if err := checkCancelled(ctx, "restore verification"); err != nil {
 		return Result{}, err
 	}
-	r, err := archiveio.ExtractRestore(spec, func(phase string, files int, bytes int64) {
+	r, err := archiveio.ExtractRestoreWithCancellation(spec, func(phase string, files int, bytes int64) {
 		var f *float64
 		if total > 0 {
 			v := float64(files) / float64(total)
@@ -1079,11 +1116,11 @@ func (d *Dispatcher) restoreExtract(ctx OperationContext, p map[string]any) (Res
 		filesDone := int64(files)
 		filesTotal := int64(total)
 		emitDetailed(ctx, phase, fmt.Sprintf("%s: %d of %d files (%d bytes).", title(phase), files, total, bytes), f, &filesDone, &filesTotal, int64Ptr(bytes), int64Ptr(preview.TotalSize))
-	})
+	}, ctx.Cancelled)
 	if err != nil {
-		return Result{}, err
-	}
-	if err := checkCancelled(ctx, "restore publication"); err != nil {
+		if errors.Is(err, archiveio.ErrPublicationCancelled) && !errors.Is(err, archiveio.ErrPublicationPending) {
+			return Result{}, ErrCancelled
+		}
 		return Result{}, err
 	}
 	emit(ctx, "publishing", "Restore files published safely.", floatPtr(.95))
@@ -1387,6 +1424,7 @@ func (d *Dispatcher) filesystemStat(ctx OperationContext, p map[string]any) (Res
 		return Result{}, err
 	}
 	var e fsutil.Entry
+	metadata := map[string]string{"max_file_bytes_state": "unknown", "preserve_posix_metadata": "unknown"}
 	identity := optionalString(p[privilegedMountBinding])
 	write, err := boolDefault(p, "privileged_mount_write", false)
 	if err != nil {
@@ -1405,6 +1443,9 @@ func (d *Dispatcher) filesystemStat(ctx OperationContext, p map[string]any) (Res
 			return Result{}, openErr
 		}
 		defer f.Close()
+		if fs, probeErr := validation.ObserveFilesystemFD(int(f.Fd())); probeErr == nil {
+			metadata = fs.Metadata()
+		}
 		e, err = descriptorEntry(f, location)
 		if err != nil {
 			return Result{}, err
@@ -1425,12 +1466,15 @@ func (d *Dispatcher) filesystemStat(ctx OperationContext, p map[string]any) (Res
 		}
 	} else {
 		e, err = fsutil.Stat(location)
+		if fs, probeErr := validation.ObserveFilesystem(location); probeErr == nil {
+			metadata = fs.Metadata()
+		}
 	}
 	if err != nil {
 		return Result{}, err
 	}
 	sz, mt := e.SizeBytes, e.ModifiedAtEpochMillis
-	return success(fmt.Sprintf("%s: %s, %d bytes, mode %04o, uid %d, gid %d.", e.Path, e.Kind, e.SizeBytes, e.Mode, e.UID, e.GID), nil, []Artifact{{Label: e.Kind, Path: e.Path, SizeBytes: &sz, ModifiedAtEpochMillis: &mt}}), nil
+	return success(fmt.Sprintf("%s: %s, %d bytes, mode %04o, uid %d, gid %d.", e.Path, e.Kind, e.SizeBytes, e.Mode, e.UID, e.GID), nil, []Artifact{{Label: e.Kind, Path: e.Path, SizeBytes: &sz, ModifiedAtEpochMillis: &mt, Metadata: metadata}}), nil
 }
 
 func (d *Dispatcher) storage(_ map[string]any) (Result, error) {
@@ -2024,6 +2068,15 @@ func storageMetadata(path string) map[string]string {
 		metadata["unavailable_reason"] = policy.RestrictedReason
 	}
 	metadata["effective_uid"] = strconv.Itoa(os.Geteuid())
+	metadata["max_file_bytes_state"] = "unknown"
+	metadata["preserve_posix_metadata"] = "unknown"
+	if policy.RestrictedReason == "" {
+		if fs, e := validation.ObserveFilesystem(path); e == nil {
+			for k, v := range fs.Metadata() {
+				metadata[k] = v
+			}
+		}
+	}
 	return metadata
 }
 

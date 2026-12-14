@@ -365,6 +365,7 @@ Commands:
   create
   info
   list
+  recover
   verify
 `,
 	"backup": `Usage: bkx backup COMMAND [ARGS]...
@@ -501,6 +502,7 @@ var LeafHelp = map[string]string{
 	"archive info":        "Usage: bkx archive info ARCHIVE\n",
 	"archive browse":      "Usage: bkx archive browse [OPTIONS] ARCHIVE\n",
 	"archive verify":      "Usage: bkx archive verify ARCHIVE\n",
+	"archive recover":     "Usage: bkx [--dry-run] archive recover ARCHIVE\nVerify an interrupted committed archive; retire its journal only with exact evidence.\n",
 	"restore extract":     "Usage: bkx restore extract [OPTIONS] ARCHIVE\n",
 	"restore pick":        "Usage: bkx restore pick [OPTIONS] ARCHIVE PATHS...\n",
 	"job create":          "Usage: bkx job create [OPTIONS] JOB_ID\n",

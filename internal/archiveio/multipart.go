@@ -7,8 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"time"
 )
 
@@ -30,6 +33,43 @@ type MultipartManifest struct {
 	Parts         []MultipartManifestPart `json:"parts"`
 }
 
+// Refuse stale or unrelated sidecars even when a new archive would be
+// unsplit. Otherwise legacy contiguous-part discovery can read old bytes.
+func RequireArchiveOutputSetAbsent(base string) error {
+	entries, err := os.ReadDir(filepath.Dir(base))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	name := filepath.Base(base)
+	for _, entry := range entries {
+		if ArchiveOutputMemberName(name, entry.Name()) {
+			return fmt.Errorf("archive output set already exists: %s", entry.Name())
+		}
+	}
+
+	return nil
+}
+
+// ArchiveOutputMemberName covers the logical base and reserved numeric sidecars.
+func ArchiveOutputMemberName(base, name string) bool {
+	if name == base || name == base+".bkx-parts.json" || name == base+publicationJournalSuffix {
+		return true
+	}
+	suffix, ok := strings.CutPrefix(name, base+".part")
+	if !ok || len(suffix) < 3 {
+		return false
+	}
+	for _, r := range suffix {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func multipartManifestPath(base string) string { return base + ".bkx-parts.json" }
 
 // BKX split archives keep the logical archive at base and append additional
@@ -45,6 +85,14 @@ func multipartPartName(base string, index int) string {
 }
 
 func multipartPartPaths(base string) ([]string, error) {
+	if err := requireNoPublicationJournal(base); err != nil {
+		if !errors.Is(err, ErrPublicationPending) {
+			return nil, err
+		}
+		if e := InspectArchivePublication(base); e != nil {
+			return nil, fmt.Errorf("%w: %v", err, e)
+		}
+	}
 	if manifest, err := readMultipartManifest(base); err == nil {
 		return manifestPartPaths(base, manifest)
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -72,12 +120,25 @@ func multipartPartPaths(base string) ([]string, error) {
 
 func readMultipartManifest(base string) (MultipartManifest, error) {
 	path := multipartManifestPath(base)
-	b, err := os.ReadFile(path)
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return MultipartManifest{}, os.ErrNotExist
 		}
 		return MultipartManifest{}, err
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	st, e := f.Stat()
+	if e != nil || !st.Mode().IsRegular() {
+		return MultipartManifest{}, fmt.Errorf("invalid archive part manifest file")
+	}
+	b, err := io.ReadAll(io.LimitReader(f, 32*1024*1024+1))
+	if err != nil {
+		return MultipartManifest{}, err
+	}
+	if len(b) > 32*1024*1024 {
+		return MultipartManifest{}, fmt.Errorf("archive part manifest too large")
 	}
 	var manifest MultipartManifest
 	if err := json.Unmarshal(b, &manifest); err != nil {
@@ -93,14 +154,14 @@ func manifestPartPaths(base string, manifest MultipartManifest) ([]string, error
 	if manifest.ArchiveBase != filepath.Base(base) {
 		return nil, fmt.Errorf("archive part manifest belongs to %s, not %s", manifest.ArchiveBase, filepath.Base(base))
 	}
-	if manifest.PartCount < 1 || manifest.PartCount != len(manifest.Parts) {
+	if manifest.PartCount < 1 || manifest.PartCount > maxArchiveEntries || manifest.PartCount != len(manifest.Parts) {
 		return nil, fmt.Errorf("archive part manifest part count mismatch")
 	}
 	parts := make([]string, 0, len(manifest.Parts))
 	dir := filepath.Dir(base)
 	var total int64
 	for expected, part := range manifest.Parts {
-		if part.Index != expected+1 || part.Name == "" || filepath.Base(part.Name) != part.Name {
+		if part.Index != expected+1 || part.Name != filepath.Base(multipartPartName(base, expected+1)) || part.Size < 0 {
 			return nil, fmt.Errorf("archive part manifest contains invalid part %d", expected+1)
 		}
 		path := filepath.Join(dir, part.Name)
@@ -123,6 +184,9 @@ func manifestPartPaths(base string, manifest MultipartManifest) ([]string, error
 		}
 		if sum != part.SHA256 {
 			return nil, fmt.Errorf("archive part manifest checksum mismatch for %s", path)
+		}
+		if st.Size() < 0 || st.Size() > math.MaxInt64-total {
+			return nil, fmt.Errorf("archive part size overflow")
 		}
 		total += st.Size()
 		parts = append(parts, path)
@@ -329,6 +393,9 @@ func (s *splitStagingWriter) Write(p []byte) (int, error) {
 }
 
 func (s *splitStagingWriter) openNext() error {
+	if s.index >= maxArchiveEntries {
+		return fmt.Errorf("too many archive split parts")
+	}
 	s.index++
 	path := multipartPartName(s.basePath, s.index)
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
@@ -373,6 +440,10 @@ func multipartFinalPaths(base string, count int) []string {
 }
 
 func writeMultipartManifest(base string, parts []string, totalBytes int64) (string, error) {
+	return writeMultipartManifestAt(base, parts, totalBytes, multipartManifestPath(base))
+}
+
+func writeMultipartManifestAt(base string, parts []string, totalBytes int64, manifestPath string) (string, error) {
 	if len(parts) < 2 {
 		return "", nil
 	}
@@ -393,14 +464,13 @@ func writeMultipartManifest(base string, parts []string, totalBytes int64) (stri
 		if err != nil {
 			return "", err
 		}
-		manifest.Parts = append(manifest.Parts, MultipartManifestPart{Index: index + 1, Name: filepath.Base(path), Size: st.Size(), SHA256: sum})
+		manifest.Parts = append(manifest.Parts, MultipartManifestPart{Index: index + 1, Name: filepath.Base(multipartPartName(base, index+1)), Size: st.Size(), SHA256: sum})
 	}
 	payload, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		return "", err
 	}
 	payload = append(payload, '\n')
-	manifestPath := multipartManifestPath(base)
 	f, err := os.OpenFile(manifestPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		if os.IsExist(err) {
@@ -442,41 +512,6 @@ func sha256File(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// publishMultipart makes sidecars visible before the logical base path and
-// publishes the base last. This means archive discovery cannot observe a base
-// archive until every required sidecar has already been placed.
-func publishMultipart(tempPaths, finalPaths []string) error {
-	if len(tempPaths) == 0 || len(tempPaths) != len(finalPaths) {
-		return fmt.Errorf("invalid multipart publication mapping")
-	}
-	for _, final := range finalPaths {
-		if _, err := os.Lstat(final); err == nil {
-			return fmt.Errorf("archive output already exists: %s", final)
-		} else if !os.IsNotExist(err) {
-			return err
-		}
-	}
-
-	order := make([]int, 0, len(tempPaths))
-	for i := 1; i < len(tempPaths); i++ {
-		order = append(order, i)
-	}
-	order = append(order, 0)
-
-	published := make([]string, 0, len(order))
-	for _, i := range order {
-		if err := publishArchivePartNoReplace(tempPaths[i], finalPaths[i]); err != nil {
-			for _, path := range published {
-				_ = os.Remove(path)
-			}
-			return err
-		}
-		published = append(published, finalPaths[i])
-	}
-	_ = syncDirLocal(filepath.Dir(finalPaths[0]))
-	return nil
-}
-
 func syncDirLocal(path string) error {
 	d, err := os.Open(path)
 	if err != nil {
@@ -507,6 +542,9 @@ func multipartTotalSize(paths []string) (int64, error) {
 		if err != nil {
 			return 0, err
 		}
+		if st.Size() < 0 || st.Size() > math.MaxInt64-total {
+			return 0, fmt.Errorf("archive part size overflow")
+		}
 		total += st.Size()
 	}
 	return total, nil
@@ -516,37 +554,4 @@ func removeAll(paths []string) {
 	for _, path := range paths {
 		_ = os.Remove(path)
 	}
-}
-
-func publishArchivePartNoReplace(tempPath, finalPath string) error {
-	in, err := os.Open(tempPath)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.OpenFile(finalPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		if os.IsExist(err) {
-			return fmt.Errorf("archive output already exists: %s", finalPath)
-		}
-		return err
-	}
-	keep := false
-	defer func() {
-		_ = out.Close()
-		if !keep {
-			_ = os.Remove(finalPath)
-		}
-	}()
-	if _, err := io.Copy(out, in); err != nil {
-		return err
-	}
-	if err := out.Sync(); err != nil {
-		return err
-	}
-	if err := out.Close(); err != nil {
-		return err
-	}
-	keep = true
-	return os.Remove(tempPath)
 }

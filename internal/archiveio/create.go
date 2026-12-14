@@ -12,11 +12,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"bkx/internal/berror"
 	"bkx/internal/fsutil"
 	"bkx/internal/models"
+	"bkx/internal/storageguard"
 	"bkx/internal/validation"
 
 	"github.com/klauspost/compress/zstd"
@@ -46,6 +48,34 @@ type CreateResult struct {
 }
 
 func Create(spec models.ArchiveCreateSpec, implicitDefault bool, progress func(int, int64)) (CreateResult, error) {
+	return createWithFilesystem(spec, implicitDefault, progress, validation.ObserveFilesystem)
+}
+
+// The probe is injectable for deterministic filesystem-limit tests without
+// allocating multi-gigabyte fixtures or requiring privileged mount setup.
+func createWithFilesystem(spec models.ArchiveCreateSpec, implicitDefault bool, progress func(int, int64), observe func(string) (validation.FilesystemObservation, error)) (CreateResult, error) {
+	return createWithControl(spec, implicitDefault, progress, observe, nil)
+}
+
+// CreateWithCancellation keeps the existing public Create API and adds a
+// cooperative cancellation gate before and during publication.
+func CreateWithCancellation(spec models.ArchiveCreateSpec, implicitDefault bool, progress func(int, int64), cancelled func() bool) (CreateResult, error) {
+	return createWithControl(spec, implicitDefault, progress, validation.ObserveFilesystem, cancelled)
+}
+
+type cancellationWriter struct {
+	writer    io.Writer
+	cancelled func() bool
+}
+
+func (w cancellationWriter) Write(p []byte) (int, error) {
+	if w.cancelled != nil && w.cancelled() {
+		return 0, ErrPublicationCancelled
+	}
+	return w.writer.Write(p)
+}
+
+func createWithControl(spec models.ArchiveCreateSpec, implicitDefault bool, progress func(int, int64), observe func(string) (validation.FilesystemObservation, error), cancelled func() bool) (CreateResult, error) {
 	started := time.Now()
 	validated, err := validation.ValidateArchiveCreateSpec(spec)
 	if err != nil {
@@ -55,12 +85,33 @@ func Create(spec models.ArchiveCreateSpec, implicitDefault bool, progress func(i
 	if err != nil {
 		return CreateResult{}, err
 	}
+	if _, err := validation.RequireSafeLocalWriteDestination(output); err != nil {
+		return CreateResult{}, err
+	}
 	if _, err := os.Lstat(output); err == nil {
 		return CreateResult{}, berror.Validation("Archive output already exists", map[string]any{"output_path": output})
 	} else if !os.IsNotExist(err) {
 		return CreateResult{}, berror.WrapExternal("checking archive output", output, "go-os", err)
 	}
 
+	ancestor, err := storageguard.OpenAncestor(filepath.Dir(output))
+	if err != nil {
+		return CreateResult{}, err
+	}
+	defer ancestor.Close()
+	boundPaths := make([]string, 0, len(validated.Sources))
+	for _, path := range validated.Sources {
+		p, e := validation.AbsoluteLocalPath(path)
+		if e != nil {
+			return CreateResult{}, e
+		}
+		boundPaths = append(boundPaths, p)
+	}
+	roots, err := storageguard.BindSources(boundPaths)
+	if err != nil {
+		return CreateResult{}, err
+	}
+	defer roots.Close()
 	policy := fsutil.SymlinkReject
 	if validated.SkipSymlinks {
 		policy = fsutil.SymlinkSkip
@@ -79,6 +130,28 @@ func Create(spec models.ArchiveCreateSpec, implicitDefault bool, progress func(i
 		warnings = append(warnings, compressionExtensionWarnings(output, format, profile.Algorithm)...)
 	}
 
+	observation, err := observe(output)
+	if err != nil {
+		return CreateResult{}, err
+	}
+	if err := observation.CheckCapacity(output, manifest.TotalSize()); err != nil {
+		return CreateResult{}, err
+	}
+	split, splitWarnings, err := observation.ResolveArchiveSplit(validated.SplitSize)
+	if err != nil {
+		return CreateResult{}, err
+	}
+	validated.SplitSize = split
+	warnings = append(warnings, splitWarnings...)
+	if len(validated.ProviderSources) > 0 {
+		warnings = append(warnings, "Direct provider documents preserve content, not original POSIX ownership, permissions or timestamps.")
+	}
+	if observation.POSIXMetadataUnavailable {
+		warnings = append(warnings, "Destination filesystem does not preserve independent POSIX metadata on archive files; member metadata is stored inside the archive.")
+	}
+	if err := RequireArchiveOutputSetAbsent(output); err != nil {
+		return CreateResult{}, err
+	}
 	if validated.DryRun {
 		return CreateResult{
 			Success: true, DryRun: true, ArchivePath: output, SplitParts: []string{},
@@ -86,10 +159,18 @@ func Create(spec models.ArchiveCreateSpec, implicitDefault bool, progress func(i
 		}, nil
 	}
 
-	if err := os.MkdirAll(filepath.Dir(output), 0o755); err != nil {
-		return CreateResult{}, berror.WrapExternal("creating archive output directory", filepath.Dir(output), "go-os", err)
+	if cancelled != nil && cancelled() {
+		return CreateResult{}, ErrPublicationCancelled
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(output), "."+filepath.Base(output)+".*.tmp")
+	if err := roots.Check(); err != nil {
+		return CreateResult{}, err
+	}
+	directory, err := ancestor.CreateDirectory(filepath.Dir(output))
+	if err != nil {
+		return CreateResult{}, err
+	}
+	defer directory.Close()
+	tmp, err := os.CreateTemp(directory.FDPath(), "."+filepath.Base(output)+".*.tmp")
 	if err != nil {
 		return CreateResult{}, berror.WrapExternal("creating archive staging file", output, "go-os", err)
 	}
@@ -97,7 +178,7 @@ func Create(spec models.ArchiveCreateSpec, implicitDefault bool, progress func(i
 	stagedPaths := []string{tmpPath}
 	published := false
 	defer func() {
-		if !published {
+		if !published && directory.Check() == nil && requireNoPublicationJournal(filepath.Join(directory.FDPath(), filepath.Base(output))) == nil {
 			removeAll(stagedPaths)
 		}
 	}()
@@ -114,9 +195,9 @@ func Create(spec models.ArchiveCreateSpec, implicitDefault bool, progress func(i
 	}
 
 	if format == "zip" {
-		err = writeZipArchive(sink, manifest, profile, progress)
+		err = writeZipArchive(cancellationWriter{sink, cancelled}, manifest, profile, progress)
 	} else {
-		err = writeTarArchive(sink, filepath.Dir(output), manifest, profile, progress)
+		err = writeTarArchive(cancellationWriter{sink, cancelled}, manifest, profile, progress)
 	}
 	closeErr := sink.Close()
 	if splitSink != nil {
@@ -148,24 +229,27 @@ func Create(spec models.ArchiveCreateSpec, implicitDefault bool, progress func(i
 		}
 	}
 
-	finalPaths := multipartFinalPaths(output, len(stagedPaths))
-	if err := publishMultipart(stagedPaths, finalPaths); err != nil {
-		return CreateResult{}, berror.WrapExternal("publishing archive", output, "go-os", err)
-	}
-
-	written, err := multipartTotalSize(finalPaths)
+	written, err := multipartTotalSize(stagedPaths)
 	if err != nil {
-		removeAll(finalPaths)
-		return CreateResult{}, mapPathError(output, err)
+		return CreateResult{}, err
 	}
+	finalPaths := multipartFinalPaths(output, len(stagedPaths))
+	publicationPaths := append([]string{}, finalPaths...)
 	multipartManifest := ""
-	if validated.SplitSize != nil {
-		manifestPath, manifestErr := writeMultipartManifest(output, finalPaths, written)
-		if manifestErr != nil {
-			removeAll(finalPaths)
-			return CreateResult{}, berror.WrapExternal("publishing archive part manifest", output, "go-os", manifestErr)
+	if validated.SplitSize != nil && len(finalPaths) > 1 {
+		stagedManifest, err := writeMultipartManifestAt(output, stagedPaths, written, multipartManifestPath(tmpPath))
+		if err != nil {
+			return CreateResult{}, err
 		}
-		multipartManifest = manifestPath
+		multipartManifest = multipartManifestPath(output)
+		stagedPaths = append(stagedPaths, stagedManifest)
+		publicationPaths = append(publicationPaths, multipartManifest)
+	}
+	if err := roots.Check(); err != nil {
+		return CreateResult{}, err
+	}
+	if err := publishBoundSet(directory, stagedPaths, publicationPaths, cancelled); err != nil {
+		return CreateResult{}, err
 	}
 	published = true
 
@@ -224,28 +308,43 @@ func resolveCreateCompression(profile models.CompressionProfile, implicitDefault
 	}
 }
 
-func writeTarArchive(out io.Writer, workDir string, manifest fsutil.SourceManifest, profile models.CompressionProfile, progress func(int, int64)) error {
-	if profile.Algorithm == "bzip2" || profile.Algorithm == "xz" {
-		raw, err := os.CreateTemp(workDir, ".bkx-go06-raw-*.tar")
-		if err != nil {
-			return err
-		}
-		rawPath := raw.Name()
-		defer os.Remove(rawPath)
-		if err := writeTarStream(raw, manifest, "none", 0, progress); err != nil {
-			_ = raw.Close()
-			return err
-		}
-		if err := raw.Sync(); err != nil {
-			_ = raw.Close()
-			return err
-		}
-		if err := raw.Close(); err != nil {
-			return err
-		}
-		return compressFileExternal(rawPath, out, profile)
+func writeTarArchive(out io.Writer, manifest fsutil.SourceManifest, profile models.CompressionProfile, progress func(int, int64)) error {
+	if profile.Algorithm != "bzip2" && profile.Algorithm != "xz" {
+		return writeTarStream(out, manifest, profile.Algorithm, profile.Level, progress)
 	}
-	return writeTarStream(out, manifest, profile.Algorithm, profile.Level, progress)
+	program := profile.Algorithm
+	exe, err := exec.LookPath(program)
+	if err != nil {
+		return berror.External("Optional compression tool is required during GO06 migration", map[string]any{"tool": program, "algorithm": profile.Algorithm})
+	}
+	cmd := exec.Command(exe, "-c", fmt.Sprintf("-%d", profile.Level))
+	cmd.Stdout = out
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		_ = input.Close()
+		return err
+	}
+	writeErr := writeTarStream(input, manifest, "none", 0, progress)
+	closeErr := input.Close()
+	if writeErr != nil {
+		_ = cmd.Process.Kill()
+	}
+	waitErr := cmd.Wait()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if waitErr != nil {
+		return berror.External("External compression failed", map[string]any{"tool": program, "reason": strings.TrimSpace(stderr.String())})
+	}
+	return nil
 }
 
 func writeTarStream(out io.Writer, manifest fsutil.SourceManifest, algorithm string, level int, progress func(int, int64)) error {
@@ -303,8 +402,15 @@ func writeTarStream(out io.Writer, manifest fsutil.SourceManifest, algorithm str
 			}
 			return mapPathError(entry.Path, err)
 		}
+		if info.IsDir() != entry.IsDir || (!entry.IsDir && (!info.Mode().IsRegular() || info.Size() != entry.Size || info.ModTime().UnixNano() != entry.MtimeNS)) {
+			_ = tw.Close()
+			if compressor != nil {
+				_ = compressor.Close()
+			}
+			return fmt.Errorf("archive source changed since manifest: %s", entry.Path)
+		}
 		if entry.IsDir {
-			hdr := &tar.Header{Name: strings.TrimSuffix(entry.ArchiveName, "/") + "/", Typeflag: tar.TypeDir, Mode: 0o644, ModTime: time.Unix(0, entry.MtimeNS), Uid: 0, Gid: 0, Uname: "", Gname: ""}
+			hdr := &tar.Header{Name: strings.TrimSuffix(entry.ArchiveName, "/") + "/", Typeflag: tar.TypeDir, Mode: int64(info.Mode().Perm()), ModTime: time.Unix(0, entry.MtimeNS), Format: tar.FormatPAX, Uid: 0, Gid: 0, Uname: "", Gname: ""}
 			if err := tw.WriteHeader(hdr); err != nil {
 				_ = tw.Close()
 				if compressor != nil {
@@ -323,6 +429,8 @@ func writeTarStream(out io.Writer, manifest fsutil.SourceManifest, algorithm str
 			}
 			hdr.Name = entry.ArchiveName
 			hdr.Uid, hdr.Gid, hdr.Uname, hdr.Gname = 0, 0, "", ""
+			hdr.Mode = int64(info.Mode().Perm())
+			hdr.Format = tar.FormatPAX
 			if err := tw.WriteHeader(hdr); err != nil {
 				_ = tw.Close()
 				if compressor != nil {
@@ -330,7 +438,7 @@ func writeTarStream(out io.Writer, manifest fsutil.SourceManifest, algorithm str
 				}
 				return err
 			}
-			src, err := os.Open(entry.Path)
+			src, err := openArchiveSource(entry.Path, info)
 			if err != nil {
 				_ = tw.Close()
 				if compressor != nil {
@@ -338,7 +446,10 @@ func writeTarStream(out io.Writer, manifest fsutil.SourceManifest, algorithm str
 				}
 				return mapPathError(entry.Path, err)
 			}
-			_, copyErr := io.Copy(tw, src)
+			n, copyErr := io.Copy(tw, io.LimitReader(src, entry.Size+1))
+			if copyErr == nil && n != entry.Size {
+				copyErr = fmt.Errorf("archive source size changed: %s", entry.Path)
+			}
 			closeErr := src.Close()
 			if copyErr != nil {
 				_ = tw.Close()
@@ -369,23 +480,6 @@ func writeTarStream(out io.Writer, manifest fsutil.SourceManifest, algorithm str
 	}
 	if compressor != nil {
 		return compressor.Close()
-	}
-	return nil
-}
-
-func compressFileExternal(rawPath string, out io.Writer, profile models.CompressionProfile) error {
-	program := profile.Algorithm
-	args := []string{"-c", fmt.Sprintf("-%d", profile.Level), "--", rawPath}
-	exe, err := exec.LookPath(program)
-	if err != nil {
-		return berror.External("Optional compression tool is required during GO06 migration", map[string]any{"tool": program, "algorithm": profile.Algorithm})
-	}
-	cmd := exec.Command(exe, args...)
-	cmd.Stdout = out
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return berror.External("External compression failed", map[string]any{"tool": program, "reason": strings.TrimSpace(stderr.String())})
 	}
 	return nil
 }
@@ -444,17 +538,30 @@ func writeZipArchive(out io.Writer, manifest fsutil.SourceManifest, profile mode
 		}
 		if entry.IsDir {
 			hdr := &zip.FileHeader{Name: strings.TrimSuffix(entry.ArchiveName, "/") + "/", Method: zip.Store}
-			hdr.SetMode(os.ModeDir | 0o755)
-			hdr.SetModTime(time.Date(1980, 1, 1, 0, 0, 0, 0, time.UTC))
+			info, err := os.Lstat(entry.Path)
+			if err != nil {
+				_ = zw.Close()
+				return mapPathError(entry.Path, err)
+			}
+			if !info.IsDir() {
+				_ = zw.Close()
+				return fmt.Errorf("archive directory changed since manifest: %s", entry.Path)
+			}
+			hdr.SetMode(os.ModeDir | info.Mode().Perm())
+			hdr.SetModTime(time.Unix(0, entry.MtimeNS))
 			if _, err := zw.CreateHeader(hdr); err != nil {
 				_ = zw.Close()
 				return err
 			}
 		} else {
-			info, err := os.Stat(entry.Path)
+			info, err := os.Lstat(entry.Path)
 			if err != nil {
 				_ = zw.Close()
 				return mapPathError(entry.Path, err)
+			}
+			if !info.Mode().IsRegular() || info.Size() != entry.Size || info.ModTime().UnixNano() != entry.MtimeNS {
+				_ = zw.Close()
+				return fmt.Errorf("archive source changed since manifest: %s", entry.Path)
 			}
 			hdr, err := zip.FileInfoHeader(info)
 			if err != nil {
@@ -462,18 +569,22 @@ func writeZipArchive(out io.Writer, manifest fsutil.SourceManifest, profile mode
 				return err
 			}
 			hdr.Name = entry.ArchiveName
+			hdr.SetMode(info.Mode().Perm())
 			hdr.Method = method
 			dst, err := zw.CreateHeader(hdr)
 			if err != nil {
 				_ = zw.Close()
 				return err
 			}
-			src, err := os.Open(entry.Path)
+			src, err := openArchiveSource(entry.Path, info)
 			if err != nil {
 				_ = zw.Close()
 				return mapPathError(entry.Path, err)
 			}
-			_, copyErr := io.Copy(dst, src)
+			n, copyErr := io.Copy(dst, io.LimitReader(src, entry.Size+1))
+			if copyErr == nil && n != entry.Size {
+				copyErr = fmt.Errorf("archive source size changed: %s", entry.Path)
+			}
 			closeErr := src.Close()
 			if copyErr != nil {
 				_ = zw.Close()
@@ -574,4 +685,18 @@ func syncDir(path string) error {
 	}
 	defer f.Close()
 	return f.Sync()
+}
+
+func openArchiveSource(path string, expected os.FileInfo) (*os.File, error) {
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), path)
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || !os.SameFile(info, expected) || info.Size() != expected.Size() || info.ModTime() != expected.ModTime() {
+		f.Close()
+		return nil, fmt.Errorf("archive source changed before read: %s", path)
+	}
+	return f, nil
 }

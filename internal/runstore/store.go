@@ -348,6 +348,22 @@ func (s *Store) RecordStartWithOrigin(runID, operation string, sources []string,
 		record.JobID = jobID
 		record.JobRevision = origin.Revision
 		record.OperationSpecSnapshot = &cloned
+		if refs, e := models.SavedStorageReferences(cloned); e == nil && len(refs) > 0 {
+			record.SourcePaths = nil
+			switch values := cloned.Parameters["sources"].(type) {
+			case []any:
+				for _, value := range values {
+					if path, ok := value.(string); ok {
+						record.SourcePaths = append(record.SourcePaths, path)
+					}
+				}
+			}
+			record.DestinationPath = nil
+			if value, ok := cloned.Parameters["destination"].(string); ok {
+				record.DestinationPath = &value
+			}
+			record.SpecSnapshot = map[string]any{"saved_storage_reselection_required": true}
+		}
 		if origin.Override {
 			if record.SpecSnapshot == nil {
 				record.SpecSnapshot = map[string]any{}
@@ -522,6 +538,9 @@ func ReplayOperation(record models.RunRecord) (models.OperationSpecV2, error) {
 		}
 		if err := models.ValidateOperationSpecV2(cloned); err != nil {
 			return cloned, berror.Validation("historical operation spec snapshot cannot be replayed", map[string]any{"reason": err.Error()})
+		}
+		if refs, err := models.SavedStorageReferences(cloned); err != nil || len(refs) > 0 {
+			return cloned, berror.Validation("Saved storage must be freshly resolved by running the saved job again", nil)
 		}
 		return cloned, nil
 	}

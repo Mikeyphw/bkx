@@ -3,12 +3,14 @@ package archiveio
 import (
 	"archive/tar"
 	"archive/zip"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"bkx/internal/models"
+	"bkx/internal/storageguard"
 )
 
 func restoreSpec(archive, destination string) models.RestoreSpec {
@@ -235,13 +237,13 @@ func TestRestoreOverwriteMergeRollbackOnPublishFailure(t *testing.T) {
 
 	original := restoreRename
 	calls := 0
-	restoreRename = func(oldpath, newpath string) error {
+	restoreRename = func(from *storageguard.Directory, oldpath string, to *storageguard.Directory, newpath string) error {
 		calls++
 		// a.txt backup, a.txt publish, then fail b.txt publish after it has no prior target.
 		if calls == 3 && strings.HasSuffix(newpath, "b.txt") {
 			return os.ErrPermission
 		}
-		return os.Rename(oldpath, newpath)
+		return original(from, oldpath, to, newpath)
 	}
 	defer func() { restoreRename = original }()
 	if _, err := ExtractRestore(spec, nil); err == nil {
@@ -275,5 +277,104 @@ func TestRestoreOverwriteSuccess(t *testing.T) {
 	data, _ := os.ReadFile(filepath.Join(dest, "a.txt"))
 	if string(data) != "new" {
 		t.Fatalf("data=%q", data)
+	}
+}
+
+func TestRestoreDisconnectRetainsOriginalAndRecoveryJournal(t *testing.T) {
+	root := t.TempDir()
+	archive := filepath.Join(root, "safe.zip")
+	restoreZip(t, archive, map[string]string{"a.txt": "new-a", "b.txt": "new-b"})
+	dest := filepath.Join(root, "out")
+	if err := os.Mkdir(dest, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dest, "a.txt"), []byte("old-a"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	s := restoreSpec(archive, dest)
+	s.Overwrite = true
+	original := restoreRename
+	calls := 0
+	restoreRename = func(from *storageguard.Directory, oldName string, to *storageguard.Directory, newName string) error {
+		calls++
+		if calls == 2 {
+			if err := os.Rename(dest, dest+"-old"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(dest, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dest, "a.txt"), []byte("replacement"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			return os.ErrPermission
+		}
+		return original(from, oldName, to, newName)
+	}
+	defer func() { restoreRename = original }()
+	if result, err := ExtractRestore(s, nil); err == nil || result.Success {
+		t.Fatalf("disconnect reported success: %+v %v", result, err)
+	}
+	if b, e := os.ReadFile(filepath.Join(dest, "a.txt")); e != nil || string(b) != "replacement" {
+		t.Fatalf("replacement changed: %q %v", b, e)
+	}
+	matches, e := filepath.Glob(filepath.Join(root, ".out.bkx-rollback.*", "a.txt"))
+	if e != nil || len(matches) != 1 {
+		t.Fatalf("lost original rollback data: %v %v", matches, e)
+	}
+	if b, e := os.ReadFile(matches[0]); e != nil || string(b) != "old-a" {
+		t.Fatalf("lost original content: %q %v", b, e)
+	}
+	if _, e = os.Stat(filepath.Join(root, ".out.bkx-restore-journal.json")); e != nil {
+		t.Fatalf("journal erased: %v", e)
+	}
+	if _, err := ExtractRestore(s, nil); err == nil {
+		t.Fatal("retry bypassed recovery journal")
+	}
+}
+
+func TestRestoreCancelledDuringExtractionNeverPublishes(t *testing.T) {
+	root := t.TempDir()
+	archive := filepath.Join(root, "safe.zip")
+	restoreZip(t, archive, map[string]string{"a.txt": "new-a", "b.txt": "new-b"})
+	dest := filepath.Join(root, "out")
+	cancelled := false
+	_, err := ExtractRestoreWithCancellation(restoreSpec(archive, dest), func(phase string, files int, bytes int64) {
+		if phase == "extracting" && files >= 1 {
+			cancelled = true
+		}
+	}, func() bool { return cancelled })
+	if !errors.Is(err, ErrPublicationCancelled) {
+		t.Fatalf("expected cancellation: %v", err)
+	}
+	if _, err = os.Stat(dest); !os.IsNotExist(err) {
+		t.Fatalf("partial destination published: %v", err)
+	}
+}
+
+func TestRestoreNestedParentReplacementRefusedAtRename(t *testing.T) {
+	root := t.TempDir()
+	archive := filepath.Join(root, "safe.zip")
+	restoreZip(t, archive, map[string]string{"nested/a.txt": "new"})
+	dest := filepath.Join(root, "out")
+	if err := os.MkdirAll(filepath.Join(dest, "nested"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	original := restoreRename
+	restoreRename = func(from *storageguard.Directory, oldName string, to *storageguard.Directory, newName string) error {
+		if err := os.Rename(filepath.Join(dest, "nested"), filepath.Join(dest, "detached")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(filepath.Join(dest, "nested"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		return original(from, oldName, to, newName)
+	}
+	defer func() { restoreRename = original }()
+	if r, err := ExtractRestore(restoreSpec(archive, dest), nil); err == nil || r.Success {
+		t.Fatalf("replacement accepted: %+v %v", r, err)
+	}
+	if _, err := os.Lstat(filepath.Join(dest, "nested", "a.txt")); !os.IsNotExist(err) {
+		t.Fatalf("replacement modified: %v", err)
 	}
 }

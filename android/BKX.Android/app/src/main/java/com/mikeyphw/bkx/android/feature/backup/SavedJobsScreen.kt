@@ -439,9 +439,14 @@ private fun SavedJobEditorDialog(
     val sourcePickerTarget = when {
         preset == JobPreset.Transfer && direction == "sync" -> FilesystemSelectionTarget.SavedTransferSyncSource
         preset == JobPreset.Transfer && direction == "pull" -> FilesystemSelectionTarget.SavedTransferSource
+        preset == JobPreset.Archive || (preset == JobPreset.Transfer && direction == "push") -> FilesystemSelectionTarget.SavedArchiveSource
         else -> FilesystemSelectionTarget.SavedJobSource
     }
-    val destinationPickerTarget = if (preset == JobPreset.Transfer && direction == "pull") FilesystemSelectionTarget.SavedLocalDestination else FilesystemSelectionTarget.SavedJobDestination
+    val destinationPickerTarget = when {
+        preset == JobPreset.Archive -> FilesystemSelectionTarget.SavedArchiveDestination
+        preset == JobPreset.Transfer && direction == "pull" -> FilesystemSelectionTarget.SavedLocalDestination
+        else -> FilesystemSelectionTarget.SavedJobDestination
+    }
     LaunchedEffect(selection, sourcePickerTarget, destinationPickerTarget, friendly) {
         if (selection?.ownerKey == editorKey) {
             if (friendly) when (selection.target) {
@@ -478,7 +483,7 @@ private fun SavedJobEditorDialog(
                     value = sources,
                     onValueChange = { sources = it },
                     label = { Text("Sources") },
-                    supportingText = { Text("One path per line; commas are treated as part of the path.") },
+                    supportingText = { Text("One location per line. Use Browse to retain provider grants or removable volume identities.") },
                     minLines = 2,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -642,6 +647,10 @@ private fun buildDraft(
 ): Result<SavedJobDraft> = runCatching {
     val parameters = BridgeJson.json.parseToJsonElement(parametersJson).jsonObject
     val normalizedOperation = operation.trim()
+    val sourceValues = parameters.stringList("sources")
+    val destinationValue = parameters.stringValue("destination").takeIf { it.isNotBlank() }
+    (sourceValues + listOfNotNull(destinationValue)).forEach { com.mikeyphw.bkx.android.core.files.SavedStoragePolicy.requirePersistablePath(it) }
+    com.mikeyphw.bkx.android.core.files.SavedStoragePolicy.references(normalizedOperation, sourceValues, destinationValue, parameters.stringValue("direction"))
     if (normalizedOperation == "backup.snapshot") {
         require(repositoryRef.trim().isNotBlank()) { "Select a repository for an incremental snapshot job." }
     }

@@ -14,7 +14,8 @@ object ExternalPickerBehaviorCases {
             val expected = when (target) {
                 backup -> setOf(ExternalPickerAction.OpenDocument, ExternalPickerAction.OpenTree, ExternalPickerAction.GetContent)
                 FilesystemSelectionTarget.Archive -> setOf(ExternalPickerAction.OpenDocument, ExternalPickerAction.GetContent)
-                destination, FilesystemSelectionTarget.TransferSource, FilesystemSelectionTarget.TransferPushSource -> setOf(ExternalPickerAction.OpenTree)
+                FilesystemSelectionTarget.SavedArchiveSource -> setOf(ExternalPickerAction.OpenDocument, ExternalPickerAction.OpenTree)
+                FilesystemSelectionTarget.SavedArchiveDestination, destination, FilesystemSelectionTarget.TransferSource, FilesystemSelectionTarget.TransferPushSource -> setOf(ExternalPickerAction.OpenTree)
                 else -> emptySet()
             }
             check(ExternalPickerPolicy.actions(target).toSet() == expected) { target }

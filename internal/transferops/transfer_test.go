@@ -438,3 +438,35 @@ esac
 		t.Fatalf("remote plan missing bounded preview mapping: %+v", plan.Mappings)
 	}
 }
+
+func TestTransferDestinationReplacementNeverWritesRemainingFiles(t *testing.T) {
+	root := t.TempDir()
+	a := writeFile(t, filepath.Join(root, "src", "a.txt"), "alpha")
+	b := writeFile(t, filepath.Join(root, "src", "b.txt"), "bravo")
+	dest := filepath.Join(root, "volume")
+	if e := os.Mkdir(dest, 0700); e != nil {
+		t.Fatal(e)
+	}
+	replaced := false
+	result, err := Run(spec([]string{a, b}, dest), Options{Progress: func(p ProgressEvent) {
+		if !replaced && p.FilesTransferred == 1 {
+			replaced = true
+			if e := os.Rename(dest, dest+"-old"); e != nil {
+				t.Fatal(e)
+			}
+			if e := os.Mkdir(dest, 0700); e != nil {
+				t.Fatal(e)
+			}
+			writeFile(t, filepath.Join(dest, "sentinel"), "replacement")
+		}
+	}})
+	if err == nil || result.Success {
+		t.Fatalf("replacement was accepted: %+v %v", result, err)
+	}
+	if _, e := os.Stat(filepath.Join(dest, "b.txt")); !os.IsNotExist(e) {
+		t.Fatalf("replacement received file: %v", e)
+	}
+	if b, e := os.ReadFile(filepath.Join(dest+"-old", "a.txt")); e != nil || string(b) != "alpha" {
+		t.Fatalf("committed original file lost: %q %v", b, e)
+	}
+}

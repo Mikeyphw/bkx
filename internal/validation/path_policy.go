@@ -99,28 +99,18 @@ func RequireSafeLocalWriteDestination(path string) (string, error) {
 }
 
 func EnsureCapacityForWriteDestination(path string, estimatedBytes int64) error {
-	if estimatedBytes <= 0 || IsRemoteLocation(path) || IsContentURI(path) {
+	if IsRemoteLocation(path) || IsContentURI(path) {
 		return nil
 	}
 	clean, err := RequireSafeLocalWriteDestination(path)
 	if err != nil {
 		return err
 	}
-	dir := clean
-	if filepath.Ext(clean) != "" {
-		dir = filepath.Dir(clean)
+	observation, err := ObserveFilesystem(clean)
+	if err != nil {
+		return err
 	}
-	dir = existingParent(dir)
-	var stat syscall.Statfs_t
-	if err := syscall.Statfs(dir, &stat); err != nil {
-		return berror.WrapExternal("checking available storage", dir, "go-os", err)
-	}
-	available := int64(stat.Bavail) * int64(stat.Bsize)
-	required := estimatedBytes + writeHeadroomBytes
-	if available < required {
-		return berror.Validation("Insufficient free space for local BKX output", map[string]any{"path": clean, "required_bytes": required, "available_bytes": available})
-	}
-	return nil
+	return observation.CheckCapacity(clean, estimatedBytes)
 }
 
 func policyCleanPath(path string) (string, error) {
@@ -218,21 +208,4 @@ func pathEqualOrUnder(path, root string) bool {
 		return cleanPath == "/"
 	}
 	return cleanPath == cleanRoot || strings.HasPrefix(cleanPath, cleanRoot+"/")
-}
-
-func existingParent(path string) string {
-	candidate := filepath.Clean(path)
-	for {
-		if candidate == "." || candidate == string(os.PathSeparator) || candidate == "" {
-			return string(os.PathSeparator)
-		}
-		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
-			return candidate
-		}
-		next := filepath.Dir(candidate)
-		if next == candidate {
-			return candidate
-		}
-		candidate = next
-	}
 }

@@ -1,6 +1,7 @@
 package fsutil
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -64,6 +65,22 @@ func (m SourceManifest) TotalSize() int64 {
 		}
 	}
 	return total
+}
+
+// CheckedTotalSize is used at the build boundary so all downstream totals
+// and progress counters operate on representable, nonnegative source sizes.
+func (m SourceManifest) CheckedTotalSize() (int64, error) {
+	var total int64
+	for _, entry := range m.Entries {
+		if entry.IsDir {
+			continue
+		}
+		if entry.Size < 0 || entry.Size > math.MaxInt64-total {
+			return 0, berror.Validation("Source selection exceeds supported byte range", nil)
+		}
+		total += entry.Size
+	}
+	return total, nil
 }
 
 func BuildSourceManifest(sources, includes, excludes []string, outputPath string, policy SymlinkPolicy) (SourceManifest, error) {
@@ -200,7 +217,11 @@ func BuildSourceManifest(sources, includes, excludes []string, outputPath string
 			return SourceManifest{}, err
 		}
 	}
-	return SourceManifest{Roots: roots, Entries: entries}, nil
+	manifest := SourceManifest{Roots: roots, Entries: entries}
+	if _, err := manifest.CheckedTotalSize(); err != nil {
+		return SourceManifest{}, err
+	}
+	return manifest, nil
 }
 
 func traversalEntry(root, path, archiveName string, policy SymlinkPolicy, isDirOverride *bool) (TraversalEntry, error) {
@@ -396,6 +417,9 @@ func BuildProviderManifest(paths []string, docs []*providerstream.Source, includ
 			}
 		}
 		m.Entries = append(m.Entries, TraversalEntry{Provider: d, ArchiveName: name, Size: d.Ref.Size})
+	}
+	if _, err := m.CheckedTotalSize(); err != nil {
+		return SourceManifest{}, err
 	}
 	return m, nil
 }

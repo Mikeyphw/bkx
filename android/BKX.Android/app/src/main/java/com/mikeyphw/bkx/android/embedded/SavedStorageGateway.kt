@@ -104,7 +104,7 @@ class SavedStorageGateway(
                     check(expected == null || expected == job.revision) { "The saved job changed. Reopen it before running." }
                     check(request.operation == "jobs.plan" || job.enabled) { "The saved job is disabled." }
                     val repoOverride = (request.payload["repository_ref"] as? JsonPrimitive)?.contentOrNull
-                    check((request.payload["overrides"] == null || (request.payload["overrides"] as? JsonArray)?.isEmpty() == true) && (repoOverride.isNullOrBlank() || repoOverride == job.operation.repositoryRef)) { "Saved storage jobs do not support execution overrides." }
+                    check(permitsSavedStorageOverrides(request.payload) && (repoOverride.isNullOrBlank() || repoOverride == job.operation.repositoryRef)) { "Saved storage jobs do not support execution overrides." }
                     val catalog = if (refs.any { !it.provider }) freshCatalog() else emptyList()
                     val resolved = linkedMapOf<String, JsonObject>()
                     var remaining = MAX_PROVIDER_STAGED_BYTES

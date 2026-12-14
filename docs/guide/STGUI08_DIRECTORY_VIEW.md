@@ -1,0 +1,9 @@
+# STGUI08 — Search, sorting, filtering and hidden files
+
+The More menu opens a focused search/sort/filter dialog. Search matches literal names in the current directory, case-insensitively; it does not interpret patterns, recurse into children or execute a command. Original backend ordering is preserved by default. Explicit name, type, modification and size sorting supports both directions and optional folders-first ordering. Unknown/inapplicable date and size remain last; ties are deterministic. Filters distinguish folders, files and other entries without changing selection eligibility.
+
+The UI only rearranges or filters **loaded** entries. It shows the loaded match count and explicitly signals additional pages; Load more remains available even with zero matches. No automatic unbounded enumeration or new filesystem/provider call is performed by search/sort/filter. Subsequent pages join the original authoritative list and are presented with the active options. Selection still operates on the original state and exact path. Invalid/stale/volume-verification-pending listings are suppressed.
+
+Search is local to a directory; sort, direction, folders-first and kind filter stay with the current picker request. Scroll memory is isolated by the full view options and hidden setting. Hidden-file visibility is reloaded through the existing filesystem.list route, invalidating the previous listing before the reload, and is retained across picker requests within the ViewModel lifetime. It is not persisted across process death. No settings schema, grants, backend ordering, pagination or route protocol changes.
+
+Host cases cover literal search, partial results, newly loaded entries, sorting, unknown metadata, type filtering, stale listings, hidden guards and scroll isolation. Compose fixture checks explicit application. Hosted Android compilation/instrumentation and device testing are not established by these tests.

@@ -373,7 +373,7 @@ sealed interface BkxHomeEvent {
     data class SelectFilesystemPath(val path: String, val isDirectory: Boolean) : BkxHomeEvent
     data object CloseFilesystemBrowser : BkxHomeEvent
     data class OpenStorageLocation(val requestId: String, val ref: StorageLocationRef) : BkxHomeEvent
-    data class PinStorageLocation(val requestId: String, val providerUri: String? = null, val replace: StorageLocationRef? = null) : BkxHomeEvent
+    data class PinStorageLocation(val requestId: String, val providerUri: String? = null, val replace: StorageLocationRef? = null, val expectedRef: StorageLocationRef? = null) : BkxHomeEvent
     data class RemoveStorageFavorite(val requestId: String, val ref: StorageLocationRef) : BkxHomeEvent
     data class ForgetStorageVisit(val requestId: String, val ref: StorageLocationRef) : BkxHomeEvent
     data class ClearStorageVisits(val requestId: String) : BkxHomeEvent
@@ -448,6 +448,8 @@ class BkxAppViewModel(
     private val requestSequence = AtomicLong(0L)
     private val readinessSequence = AtomicLong(0L)
     private val storageCatalogSequence = AtomicLong(0L)
+    // Presentation preference retained across picker requests in this ViewModel.
+    private var filesystemShowHiddenPreference = true
     private val filesystemPickerSequence = AtomicLong(0L)
     private val filesystemListingSequence = AtomicLong(0L)
     private val storageLibraryMutex = Mutex()
@@ -662,12 +664,20 @@ class BkxAppViewModel(
             is BkxHomeEvent.NavigateFilesystem -> loadFilesystem(event.path)
             is BkxHomeEvent.CreateFilesystemFolder -> createFilesystemFolder(event.name)
             BkxHomeEvent.ToggleFilesystemHidden -> {
-                _state.update { current -> current.copy(filesystemBrowser = current.filesystemBrowser.copy(showHidden = !current.filesystemBrowser.showHidden)) }
-                loadFilesystem(_state.value.filesystemBrowser.currentPath)
+                val browser = _state.value.filesystemBrowser
+                if (browser.open && browser.currentPath.isNotBlank() && !browser.volumeVerificationPending &&
+                    !(browser.catalogRefreshing && RemovableVolumePolicy.isObservedVolumePath(browser.currentPath))) {
+                    filesystemShowHiddenPreference = !browser.showHidden
+                    // Invalidate the old listing before requesting a differently filtered page.
+                    filesystemListingSequence.incrementAndGet()
+                    _state.update { current -> current.copy(filesystemBrowser = current.filesystemBrowser.copy(
+                        showHidden = filesystemShowHiddenPreference, listedPath = null, nextOffset = null, entries = emptyList())) }
+                    loadFilesystem(browser.currentPath)
+                }
             }
             is BkxHomeEvent.SelectFilesystemPath -> selectFilesystemPath(event.path, event.isDirectory)
             is BkxHomeEvent.OpenStorageLocation -> openStorageLocation(event.requestId, event.ref)
-            is BkxHomeEvent.PinStorageLocation -> pinStorageLocation(event.requestId, event.providerUri, event.replace)
+            is BkxHomeEvent.PinStorageLocation -> pinStorageLocation(event.requestId, event.providerUri, event.replace, event.expectedRef)
             is BkxHomeEvent.RemoveStorageFavorite -> if (storageRequestActive(event.requestId)) changeStorageLibrary { it.unpin(event.ref) }
             is BkxHomeEvent.ForgetStorageVisit -> if (storageRequestActive(event.requestId)) changeStorageLibrary { it.forget(event.ref) }
             is BkxHomeEvent.ClearStorageVisits -> if (storageRequestActive(event.requestId)) changeStorageLibrary { it.clearRecent() }
@@ -1447,6 +1457,7 @@ class BkxAppViewModel(
         _state.update { current ->
             current.copy(editorStorageSelection = null, filesystemBrowser = FilesystemBrowserUiState(
                 open = true, target = target, currentPath = path, loading = path.isNotEmpty(), folderOnlyOverride = folderOnlyOverride,
+                showHidden = filesystemShowHiddenPreference,
                 requestId = nextRequestId("storage-picker"), editorKey = editorKey, boundary = boundary,
             ))
         }
@@ -1487,7 +1498,7 @@ class BkxAppViewModel(
         rememberStorageVisit(StorageLibraryPolicy.provider(uri, kind, persisted))
     }
 
-    private fun pinStorageLocation(requestId: String, providerUri: String?, replace: StorageLocationRef?) {
+    private fun pinStorageLocation(requestId: String, providerUri: String?, replace: StorageLocationRef?, expectedRef: StorageLocationRef?) {
         if (!storageRequestActive(requestId)) return
         val current = _state.value
         val browser = current.filesystemBrowser
@@ -1508,6 +1519,7 @@ class BkxAppViewModel(
             _state.update { it.copy(storageLibraryError = "This location has no safe durable identity or persistent grant. Choose another location.") }
             return
         }
+        if (expectedRef != null && ref != expectedRef) return
         changeStorageLibrary { it.pin(ref, replace) }
     }
 

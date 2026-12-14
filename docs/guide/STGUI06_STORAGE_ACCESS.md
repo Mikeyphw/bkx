@@ -1,0 +1,11 @@
+# Storage picker access indicators (STGUI06)
+
+The shared picker presents evidence, not authority. Its location catalog and saved-location resolver still determine eligible actions; existing request IDs, result flags, revalidation, staging leases and publication controls are unchanged.
+
+- Android picker actions advertise a possible retained grant, a required retained grant (saved jobs and provider destinations), or transient-only access (GET_CONTENT). Advertising a capability never means that Android has granted it.
+- Catalog discovery copies only the OS-observed persisted read/write bits to the exact provider endpoint. A missing, duplicate or refreshing observation cannot produce a retained-permission label. A missing required permission in a saved location suggests selecting it again; it does not assert why a grant disappeared. Provider reachability and operation success are separately checked.
+- The route description follows the operation: saved provider reference, staged folder read, conditional document streaming/staging, or staged archive publication. A transient action cannot retain a new grant and does not promise a specific transfer mechanism. Direct streaming remains conditional on the existing engine, root mode and provider descriptor checks.
+- Current-folder status distinguishes a completed listing, unverified access, checking, unavailable/write-unavailable storage and root-required routes. Native paths may use the configured root fallback; a listing is not proof of a specific execution route or future file/write access. No provider URI is mapped to a filesystem path.
+- Removable-volume identity is checked before positive current-path labels; stale and ambiguous observations are not promoted. The explanatory detail is compact and reset when the observation changes. The redacted diagnostic export remains unchanged.
+
+Host behavior cases exercise advertised versus observed grants, refresh/duplicate/missing states, route selection, saved locations and removable/root/remote boundaries. Compose fixtures test the explanation interaction and reset. Android build, instrumentation and physical-device validation are external gates; host tests alone are not rendered-UI acceptance.

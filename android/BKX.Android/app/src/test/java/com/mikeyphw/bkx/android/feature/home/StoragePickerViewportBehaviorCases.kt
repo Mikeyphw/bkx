@@ -24,9 +24,20 @@ internal object StoragePickerViewportBehaviorCases {
         check(StoragePickerViewport.values().none { it.showsFolderAction(false) })
     }
 
+    fun confirmationPathRespectsMeasuredHeightAndSelectionMode() {
+        for (viewport in StoragePickerViewport.values()) {
+            check(!viewport.showsConfirmationPath(true, 219f))
+            check(!viewport.showsConfirmationPath(false, 480f))
+            check(viewport.showsConfirmationPath(true, 220f) == viewport.showsBrowser)
+            check(viewport.showsConfirmationPath(true, 480f) == viewport.showsBrowser)
+            check(viewport.showsFolderAction(true) == viewport.showsBrowser)
+        }
+    }
+
     @JvmStatic fun main(args: Array<String>) {
         compactAndExpandedBoundaries()
         compactNeverConfirmsHiddenFolder()
-        println("STGUI01 viewport and action-visibility behavior: PASS (2 groups)")
+        confirmationPathRespectsMeasuredHeightAndSelectionMode()
+        println("STGUI01 viewport and action-visibility behavior: PASS (3 groups)")
     }
 }

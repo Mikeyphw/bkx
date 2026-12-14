@@ -46,7 +46,10 @@ internal fun StoragePickerLayout(
 ) {
     Surface(modifier = modifier.fillMaxSize().testTag("storage-picker-screen"), color = MaterialTheme.colorScheme.surface) {
         BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
-            val viewport = StoragePickerViewport.resolve(maxWidth.value, maxHeight.value, locationsRequested)
+            val viewportHeightDp = maxHeight.value
+            val viewport = StoragePickerViewport.resolve(maxWidth.value, viewportHeightDp, locationsRequested)
+            // Capture constraints in their own receiver scope before entering Column/Row DSLs.
+            val showConfirmationPath = viewport.showsConfirmationPath(allowFolderSelection, viewportHeightDp)
             Column(Modifier.fillMaxSize()) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).testTag("storage-picker-header"),
@@ -77,7 +80,7 @@ internal fun StoragePickerLayout(
                 Surface(tonalElevation = 3.dp) {
                     Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp).testTag("storage-picker-footer")) {
                         // Keep the confirmation target in view without consuming the file list's height.
-                        if (viewport.showsFolderAction(allowFolderSelection) && maxHeight >= 220.dp) {
+                        if (showConfirmationPath) {
                             Text(currentFolderLabel, style = MaterialTheme.typography.labelMedium,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.fillMaxWidth().testTag("storage-picker-confirmation-path"))

@@ -9,6 +9,9 @@ internal enum class StoragePickerViewport {
 
     fun showsFolderAction(allowFolderSelection: Boolean): Boolean = showsBrowser && allowFolderSelection
 
+    fun showsConfirmationPath(allowFolderSelection: Boolean, heightDp: Float): Boolean =
+        showsFolderAction(allowFolderSelection) && heightDp >= 220f
+
     companion object {
         // Use the safe, measured content area, not orientation or physical display pixels.
         fun resolve(widthDp: Float, heightDp: Float, locationsRequested: Boolean): StoragePickerViewport = when {

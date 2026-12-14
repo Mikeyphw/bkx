@@ -1,11 +1,9 @@
 package com.mikeyphw.bkx.android.feature.home
 
-import com.mikeyphw.bkx.android.core.files.CapabilityState
 import com.mikeyphw.bkx.android.core.files.FilesystemBrowserUiState
 import com.mikeyphw.bkx.android.core.files.PickerProviderKind
 import com.mikeyphw.bkx.android.core.files.RemovableVolumePolicy
 import com.mikeyphw.bkx.android.core.files.StoragePickerPolicy
-import com.mikeyphw.bkx.android.core.files.StorageCapability
 import com.mikeyphw.bkx.android.core.files.StorageEndpoint
 import com.mikeyphw.bkx.android.core.files.StoragePickerChoice
 
@@ -15,7 +13,7 @@ internal enum class StorageLocationSection(val title: String) {
 }
 
 internal enum class StorageLocationPage(val title: String) {
-    Main("Storage locations"), Saved("Favorites / recent"), External("Open with another app"), Diagnostics("Storage diagnostics"),
+    Main("Storage locations"), Saved("Favorites"), Recent("Recent locations"), External("Open with another app"), Diagnostics("Storage diagnostics"),
 }
 
 internal data class StorageLocationItem(
@@ -80,15 +78,8 @@ internal object StoragePickerLocationPolicy {
             val report = observed?.capabilities?.takeIf { fresh && choice.enabled }
             val details = buildList {
                 if (kind == null) add(choice.path)
-                add(when {
-                    !fresh && endpoint is StorageEndpoint.RemovableVolume -> "Checking storage observations"
-                    endpoint is StorageEndpoint.PrivilegedPath || endpoint is StorageEndpoint.RemovableVolume && endpoint.privileged -> "Root access required"
-                    kind != null -> choice.routeLabel
-                    endpoint is StorageEndpoint.Rclone -> "Remote storage"
-                    else -> "Access checked when opened"
-                })
+                StorageAccessPolicy.catalog(state, choice)?.let { access -> add(access.summary) }
                 choice.unavailableReason?.let { add(it) }
-                if (choice.enabled && report?.get(StorageCapability.Write)?.state == CapabilityState.Unavailable) add("Write access unavailable")
                 report?.freeBytes?.let { bytes ->
                     val units = listOf("B", "KiB", "MiB", "GiB", "TiB")
                     var value = bytes.toDouble()

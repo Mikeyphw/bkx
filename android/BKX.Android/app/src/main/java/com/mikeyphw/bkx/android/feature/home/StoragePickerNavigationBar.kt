@@ -15,6 +15,11 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.selected
+import com.mikeyphw.bkx.android.R
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -43,6 +48,12 @@ internal fun StoragePickerNavigationBar(
     onEnterPath: () -> Unit,
     onToggleHidden: () -> Unit,
     onRefreshLocations: () -> Unit,
+    favorite: StorageFavoriteAction? = null,
+    onFavorite: () -> Unit = {},
+    onOpenFavorites: (() -> Unit)? = null,
+    onOpenRecent: (() -> Unit)? = null,
+    onOpenViewOptions: (() -> Unit)? = null,
+    canToggleHidden: Boolean = currentPath.isNotBlank(),
 ) {
     val crumbs = navigation.breadcrumbs
     val scroll = rememberLazyListState()
@@ -69,8 +80,9 @@ internal fun StoragePickerNavigationBar(
                         Text("Path")
                     }
                 }
+                if (favorite != null) StorageFavoriteToggle(favorite, onFavorite)
                 StorageNavigationMenu(currentPath, showHidden, refreshing, compactHeight,
-                    onEnterPath, onToggleHidden, onRefreshLocations,
+                    onEnterPath, onToggleHidden, onRefreshLocations, onOpenFavorites, onOpenRecent, onOpenViewOptions, canToggleHidden,
                     if (compactHeight) Modifier else Modifier.weight(1f))
             }
             if (!compactHeight) StorageBreadcrumbStrip(crumbs, scroll, onNavigate, Modifier.fillMaxWidth())
@@ -88,6 +100,10 @@ private fun StorageNavigationMenu(
     onEnterPath: () -> Unit,
     onToggleHidden: () -> Unit,
     onRefreshLocations: () -> Unit,
+    onOpenFavorites: (() -> Unit)?,
+    onOpenRecent: (() -> Unit)?,
+    onOpenViewOptions: (() -> Unit)?,
+    canToggleHidden: Boolean,
     modifier: Modifier,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
@@ -101,10 +117,16 @@ private fun StorageNavigationMenu(
                 onClick = { menuOpen = false; onEnterPath() },
                 modifier = Modifier.testTag("storage-picker-enter-path"),
             )
+            if (onOpenFavorites != null) DropdownMenuItem(text = { Text("Favorites") },
+                onClick = { menuOpen = false; onOpenFavorites() }, modifier = Modifier.testTag("storage-browser-favorites"))
+            if (onOpenRecent != null) DropdownMenuItem(text = { Text("Recent locations") },
+                onClick = { menuOpen = false; onOpenRecent() }, modifier = Modifier.testTag("storage-browser-recent"))
+            if (onOpenViewOptions != null) DropdownMenuItem(text = { Text("Search and sort") },
+                enabled = currentPath.isNotBlank(), onClick = { menuOpen = false; onOpenViewOptions() }, modifier = Modifier.testTag("storage-view-options"))
             DropdownMenuItem(
                 text = { Text(if (showHidden) "Hide dotfiles" else "Show dotfiles") },
-                enabled = currentPath.isNotBlank(),
-                onClick = { menuOpen = false; onToggleHidden() },
+                enabled = canToggleHidden,
+                onClick = { menuOpen = false; onToggleHidden() }, modifier = Modifier.testTag("storage-toggle-hidden"),
             )
             DropdownMenuItem(
                 text = { Text(if (refreshing) "Refreshing storage…" else "Refresh storage locations") },
@@ -148,5 +170,14 @@ private fun StorageBreadcrumbStrip(
                 }
             }
         }
+    }
+}
+
+@Composable
+internal fun StorageFavoriteToggle(action: StorageFavoriteAction, onToggle: () -> Unit) {
+    IconButton(onClick = onToggle, enabled = action.enabled,
+        modifier = Modifier.testTag("storage-current-favorite").semantics { selected = action.pinned }) {
+        Icon(painterResource(if (action.pinned) R.drawable.ic_storage_star_filled else R.drawable.ic_storage_star),
+            contentDescription = action.label)
     }
 }

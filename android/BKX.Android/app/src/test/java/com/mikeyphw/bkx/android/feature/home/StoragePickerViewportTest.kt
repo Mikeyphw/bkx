@@ -4,5 +4,6 @@ import org.junit.Test
 
 class StoragePickerViewportTest {
     @Test fun compactAndExpandedBoundaries() = StoragePickerViewportBehaviorCases.compactAndExpandedBoundaries()
+    @Test fun confirmationPathRespectsMeasuredHeightAndSelectionMode() = StoragePickerViewportBehaviorCases.confirmationPathRespectsMeasuredHeightAndSelectionMode()
     @Test fun compactNeverConfirmsHiddenFolder() = StoragePickerViewportBehaviorCases.compactNeverConfirmsHiddenFolder()
 }

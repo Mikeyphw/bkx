@@ -60,10 +60,12 @@ class StoragePickerLayoutInstrumentationTest {
         composeRule.onNodeWithTag("fixture-browser").assertIsDisplayed()
         composeRule.onNodeWithTag("fixture-locations").assertDoesNotExist()
         composeRule.onNodeWithTag("storage-picker-confirm-folder").assertIsEnabled()
+        composeRule.onNodeWithTag("storage-picker-confirmation-path").assertIsDisplayed()
         composeRule.onNodeWithTag("storage-picker-switch-pane").performClick()
         composeRule.onNodeWithTag("fixture-locations").assertIsDisplayed()
         composeRule.onNodeWithTag("fixture-browser").assertDoesNotExist()
         composeRule.onNodeWithTag("storage-picker-confirm-folder").assertDoesNotExist()
+        composeRule.onNodeWithTag("storage-picker-confirmation-path").assertDoesNotExist()
         composeRule.onNodeWithTag("storage-picker-footer").assertIsDisplayed()
         composeRule.onNodeWithTag("storage-picker-switch-pane").performClick()
         composeRule.onNodeWithTag("fixture-browser").assertIsDisplayed()
@@ -73,6 +75,23 @@ class StoragePickerLayoutInstrumentationTest {
             assertEquals(1, confirmations)
             assertEquals(1, cancellations)
         }
+    }
+
+    @Test fun shortViewportHidesPathButKeepsFolderAction() {
+        composeRule.setContent {
+            MaterialTheme {
+                Box(Modifier.size(320.dp, 210.dp)) {
+                    StoragePickerLayout(
+                        title = "Choose source", locationsRequested = false,
+                        onToggleLocations = {}, onCancel = {}, allowFolderSelection = true,
+                        canUseFolder = true, onUseFolder = {}, currentFolderLabel = "/storage/emulated/0",
+                        locations = {}, browser = {},
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithTag("storage-picker-confirmation-path").assertDoesNotExist()
+        composeRule.onNodeWithTag("storage-picker-confirm-folder").assertIsEnabled().assertIsDisplayed()
     }
 
     @Test fun sharedPickerPreservesExactFolderAndRejectsStaleListing() {

@@ -9,5 +9,6 @@ class VolumeBackupTriggerBehaviorTest {
     @Test fun removalAndInterruption() = VolumeBackupTriggerBehaviorCases.removalAndInterruption()
     @Test fun unavailableAndAmbiguousVolumes() = VolumeBackupTriggerBehaviorCases.unavailableAndAmbiguousVolumes()
     @Test fun productionDiscoveryIntegration() = VolumeBackupTriggerBehaviorCases.productionDiscoveryIntegration()
+    @Test fun uncertainPersistenceFence() = VolumeBackupTriggerBehaviorCases.uncertainPersistenceFence()
     @Test fun mountIdentityParserAndInvalidState() = VolumeBackupTriggerBehaviorCases.mountIdentityParserAndInvalidState()
 }

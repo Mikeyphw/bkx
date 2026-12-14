@@ -14,7 +14,8 @@ data class SafGrantRequest(
     val persistedAtEpochMillis: Long,
 ) {
     init {
-        require(uri.startsWith(CONTENT_URI_PREFIX)) { "Only content:// URIs can be persisted through SAF." }
+        // New grant requests must carry the same kind that the picker admitted.
+        if (kind == UserSelectionKind.Tree) StorageEndpoint.SafTree(uri) else StorageEndpoint.SafDocument(uri)
         require(read || write) { "Persisting a grant requires read and/or write access." }
     }
 }

@@ -19,12 +19,12 @@ sealed interface StorageEndpoint {
     }
 
     data class SafDocument(val uri: String) : StorageEndpoint {
-        init { requireContentUri(uri) }
+        init { requireContentUri(uri); require(!isProviderTreeRoot(uri)) { "A provider tree is not a document identity." } }
         override val route = StorageRoute.Saf
     }
 
     data class SafTree(val uri: String) : StorageEndpoint {
-        init { requireContentUri(uri) }
+        init { requireContentUri(uri); require(isProviderTreeRoot(uri)) { "Expected an exact provider tree root." } }
         override val route = StorageRoute.Saf
     }
 

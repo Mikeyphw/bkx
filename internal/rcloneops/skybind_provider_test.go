@@ -6,6 +6,24 @@ import (
 	"testing"
 )
 
+const reviewedAPI01Launcher = `#!/system/bin/sh
+# Skybind's public rclone command. The pinned native provider is separate from
+# this launcher; internal Skybind services execute the native provider directly.
+# RCLONE_CONFIG is the DEFAULT. An explicit upstream --config flag still wins.
+case "$0" in
+  /*) RCLONE_DIR=${0%/*} ;;
+  *) echo 'skybind rclone: absolute launcher path required' >&2; exit 127 ;;
+esac
+RCLONE_ENGINE="$RCLONE_DIR/skybind-rclone-engine"
+if [ ! -f "$RCLONE_ENGINE" ] || [ -L "$RCLONE_ENGINE" ] || [ ! -x "$RCLONE_ENGINE" ]; then
+  echo 'skybind rclone: native provider unavailable' >&2
+  exit 127
+fi
+RCLONE_CONFIG=/data/adb/skybind/config/rclone.conf
+export RCLONE_CONFIG
+exec "$RCLONE_ENGINE" "$@"
+`
+
 func TestAPI03SkybindProviderIsRootOnlySourceBoundAndOptIn(t *testing.T) {
 	root := t.TempDir()
 	if err := os.Chmod(root, 0700); err != nil {
@@ -19,7 +37,11 @@ func TestAPI03SkybindProviderIsRootOnlySourceBoundAndOptIn(t *testing.T) {
 		}
 	}
 	for _, name := range []string{"rclone", "skybind-rclone", "skybind-rclone-engine"} {
-		if err := os.WriteFile(filepath.Join(module, "system", "bin", name), []byte("fixture"), 0700); err != nil {
+		content := []byte(reviewedAPI01Launcher)
+		if name == "skybind-rclone-engine" {
+			content = []byte("fixture") // no native binary is executed by this test
+		}
+		if err := os.WriteFile(filepath.Join(module, "system", "bin", name), content, 0700); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -70,8 +92,28 @@ func TestAPI03SkybindProviderIsRootOnlySourceBoundAndOptIn(t *testing.T) {
 	if err := os.Remove(alias); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(alias, []byte("fixture"), 0700); err != nil {
+	if err := os.WriteFile(alias, []byte(reviewedAPI01Launcher), 0700); err != nil {
 		t.Fatal(err)
+	}
+	// Matching unknown aliases must be rejected, including seemingly valid
+	// wrappers that substitute their engine or configuration.
+	for _, unreviewed := range []string{"fixture", reviewedAPI01Launcher + "# modified\n", "#!/system/bin/sh\nexec /system/bin/rclone \"$@\"\n"} {
+		for _, path := range []string{launcher, alias} {
+			if err := os.WriteFile(path, []byte(unreviewed), 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := resolveFixture(0); err == nil {
+			t.Fatal("identical unreviewed aliases accepted")
+		}
+	}
+	for _, path := range []string{launcher, alias} {
+		if err := os.WriteFile(path, []byte(reviewedAPI01Launcher), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := resolveFixture(0); err != nil {
+		t.Fatalf("reviewed aliases refused: %v", err)
 	}
 	if err := os.Chmod(root, 0777); err != nil {
 		t.Fatal(err)

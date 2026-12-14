@@ -261,7 +261,10 @@ metadata = { read_only = true }
 [targets.bkx.jobs.rel11-rel13-infrastructure]
 runner = "command"
 command = ["python3", "-B", "-m", "unittest", "scripts/test_rel11_rel13.py", "-v"]
-inputs = [".github/workflows/ci.yml", "scripts/validate.sh", "scripts/test_rel11_rel13.py", "docs/release/BKX_RELEASE_ROADMAP_STATUS.json", "config/delivery-required-ci.json"]
+# REL08's source-presence/receipt checks transitively inspect release scripts,
+# contracts and source trees. Use conservative projections until native reuse
+# has reviewed the complete dependency graph.
+inputs = [".github/workflows/**", "scripts/**", "docs/release/**", "docs/r1/**", "config/**", "android/BKX.Android/**", "build-logic/**", "internal/**", ".devtool.toml"]
 metadata = { read_only = true }
 
 [targets.bkx.workflows]

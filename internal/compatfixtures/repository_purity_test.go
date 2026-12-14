@@ -18,33 +18,37 @@ var reviewedOperationalPython = map[string]bool{
 	"scripts/bkx-rel07-build-matching-instrumentation.py": true,
 	"scripts/bkx-rel07-qualify.py":                        true,
 	"scripts/bkx-rel08-evidence.py":                       true,
-	"scripts/bkx_apksigner_certificate.py":                true,
-	"scripts/produce-bkx-unsigned-candidates.py":          true,
-	"scripts/test-android-editions.py":                    true,
-	"scripts/test-bkx-go-android-executable.py":           true,
-	"scripts/test-bkx-rel03-gates.py":                     true,
-	"scripts/test-bkx-rel0405-producer.py":                true,
-	"scripts/test-bkx-rel05-agp-metadata-resolution.py":   true,
-	"scripts/test-bkx-rel05-apk-packaging-memory.py":      true,
-	"scripts/test-bkx-rel05-dispatch-422.py":              true,
-	"scripts/test-bkx-rel05-hf04-native-abi-contract.py":  true,
-	"scripts/test-bkx-rel06-handoff.py":                   true,
-	"scripts/test-bkx-rel07-hf01-termux-signer.py":        true,
-	"scripts/test-bkx-rel07-hf02-modern-package-path.py":  true,
-	"scripts/test-bkx-rel07-qualification.py":             true,
-	"scripts/test-bkx-rel08-evidence.py":                  true,
-	"scripts/test-bkx-rel09-ci-hf01.py":                   true,
-	"scripts/test-bkx-rel09-consolidated.py":              true,
-	"scripts/test_rel11_rel13.py":                         true,
-	"scripts/verify-android-editions.py":                  true,
-	"scripts/verify-android-provider-sdk.py":              true,
-	"scripts/verify-bclone-source-lock.py":                true,
-	"scripts/verify-bkx-go-android-executable.py":         true,
-	"scripts/verify-bkx-rel03-gates.py":                   true,
-	"scripts/verify-bkx-rel0405-producer.py":              true,
-	"scripts/verify-bkx-rel06-handoff.py":                 true,
-	"scripts/verify-bkx-rel07-qualification.py":           true,
-	"scripts/verify-bkx-rel08-evidence.py":                true,
+	// STG16: read-only owner-device evidence collector, not application runtime.
+	"scripts/bkx-stg16-device.py":                        true,
+	"scripts/test_stg16_qualification.py":                true,
+	"scripts/bkx_apksigner_certificate.py":               true,
+	"scripts/produce-bkx-unsigned-candidates.py":         true,
+	"scripts/test-android-editions.py":                   true,
+	"scripts/test-bkx-go-android-executable.py":          true,
+	"scripts/test-bkx-rel03-gates.py":                    true,
+	"scripts/test-bkx-rel0405-producer.py":               true,
+	"scripts/test-bkx-rel05-agp-metadata-resolution.py":  true,
+	"scripts/test-bkx-rel05-apk-packaging-memory.py":     true,
+	"scripts/test-bkx-rel05-dispatch-422.py":             true,
+	"scripts/test-bkx-rel05-hf04-native-abi-contract.py": true,
+	"scripts/test-bkx-rel06-handoff.py":                  true,
+	"scripts/test-bkx-rel07-hf01-termux-signer.py":       true,
+	"scripts/test-bkx-rel07-hf02-modern-package-path.py": true,
+	"scripts/test-bkx-rel07-qualification.py":            true,
+	"scripts/test_bkx_rel08_evidence.py":                 true,
+	"scripts/test-bkx-rel08-evidence.py":                 true,
+	"scripts/test-bkx-rel09-ci-hf01.py":                  true,
+	"scripts/test-bkx-rel09-consolidated.py":             true,
+	"scripts/test_rel11_rel13.py":                        true,
+	"scripts/verify-android-editions.py":                 true,
+	"scripts/verify-android-provider-sdk.py":             true,
+	"scripts/verify-bclone-source-lock.py":               true,
+	"scripts/verify-bkx-go-android-executable.py":        true,
+	"scripts/verify-bkx-rel03-gates.py":                  true,
+	"scripts/verify-bkx-rel0405-producer.py":             true,
+	"scripts/verify-bkx-rel06-handoff.py":                true,
+	"scripts/verify-bkx-rel07-qualification.py":          true,
+	"scripts/verify-bkx-rel08-evidence.py":               true,
 }
 
 func allowedOperationalPython(rel string) bool {
@@ -102,6 +106,19 @@ func TestProviderSDKValidationExceptionIsExact(t *testing.T) {
 	for _, path := range []string{"src/bkx/verify-android-provider-sdk.py", "scripts/verify-android-provider-sdk-copy.py", "scripts/runtime/verify-android-provider-sdk.py"} {
 		if allowedOperationalPython(path) {
 			t.Fatalf("unreviewed Python path accepted: %s", path)
+		}
+	}
+}
+
+func TestSTG16OperationalPythonExceptionIsExact(t *testing.T) {
+	for _, path := range []string{"scripts/bkx-stg16-device.py", "scripts/test_stg16_qualification.py", "scripts/test_bkx_rel08_evidence.py"} {
+		if !allowedOperationalPython(path) {
+			t.Fatal("reviewed evidence tool refused: " + path)
+		}
+	}
+	for _, path := range []string{"src/bkx/bkx-stg16-device.py", "scripts/bkx-stg16-device-copy.py", "scripts/runtime/bkx-stg16-device.py", "scripts/verify-stg16-hosted-roster.py"} {
+		if allowedOperationalPython(path) {
+			t.Fatal("unreviewed Python path accepted: " + path)
 		}
 	}
 }

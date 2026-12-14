@@ -87,6 +87,9 @@ object StoragePickerBehaviorCases {
         val browser = FilesystemBrowserUiState(open = true, target = source, currentPath = native.path, entries = listOf(folder, file, link), listedPath = native.path, requestId = "pick-1")
         check(browser.canUseCurrentFolder && browser.canSelect(file.path, false))
         check(!browser.canSelect(link.path, false) && !browser.canSelect("/other", false))
+        // Repeated or contradictory rows after pagination require a fresh listing.
+        check(!browser.copy(entries = browser.entries + file).canSelect(file.path, false))
+        check(!browser.copy(entries = browser.entries + file.copy(kind = FilesystemEntryKind.Symlink)).canSelect(file.path, false))
         check(!browser.canSelect(file.path, true) && !browser.canSelect(folder.path, false))
         check(!browser.canSelect(folder.path, true))
         check(browser.copy(currentPath = folder.path, listedPath = folder.path).canSelect(folder.path, true))

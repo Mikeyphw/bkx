@@ -41,6 +41,8 @@ data class ProviderStagedItem(
 
     init {
         require(ContentUriPathPolicy.isContentUri(sourceUri))
+        // Validate the typed identity at construction, not only when projected for display.
+        storageEndpoint
         require(displayName.isNotBlank())
         require(stagedPath.startsWith("/"))
         require(!ContentUriPathPolicy.isContentUri(stagedPath))
@@ -78,5 +80,5 @@ data class ProviderDocumentRef(val id: String, val name: String, val size: Long)
 
 data class ProviderStreamSelection(val ref: ProviderDocumentRef, val uri: String, val grant: PersistedUriGrantRecord?, val expiresAt: Long) {
     override fun toString(): String = "ProviderStreamSelection(ref=$ref, expiresAt=$expiresAt)"
-    init { require(ContentUriPathPolicy.isContentUri(uri) && !isProviderTreeRoot(uri)); require(grant == null || (grant.uri == uri && grant.read && grant.kind == UserSelectionKind.Document)); require(expiresAt > 0) }
+    init { StorageEndpoint.SafDocument(uri); require(grant == null || (grant.uri == uri && grant.read && grant.kind == UserSelectionKind.Document)); require(expiresAt > 0) }
 }

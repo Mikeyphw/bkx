@@ -29,6 +29,20 @@ object SavedStorageBehaviorCases {
         check(SavedStoragePolicy.persistPath("/storage/NEW/photos", fresh, false) == "bkx-volume://1234-abcd/photos")
         check(runCatching { SavedStoragePolicy.persistPath("/storage/OLD/photos", history, false) }.isFailure)
         check(runCatching { SavedStoragePolicy.persistPath("/storage/NEW/photos", history, false) }.isFailure)
+        // Even with a unique UUID, a contradictory root observation is not an identity.
+        val ref = requireNotNull(SavedStoragePolicy.reference("bkx-volume://1234-abcd/photos", false))
+        val contradictory = listOf(live, entry("/storage/NEW", "replacement"))
+        check(RemovableVolumePolicy.containingMount("/storage/NEW/photos", contradictory) == null)
+        check(runCatching { SavedStoragePolicy.persistPath("/storage/NEW/photos", contradictory, false) }.isFailure)
+        check(runCatching { SavedStoragePolicy.resolveVolume(ref, contradictory) }.isFailure)
+        check(runCatching { SavedStoragePolicy.resolveVolume(ref.copy(relative = "../escape"), fresh) }.isFailure)
+        check(runCatching { SavedStoragePolicy.resolveVolume(ref.copy(uuid = "other"), fresh) }.isFailure)
+        val secondary = StorageCatalogEntry("native", StorageCapabilityReport(StorageEndpoint.NativePath("/storage/NEW")))
+        check(runCatching { SavedStoragePolicy.resolveVolume(ref, listOf(live, secondary)) }.isFailure)
+        val denied = StorageCatalogEntry("denied", StorageCapabilityReport(live.endpoint, mapOf(
+            StorageCapability.Read to CapabilityAssessment(CapabilityState.Unavailable, "denied"))))
+        check(runCatching { SavedStoragePolicy.resolveVolume(ref, listOf(denied)) }.isFailure)
+        check(runCatching { SavedStoragePolicy.persistPath("/storage/NEW/photos", listOf(denied), false) }.isFailure)
         listOf("/data/user/0/app/cache/bkx/provider-staging", "/data/user/0/app/files/bkx-provider-output", "/data/user/0/app/files/bkx/requests", "/data/user/0/app/files/bkx/requests/x", "/data/user/0/app/cache/bkx/a/../provider-staging").forEach {
             check(runCatching { SavedStoragePolicy.requirePersistablePath(it) }.isFailure)
             check(runCatching { SavedStoragePolicy.persistPath(it, emptyList(), false) }.isFailure)

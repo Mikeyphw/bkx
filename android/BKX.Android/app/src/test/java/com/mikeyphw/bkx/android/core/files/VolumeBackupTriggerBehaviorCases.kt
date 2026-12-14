@@ -75,6 +75,7 @@ object VolumeBackupTriggerBehaviorCases {
         check(VolumeBackupTrigger.exactVolume(binding.uuid, listOf(catalog(write = false)), false) != null)
         check(VolumeBackupTrigger.exactVolume(binding.uuid, listOf(catalog(read = false)), false) == null)
         check(VolumeBackupTrigger.exactVolume(binding.uuid, listOf(catalog(privileged = true)), true) == null)
+        check(VolumeBackupTrigger.exactVolume(binding.uuid, listOf(catalog(), catalog(uuid = "replacement")), true) == null)
     }
     fun productionDiscoveryIntegration() {
         val endpoint = StorageEndpoint.RemovableVolume(mount.root, binding.uuid)
@@ -99,14 +100,36 @@ object VolumeBackupTriggerBehaviorCases {
         check(VolumeBackupTrigger.mountId(mount.root, listOf(row.replace(mount.root, "${mount.root}-other"))) == null)
         check(VolumeBackupTrigger.mountId(mount.root, listOf("bad row")) == null)
         check(VolumeBackupTrigger.mountId(mount.root, listOf(row.replace("44 22", "bad 22"))) == null)
+        val unrelated = row.replace(mount.root, "/other")
+        check(VolumeBackupTrigger.mountAbsent(mount.root, listOf(unrelated)))
+        check(!VolumeBackupTrigger.mountAbsent(mount.root, emptyList()))
+        check(!VolumeBackupTrigger.mountAbsent(mount.root, listOf(row)))
+        check(!VolumeBackupTrigger.mountAbsent(mount.root, listOf(unrelated, "bad row")))
+        check(!VolumeBackupTrigger.mountAbsent(mount.root, listOf(unrelated, unrelated)))
+        check(VolumeBackupTrigger.mountId(mount.root, listOf(row, "44 22 0:19 / ${mount.root}")) == null)
+        check(VolumeBackupTrigger.mountId(mount.root, listOf(row.replace("0:19", "invalid"))) == null)
+        check(VolumeBackupTrigger.mountId(mount.root, listOf(row.replace("rw -", "rw shared:4 -"))) == 44L)
         check(runCatching { enabled().copy(phase = VolumeTriggerPhase.Armed) }.isFailure)
         check(runCatching { queued().copy(token = null) }.isFailure)
         check(runCatching { enabled().copy(schedulerId = 1) }.isFailure)
         check(runCatching { mount.copy(root = "/storage/emulated/0") }.isFailure)
     }
+    fun uncertainPersistenceFence() {
+        val healthy = VolumeTriggerWriteFence()
+        healthy.commit { true }
+        healthy.checkReadable()
+        for (write in listOf<() -> Boolean>({ false }, { error("uncertain commit") })) {
+            val fence = VolumeTriggerWriteFence()
+            check(runCatching { fence.commit(write) }.isFailure)
+            check(runCatching { fence.checkReadable() }.isFailure)
+            var retried = false
+            check(runCatching { fence.commit { retried = true; true } }.isFailure)
+            check(!retried)
+        }
+    }
     @JvmStatic fun main(args: Array<String>) {
         optInAndRemoval(); matchingAndDuplicateEvents(); revisionGenerationAndTimeout()
-        removalAndInterruption(); unavailableAndAmbiguousVolumes(); productionDiscoveryIntegration(); mountIdentityParserAndInvalidState()
-        println("STG13/STG15 authorized volume backup trigger: 7 groups PASS")
+        removalAndInterruption(); unavailableAndAmbiguousVolumes(); productionDiscoveryIntegration(); mountIdentityParserAndInvalidState(); uncertainPersistenceFence()
+        println("STG13/STG15 authorized volume backup trigger: 8 groups PASS")
     }
 }

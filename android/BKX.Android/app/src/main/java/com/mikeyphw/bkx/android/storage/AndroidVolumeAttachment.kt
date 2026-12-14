@@ -37,7 +37,7 @@ internal class AndroidVolumeAttachment(context: Context) {
         val gone = setOf(Environment.MEDIA_UNMOUNTED, Environment.MEDIA_REMOVED, Environment.MEDIA_BAD_REMOVAL)
         val liveAtPath = manager.getStorageVolume(File(root))
         val rows = mountRows() ?: return false
-        if (rows.any { it.split(' ').getOrNull(4) == root }) return false
+        if (!VolumeBackupTrigger.mountAbsent(root, rows)) return false
         (liveAtPath == null || liveAtPath.state in gone) && (matches.isEmpty() || (matches.size == 1 && matches.single().state in gone))
     }.getOrDefault(false)
 

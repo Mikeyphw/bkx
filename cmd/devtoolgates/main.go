@@ -130,14 +130,21 @@ func r1Checks(root string) ([]check, error) {
 }
 
 func main() {
-	if len(os.Args) != 2 || (os.Args[1] != "actions" && os.Args[1] != "r1") {
-		fmt.Fprintln(os.Stderr, "usage: go run ./cmd/devtoolgates {actions|r1}")
+	if len(os.Args) != 2 || (os.Args[1] != "actions" && os.Args[1] != "r1" && os.Args[1] != "storage-hosted") {
+		fmt.Fprintln(os.Stderr, "usage: go run ./cmd/devtoolgates {actions|r1|storage-hosted}")
 		os.Exit(2)
 	}
 	root, err := repoRoot()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
+	}
+	if os.Args[1] == "storage-hosted" {
+		if err := verifyStorageHosted(root); err != nil {
+			fmt.Fprintln(os.Stderr, "FAIL_STORAGE_HOSTED:", err)
+			os.Exit(2)
+		}
+		return
 	}
 	var checks []check
 	if os.Args[1] == "actions" {

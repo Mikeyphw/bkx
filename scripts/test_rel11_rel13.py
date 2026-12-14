@@ -118,7 +118,67 @@ fi
                 self.assertEqual(calls, [])
 
 
+def ci_dispatch_contract(workflow):
+    """Require the reviewed trigger/group semantics without a YAML dependency."""
+    expected = (
+        "on:\n"
+        "  push:\n"
+        "    branches:\n"
+        "      - main\n"
+        "  pull_request:\n"
+        "  workflow_dispatch:\n"
+        "concurrency:\n"
+        "  group: ci-${{ github.workflow }}-${{ github.event_name }}-"
+        "${{ github.event_name == 'pull_request' && github.ref || github.run_id }}\n"
+        "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n"
+    )
+    # Restrict the entire top-level dispatch section (not mere substring presence).
+    # Ignore blank lines and full-line comments only. Additional triggers, filters,
+    # duplicate keys, expressions, or per-event overrides must be reviewed anew.
+    start = workflow.split("\non:\n", 1)
+    if len(start) != 2 or start[0].strip() != "name: CI":
+        return False
+    section = start[1].split("\npermissions:\n", 1)
+    if len(section) != 2:
+        return False
+    canonical = "on:\n" + "".join(
+        line + "\n" for line in section[0].splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    )
+    if canonical != expected:
+        return False
+    # A later duplicate top-level key must not override the reviewed section.
+    return all(len(re.findall(r"(?m)^" + key + r":", workflow)) == 1
+               for key in ("on", "concurrency", "permissions", "jobs"))
+
+
 class WorkflowTests(unittest.TestCase):
+    def test_ci_dispatch_scope_and_concurrency(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        self.assertTrue(ci_dispatch_contract(ci))
+
+    def test_ci_dispatch_rejects_regressions(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        for old, new in (
+            ("    branches:\n      - main\n", ""),
+            ("      - main\n", "      - main\n      - '**'\n"),
+            ("  pull_request:\n", "  pull_request:\n    branches: [main]\n"),
+            ("  workflow_dispatch:\n", ""),
+            ("  workflow_dispatch:\n", "  workflow_dispatch:\n  pull_request_target:\n"),
+            ("-${{ github.event_name }}-", "-"),
+            ("github.ref || github.run_id", "github.ref || github.ref"),
+            ("github.ref || github.run_id", "github.run_id || github.ref"),
+            ("cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+             "cancel-in-progress: true"),
+            ("cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+             "cancel-in-progress: false"),
+            ("\njobs:\n", "\nconcurrency:\n  group: global\njobs:\n"),
+        ):
+            with self.subTest(old=old, new=new):
+                changed = ci.replace(old, new, 1)
+                self.assertNotEqual(changed, ci)
+                self.assertFalse(ci_dispatch_contract(changed))
+
     def test_required_contexts_fail_closed(self):
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
         jobs = dict(re.findall(r"(?ms)^  ([a-z][a-z0-9-]+):\n(.*?)(?=^  [a-z][a-z0-9-]+:\n|\Z)", ci.split("\njobs:\n", 1)[1]))
@@ -176,6 +236,20 @@ class WorkflowTests(unittest.TestCase):
             self.assertFalse(record["release_qualified"])
         self.assertEqual(status["qualification_reuse"]["source_reuse"], "PENDING_REVIEWED_PUBLISHED_POLICY")
         self.assertEqual(status["qualification_reuse"]["ci24"], "PENDING_INDEPENDENT_ADMISSION")
+
+
+def load_tests(loader, tests, pattern):
+    # Keep the existing reviewed CI interpreter invocation. Run REL08/RM16
+    # receipt regressions in that same source-preflight and Devtool lane.
+    for name, file in (("rel08_phase1_regressions", "test_bkx_rel08_evidence.py"),
+                       ("stg16_qualification_regressions", "test_stg16_qualification.py")):
+        spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / file)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Regression suite unavailable: {file}")
+        suite_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(suite_module)
+        tests.addTests(loader.loadTestsFromModule(suite_module, pattern=pattern))
+    return tests
 
 
 if __name__ == "__main__":

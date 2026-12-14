@@ -86,15 +86,47 @@ internal object VolumeBackupTrigger {
             entry.capabilities[StorageCapability.List].state == CapabilityState.Unavailable ||
             entry.capabilities[StorageCapability.Read].state == CapabilityState.Unavailable ||
             (write && entry.capabilities[StorageCapability.Write].state == CapabilityState.Unavailable)) return null
-        return (entry.endpoint as StorageEndpoint.RemovableVolume).takeIf { RemovableVolumePolicy.publicRoot(it.mountPath) == it.mountPath }
+        return (entry.endpoint as StorageEndpoint.RemovableVolume).takeIf {
+            RemovableVolumePolicy.publicRoot(it.mountPath) == it.mountPath &&
+                RemovableVolumePolicy.observedSelection(it.mountPath, catalog) == entry
+        }
     }
 
-    /** Bounded exact mountpoint lookup; stacked/escaped/ambiguous entries refuse. */
-    fun mountId(root: String, lines: List<String>): Long? {
-        if (RemovableVolumePolicy.publicRoot(root) != root || lines.size > 8192 || root.any { it.isWhitespace() || it == '\\' }) return null
-        val rows = lines.map { it.split(' ') }.filter { it.size >= 10 && it[4] == root }
-        val row = rows.singleOrNull() ?: return null
-        if (row.indexOf("-") < 6) return null
-        return row[0].toLongOrNull()?.takeIf { it > 0 }
+    /** Parse the bounded kernel roster before treating a missing row as absence.
+     * A malformed or duplicate-ID table is unknown, not a removal observation. */
+    private fun mountRoster(root: String, lines: List<String>): List<Long>? {
+        if (RemovableVolumePolicy.publicRoot(root) != root || lines.isEmpty() || lines.size > 8192 || root.any { it.isWhitespace() || it == '\\' }) return null
+        val ids = mutableSetOf<Long>()
+        val matches = mutableListOf<Long>()
+        for (line in lines) {
+            val row = line.split(' ')
+            if (row.size < 10 || row.any { it.isEmpty() }) return null
+            val separator = row.indexOf("-")
+            if (separator < 6 || separator != row.size - 4) return null
+            val id = row[0].toLongOrNull()?.takeIf { it > 0 } ?: return null
+            if (row[1].toLongOrNull()?.let { it > 0 } != true || !row[2].matches(Regex("[0-9]+:[0-9]+")) || !row[3].startsWith('/') || !row[4].startsWith('/') || !ids.add(id)) return null
+            if (row[4] == root) matches += id
+        }
+        return matches
+    }
+
+    /** Stacked mountpoints cannot authorize an attachment or prove absence. */
+    fun mountId(root: String, lines: List<String>): Long? = mountRoster(root, lines)?.singleOrNull()
+    fun mountAbsent(root: String, lines: List<String>): Boolean = mountRoster(root, lines)?.isEmpty() == true
+}
+
+/** A failed SharedPreferences commit can still change its memory cache. Both
+ * false and exceptional results fence further authorization in this process. */
+internal class VolumeTriggerWriteFence {
+    private var failed = false
+    fun checkReadable() = check(!failed) { "Volume trigger persistence is uncertain; restart and review." }
+    fun commit(write: () -> Boolean) {
+        checkReadable()
+        try {
+            check(write()) { "Could not persist the volume trigger. No job was authorized." }
+        } catch (error: Exception) {
+            failed = true
+            throw error
+        }
     }
 }

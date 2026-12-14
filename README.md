@@ -164,3 +164,7 @@ GO19 is the final roadmap reconciliation seal. It checks the frozen CLI/protocol
 ### Post-migration GO20
 
 GO20 establishes the maintenance baseline after the GO19 final audit. Migration-only CLI/bridge scaffolding and phase-numbered validators are retired; immutable compatibility/audit evidence remains. Use `bash ./scripts/validate.sh` for the canonical repository seal.
+
+### Hosted signed Android releases (REL14)
+
+The dedicated GitHub Actions signing route uses a new BKX release key stored in GitHub Secrets and a separately pinned public certificate fingerprint. Local LIFE enrollment is not required for this route. See [REL14 hosted signing](docs/release/REL14_HOSTED_SIGNING.md) for configuration, exact-main dispatch and immutable signed-pair recovery.

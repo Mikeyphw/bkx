@@ -57,7 +57,8 @@
       "note": "Fresh source gate runs once per CI execution; historical required jobs preserve failure semantics. QRE/CI24 require separately reviewed admission."
     },
     "REL-14": {
-      "status": "PENDING_FUTURE_EXACT_SOURCE_DUAL_APK"
+      "status": "SOURCE_IMPLEMENTED_HOSTED_SIGNING_ACCEPTANCE_PENDING",
+      "note": "Owner-selected new dedicated GitHub Secrets signer. Exact-main CI, reusable unsigned builder, isolated signing, independent pair validation and immutable recovery; real hosted APKs and owner recovery pending."
     },
     "REL-15": {
       "status": "PENDING_FUTURE_DEVICE_AND_RELEASE_QUALIFICATION"
@@ -68,7 +69,8 @@
     "exact_apk_pair": "PENDING",
     "github_actions": "PENDING",
     "life_signing": "PENDING",
-    "skybind_device": "PENDING"
+    "skybind_device": "PENDING",
+    "hosted_signing": "PENDING"
   },
   "note": "Historical hosted and signing observations are not successor-source acceptance. REL14/15 require fresh exact-source dual APK, import, LIFE, device and Skybind evidence; the existing independent release gates remain PENDING.",
   "historical_evidence": [
@@ -191,6 +193,14 @@
     "volume_trigger_mount_roster_and_persistence_fence": true,
     "volume_trigger_commit_revalidation": true,
     "stg16_started": false,
+    "device_qualified": false,
+    "release_qualified": false
+  },
+  "rel14_signing_policy": {
+    "mode": "github-hosted-dedicated-key",
+    "legacy_life_release_route_required": false,
+    "public_certificate_pin": "BKX_SIGNER_SHA256",
+    "hosted_pair_verified": false,
     "device_qualified": false,
     "release_qualified": false
   }

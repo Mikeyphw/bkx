@@ -19,8 +19,13 @@ var reviewedOperationalPython = map[string]bool{
 	"scripts/bkx-rel07-qualify.py":                        true,
 	"scripts/bkx-rel08-evidence.py":                       true,
 	// STG16: read-only owner-device evidence collector, not application runtime.
-	"scripts/bkx-stg16-device.py":                        true,
-	"scripts/test_stg16_qualification.py":                true,
+	"scripts/bkx-stg16-device.py":         true,
+	"scripts/test_stg16_qualification.py": true,
+	// REL14: hosted release and immutable artifact tools only, not application runtime.
+	"scripts/bkx_hosted_artifacts.py":                    true,
+	"scripts/sign_bkx_hosted_pair.py":                    true,
+	"scripts/test_rel14_hosted_artifacts.py":             true,
+	"scripts/test_rel14_hosted_signing.py":               true,
 	"scripts/bkx_apksigner_certificate.py":               true,
 	"scripts/produce-bkx-unsigned-candidates.py":         true,
 	"scripts/test-android-editions.py":                   true,
@@ -66,7 +71,7 @@ func reviewedRuntimePythonHook(text string) bool {
 // The source CI lane may invoke exactly the reviewed infrastructure unittest.
 // Removing that one complete line leaves every existing Python-runtime ban intact.
 func reviewedCIPythonHook(text string) (string, bool) {
-	const invocation = "        run: python3 -B -m unittest scripts/test_rel11_rel13.py -v"
+	const invocation = "        run: python3 -B -m unittest scripts/test_rel11_rel13.py scripts/test_rel14_hosted_signing.py scripts/test_rel14_hosted_artifacts.py -v"
 	lines := strings.Split(text, "\n")
 	count := 0
 	for i, line := range lines {
@@ -80,7 +85,7 @@ func reviewedCIPythonHook(text string) (string, bool) {
 }
 
 func TestReviewedCIPythonHookIsExact(t *testing.T) {
-	const invocation = "        run: python3 -B -m unittest scripts/test_rel11_rel13.py -v\n"
+	const invocation = "        run: python3 -B -m unittest scripts/test_rel11_rel13.py scripts/test_rel14_hosted_signing.py scripts/test_rel14_hosted_artifacts.py -v\n"
 	for name, text := range map[string]string{
 		"missing":       "",
 		"duplicated":    invocation + invocation,
@@ -117,6 +122,19 @@ func TestSTG16OperationalPythonExceptionIsExact(t *testing.T) {
 		}
 	}
 	for _, path := range []string{"src/bkx/bkx-stg16-device.py", "scripts/bkx-stg16-device-copy.py", "scripts/runtime/bkx-stg16-device.py", "scripts/verify-stg16-hosted-roster.py"} {
+		if allowedOperationalPython(path) {
+			t.Fatal("unreviewed Python path accepted: " + path)
+		}
+	}
+}
+
+func TestREL14OperationalPythonExceptionIsExact(t *testing.T) {
+	for _, path := range []string{"scripts/bkx_hosted_artifacts.py", "scripts/sign_bkx_hosted_pair.py", "scripts/test_rel14_hosted_artifacts.py", "scripts/test_rel14_hosted_signing.py"} {
+		if !allowedOperationalPython(path) {
+			t.Fatal("reviewed hosted release tool refused: " + path)
+		}
+	}
+	for _, path := range []string{"src/bkx/sign_bkx_hosted_pair.py", "scripts/sign_bkx_hosted_pair-copy.py", "scripts/runtime/bkx_hosted_artifacts.py", "scripts/test_rel14_extra.py"} {
 		if allowedOperationalPython(path) {
 			t.Fatal("unreviewed Python path accepted: " + path)
 		}

@@ -148,7 +148,13 @@ func (r *Registry) Take(id, op string, refs []Ref, cancelled func() bool) (map[s
 	acquired := false
 	defer func() {
 		if !acquired {
-			r.Finish(id)
+			// A concurrent Finish followed by a new Offer may have rebound this
+			// ID. Failed acquisition only owns the exact frozen batch.
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if r.batches[id] == b {
+				r.drop(id, b)
+			}
 		}
 	}()
 	result := map[string]*Source{}

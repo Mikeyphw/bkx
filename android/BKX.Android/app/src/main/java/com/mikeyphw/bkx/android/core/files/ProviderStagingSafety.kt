@@ -51,9 +51,15 @@ internal fun validProviderLease(root: File, id: String, path: String, expiry: Lo
     val dir = providerLeaseDirectory(root, id) ?: return false
     return runCatching {
         val marker = File(dir, PROVIDER_LEASE_MARKER)
-        val file = File(path).canonicalFile
-        marker.canonicalFile == marker && marker.isFile && marker.length() in 1L..20L &&
-            marker.readText().toLongOrNull() == expiry && file.parentFile == dir && file != marker &&
-            File(path).name == file.name && (file.isFile || file.isDirectory)
+        val requested = File(path)
+        val file = File(dir, requested.name)
+        // Android may expose its private cache root through an app-owned alias.
+        // Accept only that exact spelling or the canonical direct child, never
+        // a sibling lease, dot traversal or a symlink in the requested path.
+        val original = File(File(root.absoluteFile, id), requested.name)
+        (path == file.path || path == original.path) && file.canonicalFile == file &&
+            marker.canonicalFile == marker && marker.isFile && marker.length() in 1L..20L &&
+            marker.readText().toLongOrNull() == expiry && file != marker &&
+            (file.isFile || file.isDirectory)
     }.getOrDefault(false)
 }

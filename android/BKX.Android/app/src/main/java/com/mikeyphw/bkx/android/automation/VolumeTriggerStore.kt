@@ -6,6 +6,7 @@ import com.mikeyphw.bkx.android.core.files.VolumeBackupBinding
 import com.mikeyphw.bkx.android.core.files.VolumeBackupTrigger
 import com.mikeyphw.bkx.android.core.files.VolumeTriggerPhase
 import com.mikeyphw.bkx.android.core.files.VolumeTriggerRule
+import com.mikeyphw.bkx.android.core.files.VolumeTriggerWriteFence
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -39,7 +40,7 @@ internal class VolumeTriggerStore(context: Context) {
     }
 
     private fun read(): Document {
-        check(!writeFailed) { "Volume trigger persistence is uncertain; restart and review." }
+        writeFence.checkReadable()
         val raw = prefs.getString("document", null) ?: return Document(VolumeBackupTrigger.ID_RANGE.first, emptyList())
         check(raw.length <= 256 * 1024)
         val data = JSONObject(raw)
@@ -65,11 +66,9 @@ internal class VolumeTriggerStore(context: Context) {
                 .put("scheduler", rule.schedulerId).put("phase", rule.phase.name).put("token", rule.token ?: JSONObject.NULL).put("issued", rule.issuedElapsedMs)
                 .put("mount", rule.attachment?.let { JSONObject().put("root", it.root).put("id", it.mountId).put("device", it.device).put("inode", it.inode) } ?: JSONObject.NULL))
         }
-        if (!prefs.edit().putString("document", JSONObject().put("schema", 1).put("next", doc.next).put("rules", rows).toString()).commit()) {
-            writeFailed = true
-            error("Could not persist the volume trigger. No job was authorized.")
-        }
+        val document = JSONObject().put("schema", 1).put("next", doc.next).put("rules", rows).toString()
+        writeFence.commit { prefs.edit().putString("document", document).commit() }
     }
 
-    companion object { private val lock = Any(); private var writeFailed = false }
+    companion object { private val lock = Any(); private val writeFence = VolumeTriggerWriteFence() }
 }

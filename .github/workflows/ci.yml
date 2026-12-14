@@ -2,7 +2,16 @@ name: CI
 
 on:
   push:
+    branches:
+      - main
   pull_request:
+  workflow_dispatch:
+
+# Cancel superseded PR checks, never another PR or an independent post-merge
+# or manual run. Each main push retains its own exact-source evidence.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -102,6 +111,7 @@ jobs:
             :app:lintEmbeddedDebug :app:lintLiteDebug \
             :app:lintEmbeddedRelease :app:lintLiteRelease \
             --no-daemon --stacktrace
+          go run ./cmd/devtoolgates storage-hosted
 
       # Preserve lint diagnostics on failure; normal lintEmbeddedDebug/lintEmbeddedRelease/lintLiteRelease remain strict gates.
       - name: Print full Android Lint error reports

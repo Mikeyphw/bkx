@@ -39,8 +39,11 @@ FILES={
 SUCCESSOR_FILES={
  'REL-09':['docs/release/REL09_CONSOLIDATED_GO_STARTUP_AND_TEST_SIGNING_HOTFIX.md','scripts/bkx-rel07-build-matching-instrumentation.py'],
  'REL-10':['docs/release/REL10_DEVICE_ROOT_MARKER_AND_TEST_PROVENANCE.md','scripts/bkx-rel07-qualify.py'],
- 'REL-11':['docs/release/REL11_REL13_DEVTOOL_SKYBIND_CI.md','.devtool.toml','config/delivery-required-ci.json'],
- 'REL-12':['internal/rcloneops/skybind_provider.go','docs/r1/SKYBIND_API03_ROOT_RCLONE_CONSUMER_20261026.md'],
+ 'REL-11':['docs/release/REL11_REL13_DEVTOOL_SKYBIND_CI.md','.devtool.toml','config/delivery-required-ci.json',
+           'scripts/bkx-audit-rm16-receipts.py','scripts/test-bkx-rel08-evidence.py','scripts/test_bkx_rel08_evidence.py'],
+ 'REL-12':['internal/rcloneops/skybind_provider.go','internal/rcloneops/skybind_provider_test.go',
+           'docs/r1/SKYBIND_API03_ROOT_RCLONE_CONSUMER_20261026.md',
+           'android/BKX.Android/app/src/main/java/com/mikeyphw/bkx/android/r1/SkybindR1ReadClient.kt'],
  'REL-13':['.github/workflows/ci.yml','scripts/validate.sh','scripts/test_rel11_rel13.py','internal/compatfixtures/repository_purity_test.go'],
 }
 
@@ -99,9 +102,12 @@ def source_manifest():
 
 def build(opts):
     source_sha,clean,promises=source_manifest()
+    source_tree=subprocess.run(['git','rev-parse',source_sha+'^{tree}'],cwd=ROOT,
+                               capture_output=True,text=True,check=True).stdout.strip()
+    require(SHA40.fullmatch(source_tree),'BKX source tree unavailable')
     gates={name:{'status':'PENDING','authority':'NOT_SUPPLIED'} for name in GATES}
     gates['source_contract']={'status':'SOURCE_ONLY','authority':'BKX tracked source',
-                              'source_sha':source_sha,'clean_checkout':clean}
+                              'source_sha':source_sha,'source_tree':source_tree,'clean_checkout':clean}
     sources={}
     imported=signed=pair=None
     input_paths={'github':opts.github_json,'import':opts.import_json,'sign':opts.sign_json,
@@ -111,6 +117,10 @@ def build(opts):
                  'instrumentation_lite':opts.instrumentation_lite_json,
                  'runtime_embedded':opts.runtime_embedded_json,
                  'runtime_lite':opts.runtime_lite_json}
+    # A dirty checkout can be inventoried, but no supplied runtime receipt
+    # may be associated with its uncommitted source using HEAD alone.
+    require(clean or not (any(input_paths.values()) or opts.gradle_json),
+            'External receipt reconciliation requires a clean source checkout')
     docs={}
     for kind,value in input_paths.items():
         if value:
@@ -125,7 +135,8 @@ def build(opts):
         gates['hosted_dual_unsigned']={'status':'RECEIPT_VERIFIED','authority':'Devtool ACTIONS-10/RM-16',
            'source_sha':valid['source_sha'],'run_id':valid['run_id'],'run_attempt':valid['run_attempt']}
         gates['life_dual_signed']={'status':'RECEIPT_VERIFIED','authority':'Devtool native LIFE',
-           'signer_sha256':valid['signer_sha256'],'signed_distinct':True}
+           'signer_sha256':valid['signer_sha256'],'signed_distinct':True,
+           'source_attested':False,'receipt_consistency_only':True}
     if 'github' in docs:
         gh=docs['github']
         require(imported is not None,'A GitHub receipt alone cannot qualify unsigned artifacts')
@@ -197,7 +208,7 @@ def build(opts):
                               'authority':'hosted Gradle','receipt_sha256':sources['gradle']['sha256']}
     return {'schema':'bkx-rel08-evidence-index-v1',
             'captured_at_utc':time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),
-            'source_sha':source_sha,'source_checkout_clean':clean,
+            'source_sha':source_sha,'source_tree':source_tree,'source_checkout_clean':clean,
             'roadmap_promises':promises,'successor_promises':tracked_promises(SUCCESSOR_FILES),'gates':gates,'receipt_inputs':sources,
             'blockers':[k for k,v in gates.items() if v['status'] not in ('RECEIPT_VERIFIED','SOURCE_ONLY')],
             'overall':'BLOCKED_EXTERNAL_QUALIFICATION',

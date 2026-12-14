@@ -1,0 +1,25 @@
+{
+  "schema": "bkx.storage-device-cases.v1",
+  "editions": ["embedded", "lite"],
+  "cases": {
+    "usb-fat32": "On disposable USB OTG FAT32 media, browse, archive and restore a fixture, verify file hashes, archive over 4 GiB splits within 4294967295 bytes, oversized individual restore/transfer refuses before mutation.",
+    "usb-exfat": "On disposable USB OTG exFAT media, browse, archive, restore and transfer a file larger than 4 GiB; verify hashes and observed metadata limitations.",
+    "sd-fat32": "Repeat USB FAT32 checks on physical removable SD; verify discovered route and size/capacity limits.",
+    "sd-exfat": "Repeat USB exFAT checks on physical removable SD; verify discovered route and size/capacity limits.",
+    "readonly-capacity": "Observe read-only and insufficient-capacity destinations; read access may remain available, writes refuse without partial success or replacement.",
+    "disconnect-backup": "Detach selected disposable media during archive creation and publication; no false success, no overwrite of replacement media, retain unresolved recovery evidence.",
+    "disconnect-restore-transfer": "Detach during restore and non-destructive transfer; verify no writes to replacement mount and no unreviewed replay.",
+    "saf-source-persist": "Select SAF document and tree including mixed local/provider inputs, restart BKX and verify persistent read grant and archive hashes; transient selection is not saved as durable grant.",
+    "saf-destination-persist": "Choose writable SAF tree, create split archive, reopen all parts and compare hashes; restart and verify saved selection, no output outside chosen tree.",
+    "saf-revocation": "Revoke test grants using platform/provider controls, reopen favorite and run saved job; verify explicit reselection/refusal, no silent grant or fallback.",
+    "provider-stream": "Use a provider supporting direct descriptor reads and one requiring staging; inspect archive and create backup, verify content, cancellation and bounded staging cleanup.",
+    "mixplorer-nonroot": "On non-rooted device or root denied for BKX, use MiXplorer document/tree picker, verify transient result and cancellation behavior, no root escalation.",
+    "mixplorer-root": "On rooted device with owner-controlled authorization, exercise MiXplorer and native picker; SAF permission remains scoped and root fallback is explicit.",
+    "privileged-volume": "With authorized root and disposable media, browse privileged mount, test read-only and nested/replacement mount refusal; revoke root and verify fail-closed selection.",
+    "volume-relocation": "Save a job and pin favorite, detach/reinsert same UUID at changed observed mount path if platform permits; verify fresh resolution, then wrong/ambiguous UUID refusal and no silent substitution.",
+    "usb-trigger": "Opt in while mounted, verify no immediate backup; remove/reinsert, verify one revision-bound job, duplicate broadcasts and edited/disabled jobs do not dispatch.",
+    "usb-trigger-interruption": "Interrupt queued or active USB-triggered job by removal and process death; after restart verify no automatic replay, retained evidence and explicit review.",
+    "process-death-publication": "Kill BKX during a disposable archive publication, restart, verify journal/refusal and no overwrite; only an independently verified durable completed decision may reconcile.",
+    "favorites-history": "Exercise favorites/recent locations, revoked provider and disconnected volume, clear history separately, inspect redacted diagnostics and confirm Activity is authoritative."
+  }
+}

@@ -195,8 +195,7 @@ data class FilesystemBrowserUiState(
         val selectedTarget = target ?: return false
         if (!listingCurrent || volumeVerificationPending || (catalogRefreshing && RemovableVolumePolicy.isObservedVolumePath(path)) || (folderOnly && !isDirectory) || (isDirectory && !selectedTarget.allowCurrentFolder)) return false
         if (StoragePickerPolicy.selectionIssue(selectedTarget, path, boundary, storageCatalog) != null) return false
-        return if (isDirectory) path == currentPath && canUseCurrentFolder else entries.any {
-            it.path == path && it.selectable && (it.kind == FilesystemEntryKind.Directory) == isDirectory
-        }
+        return if (isDirectory) path == currentPath && canUseCurrentFolder else
+            entries.singleOrNull { it.path == path }?.let { it.kind == FilesystemEntryKind.File } == true
     }
 }

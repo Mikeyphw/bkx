@@ -51,9 +51,10 @@ object SavedStoragePolicy {
             requirePersistablePath(path)
             return path
         }
-        val entry = RemovableVolumePolicy.containingMount(path, catalog)
+        val entry = RemovableVolumePolicy.observedSelection(path, catalog)
         val volume = entry?.endpoint as? StorageEndpoint.RemovableVolume
-        require(volume != null && !volume.privileged && volume.volumeUuid != null && uuidPattern.matches(volume.volumeUuid) && RemovableVolumePolicy.usable(entry, destination)) {
+        require(entry != null && volume != null && !volume.privileged && volume.volumeUuid != null && uuidPattern.matches(volume.volumeUuid) && RemovableVolumePolicy.usable(entry, destination) &&
+            entry.capabilities[StorageCapability.Read].state != CapabilityState.Unavailable) {
             "Choose a currently accessible volume with a unique UUID; privileged-only or unidentified mounts cannot be saved."
         }
         require(catalog.count { (it.endpoint as? StorageEndpoint.RemovableVolume)?.let { v -> !v.privileged && v.volumeUuid == volume.volumeUuid } == true } == 1) { "Saved volume UUID is ambiguous." }
@@ -64,12 +65,14 @@ object SavedStoragePolicy {
 
     /** Resolve a UUID using fresh observations. No substitution by mount label or old path. */
     fun resolveVolume(ref: SavedStorageReference, catalog: List<StorageCatalogEntry>): SavedVolumeResolution {
-        require(!ref.provider)
+        require(!ref.provider && reference(ref.value, ref.destination) == ref) { "Invalid saved volume reference." }
         val rows = catalog.filter { (it.endpoint as? StorageEndpoint.RemovableVolume)?.let { volume -> !volume.privileged && volume.volumeUuid == ref.uuid } == true }
         val entry = rows.singleOrNull()
         require(RemovableVolumePolicy.usable(entry, ref.destination)) { "Saved USB/SD volume is missing, ambiguous or read-only. Reinsert or reselect it." }
         val volume = requireNotNull(entry).endpoint as StorageEndpoint.RemovableVolume
-        require(RemovableVolumePolicy.publicRoot(volume.mountPath) == volume.mountPath)
+        require(RemovableVolumePolicy.publicRoot(volume.mountPath) == volume.mountPath &&
+            RemovableVolumePolicy.observedSelection(volume.mountPath, catalog) == entry &&
+            entry.capabilities[StorageCapability.Read].state != CapabilityState.Unavailable) { "Saved volume observation is contradictory or unreadable." }
         val path = if (ref.relative.isEmpty()) volume.mountPath else volume.mountPath + "/" + ref.relative
         return SavedVolumeResolution(path, volume.mountPath)
     }

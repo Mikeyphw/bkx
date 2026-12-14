@@ -5,6 +5,7 @@ package rcloneops
 // provider is for an independently authorized root BKX CLI process only.
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +18,9 @@ import (
 const (
 	skybindModuleRoot = "/data/adb/modules/skybind"
 	skybindConfigRoot = "/data/adb/skybind/config"
+	// Exact reviewed API01 launcher from Skybind ac952fc2b02d. A future
+	// launcher revision requires independent compatibility review.
+	skybindLauncherSHA256 = "feb2364d903531f88ad901abfac206c449bbf9a775bba068709552e9990cbcb4"
 )
 
 // Production always enforces uid 0. The owner-injected variant is internal to
@@ -174,6 +178,11 @@ func resolveSkybindProviderWithOwner(uid int, moduleRoot, configRoot string, tru
 	aliasBytes, err := skybindReadBounded(alias, 65536)
 	if err != nil || !bytes.Equal(launcherBytes, aliasBytes) {
 		return Runtime{}, errors.New("Skybind launcher aliases differ")
+	}
+	// Identical aliases alone do not establish their API01 behavior. Do not
+	// execute an unknown shell wrapper, even when both copies match.
+	if fmt.Sprintf("%x", sha256.Sum256(launcherBytes)) != skybindLauncherSHA256 {
+		return Runtime{}, errors.New("Skybind launcher revision is not reviewed; update BKX compatibility before using this provider")
 	}
 	cfg := filepath.Join(configRoot, "rclone.conf")
 	if err := skybindFileOwnedBy(cfg, false, true, trustedOwner); err != nil {

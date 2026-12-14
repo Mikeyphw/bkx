@@ -181,6 +181,9 @@ class SavedStorageGateway(
                     }) {
                         synchronized(session) {
                             session.checkpoint()
+                            // Presence alone is not proof that the original volume and job
+                            // survived a long SAF publication. Recheck at the commit boundary.
+                            reviewedJob?.let { BkxVolumeBackupTrigger.requireAuthorized(request.requestId, it) }
                             BkxVolumeBackupTrigger.requireClaimPresent(request.requestId)
                             session.phase = Phase.Committed
                         }

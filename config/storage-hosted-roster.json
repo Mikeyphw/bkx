@@ -1,0 +1,90 @@
+{
+  "classes": {
+    "com.mikeyphw.bkx.android.core.files.ExternalPickerBehaviorTest": [
+      "operationBoundaries",
+      "advertisedChoices",
+      "grantAndResultBoundaries"
+    ],
+    "com.mikeyphw.bkx.android.core.files.PrivilegedMountBehaviorTest": [
+      "discoveryScopeAndRootGate",
+      "mountIdentityAndStaleSelection",
+      "filesystemLimitTruthfulness",
+      "readOnlyDestinationGate"
+    ],
+    "com.mikeyphw.bkx.android.core.files.ProviderDescriptorBehaviorTest": [
+      "offerValidationAndRedaction",
+      "directSelectionAndDraftBinding",
+      "exactHandshakeAndRefusal"
+    ],
+    "com.mikeyphw.bkx.android.core.files.ProviderDestinationBehaviorTest": [
+      "verifiedPublication",
+      "splitPublication",
+      "localPreflight",
+      "noOverwrite",
+      "verificationAndRollback",
+      "cancellation",
+      "refuseUnsyncedIntent",
+      "grantAndPicker"
+    ],
+    "com.mikeyphw.bkx.android.core.files.ProviderSourceBehaviorTest": [
+      "providerIdentity",
+      "mixedBackupDraft",
+      "boundedStagingAndLeaseValidation",
+      "appOwnedStagingBoundary"
+    ],
+    "com.mikeyphw.bkx.android.core.files.RecoveryDirectorySyncBehaviorTest": [
+      "verifiesIdentityAndPropagatesFailures"
+    ],
+    "com.mikeyphw.bkx.android.core.files.RemovableVolumeBehaviorTest": [
+      "publicMountsAndLegacyPaths",
+      "identitiesAndOrdering",
+      "mountedStatePrecedence",
+      "disconnectAndReplacement",
+      "pickerAccessAndStaleListing"
+    ],
+    "com.mikeyphw.bkx.android.core.files.SavedStorageBehaviorTest": [
+      "identities",
+      "providerRoutes",
+      "integrationBoundaries"
+    ],
+    "com.mikeyphw.bkx.android.core.files.StorageEndpointBehaviorTest": [
+      "typedIdentities",
+      "localObservations",
+      "providerAndRemoteObservations"
+    ],
+    "com.mikeyphw.bkx.android.core.files.StorageLibraryBehaviorTest": [
+      "boundsAndReplacement",
+      "durableVolumeRelocation",
+      "providerPermissionAndTarget",
+      "routesAndStaging",
+      "uncertainPersistenceFence",
+      "redactedExport"
+    ],
+    "com.mikeyphw.bkx.android.core.files.StoragePickerBehaviorTest": [
+      "routesAndCatalog",
+      "scopeAndProvider",
+      "listingAndEditor"
+    ],
+    "com.mikeyphw.bkx.android.core.files.StorageQualificationBehaviorTest": [
+      "relocationAndReplacement",
+      "claimSurvivesNeitherGenerationChangeNorReplay"
+    ],
+    "com.mikeyphw.bkx.android.core.files.VolumeBackupTriggerBehaviorTest": [
+      "optInAndRemoval",
+      "matchingAndDuplicateEvents",
+      "revisionGenerationAndTimeout",
+      "removalAndInterruption",
+      "unavailableAndAmbiguousVolumes",
+      "productionDiscoveryIntegration",
+      "uncertainPersistenceFence",
+      "mountIdentityParserAndInvalidState"
+    ],
+    "com.mikeyphw.bkx.android.root.RootFallbackBehaviorTest": [
+      "policyMatrix",
+      "probeThenExecuteOnce",
+      "cancellationBeforeDispatch",
+      "conservativeCatalog"
+    ]
+  },
+  "schema": "bkx.storage-hosted-roster.v1"
+}

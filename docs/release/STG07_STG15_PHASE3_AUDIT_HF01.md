@@ -1,0 +1,19 @@
+# STG07–STG15 — Phase 3 advanced storage audit (HF01)
+
+Cumulative private successor to CI01, REL11–REL13-HF01 and STG01–STG06-HF01 on merged main `2fbed03d53be68e1ac7d0f65d9aea7221a175e08`. STG16 and REL14/15 are not included. No transport, storage URI, saved-job or preference schema change; no new authorization, dispatch or replay route.
+
+| Milestone | Source review and correction |
+|---|---|
+| STG07 | Keep Android public observation, state precedence, no inferred UUID and removal/replacement checks. Containing-mount selection now refuses multiple matching rows instead of choosing the first. |
+| STG08 | Retain actual kernel mount/namespace identity, unique mount root, block-backed filesystem allowlist, root-only route, descriptor no-follow checks, device and mount ID validation, nested mount exclusion and read-only checks. Shared mount-selection ambiguity correction applies to privileged observations too. |
+| STG09 | Keep nonce, peer UID, one read-only bounded seekable descriptor, request roster and digest checks. A failed acquisition now retires only its exact frozen batch; it cannot drop a replacement batch created after the old one was finished. No automatic offer replay. |
+| STG10 | Reviewed descriptor and nearest-existing-path filesystem observations, exact FAT bound, portable FUSE split policy, unknown capability state, capacity and restore/transfer file-size checks. No changed filesystem limit or split format. |
+| STG11 | Reviewed descriptor-bound mount validation, no-replace publication, retained recovery journal and SAF ownership-limited rollback/commit. Existing interrupted recovery behavior remains; a volume-triggered SAF commit additionally rechecks the full live saved-job/attachment authorization at the final boundary. |
+| STG12 | Match both unique UUID and unique current root observation, reject explicitly unreadable routes, and re-parse the serialized identity before resolving a structured reference. Contradictory mount/path rows, forged relative paths or UUID fields cannot authorize a resolution. Existing fresh catalog, native mount proof and revision checks remain. |
+| STG13 | A missing row in an empty, structurally malformed or duplicate-mount-ID table cannot rearm a trigger. Use the same unique root check for automatic attachment; preserve the nonpersistent scheduler, bounded token age, durable claim before execution and no replay. False or exceptional preference writes fence the process from further authorization. The final SAF commit rechecks the current job and attachment rather than relying only on an in-memory guard's presence. |
+| STG14 | Saved favorites and recents inherit the hardened saved-volume identity and resolution; contradictory root rows cannot become retained or reopenable locations. Existing bounded history, grant recheck, redacted diagnostics and explicit replacement remain. |
+| STG15 | Shared discovery, persistent selection, descriptor cleanup, recovery, automation and location-library policies agree at the corrected boundaries. Existing Phase 1 and 2 protections, CI policy and wire formats remain intact. |
+
+## Regression and acceptance boundaries
+
+New positive/negative cases extend the existing Kotlin saved-storage, volume-trigger and location-library suites and Go providerstream race coverage. The original Kotlin host suites, real public Android SDK adapter compile and API inventory, and relevant Go race suites remain applicable. The SDK gate compiles actual mount/store adapters, not the full Compose app or SavedStorageGateway. Source inspection of the final SAF callback is not Android integration acceptance. No hosted Android build, lint, real mounted USB/SD, provider lifecycle, process-death/device or release qualification is implied. STG16 remains intentionally unimplemented. Full cumulative source qualification, native carrier/continuation and final delivery gates remain open under the owner's delivery hold.

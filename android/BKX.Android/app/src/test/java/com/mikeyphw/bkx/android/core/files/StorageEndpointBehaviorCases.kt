@@ -33,6 +33,12 @@ object StorageEndpointBehaviorCases {
         rejected { StorageEndpoint.PrivilegedPath("relative") }
         rejected { StorageEndpoint.SafTree("file:///storage/a") }
         rejected { StorageEndpoint.SafDocument("content:///a") }
+        rejected { StorageEndpoint.SafDocument(uri) }
+        rejected { StorageEndpoint.SafTree(doc.uri) }
+        rejected { StorageEndpoint.SafTree("content://documents/tree/a/document/b") }
+        rejected { StorageEndpoint.SafTree("content://documents/tree//a") }
+        check(StorageEndpoint.SafDocument("content://documents/tree/a/document/b").route == StorageRoute.Saf)
+        check(StorageEndpoint.SafDocument("content://external.provider/import/42?format=raw").route == StorageRoute.Saf)
         rejected { StorageEndpoint.RemovableVolume("/", null) }
         rejected { StorageEndpoint.RemovableVolume("/mnt/usb", "a/b") }
         listOf("rclone://u@remote/", "rclone://remote/a?token=x", "rclone://remote/a#key", "rclone://remote/%00", "rclone://remote/%xy").forEach {

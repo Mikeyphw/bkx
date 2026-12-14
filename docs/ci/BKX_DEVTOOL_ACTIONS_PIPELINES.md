@@ -65,8 +65,12 @@ Android verification utilities must be installed (`apksigner`, `aapt`).
   replace an installed copy signed with the permanent personal identity.
 - No instrumentation/device acceptance is completed by these pipelines.
 - The existing `.github/workflows/ci.yml` remains the default automatic CI
-  on push and PR; manual pipeline dispatches are additional jobs and incur
-  GitHub Actions runner usage. The helper **does not dispatch anything on plan**.
+  for pull requests and pushes to `main`. Feature-branch pushes without a PR
+  do not launch this workflow; an explicit `workflow_dispatch` can run it.
+  Superseded runs of the same PR are cancelled; main pushes and manual runs
+  are isolated so they retain independent exact-source evidence. Manual
+  pipeline dispatches are additional jobs and incur GitHub Actions runner
+  usage. The helper **does not dispatch anything on plan**.
 - Devtool may return `uncertain` if dispatch was accepted but no unambiguous
   `run_id` can be established. In that situation inspect Devtool's saved
   request and corresponding GitHub run; **do not blindly run a second pipeline**.

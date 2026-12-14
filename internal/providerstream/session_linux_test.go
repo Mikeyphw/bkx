@@ -108,3 +108,26 @@ func TestProviderBatchRefusals(t *testing.T) {
 		t.Fatal("failed admission leaked reserved budget")
 	}
 }
+
+func TestFailedTakeDoesNotRetireSuccessorBatch(t *testing.T) {
+	r := NewRegistry()
+	defer r.Close()
+	ref := Ref{ID: "0123456789abcdef0123456789abcdef", Name: "item.txt", Size: 10}
+	f := openTestFile(t, os.O_RDONLY)
+	admit(t, r, "rebound", "backup.plan", ref, f)
+	if _, err := r.Take("rebound", "backup.plan", []Ref{ref}, func() bool {
+		r.Finish("rebound")
+		admit(t, r, "rebound", "backup.create", ref, f)
+		return true
+	}); err == nil {
+		t.Fatal("cancelled old batch was admitted")
+	}
+	got, err := r.Take("rebound", "backup.create", []Ref{ref}, nil)
+	if err != nil || got[ref.ID] == nil {
+		t.Fatalf("successor batch was retired by old cleanup: %v", err)
+	}
+	r.Finish("rebound")
+	if r.count != 0 || r.bytes != 0 {
+		t.Fatal("successor leaked reserved budget")
+	}
+}

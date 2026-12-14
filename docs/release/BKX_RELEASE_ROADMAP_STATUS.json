@@ -104,5 +104,94 @@
     "source_reuse": "PENDING_REVIEWED_PUBLISHED_POLICY",
     "ci24": "PENDING_INDEPENDENT_ADMISSION",
     "fresh_ci_required": true
+  },
+  "phase1_followup": {
+    "id": "REL11-REL13-HF01",
+    "source_state": "SOURCE_IMPLEMENTED_EXTERNAL_GATES_PENDING",
+    "original_pr": 1,
+    "original_pr_head": "79fdb5ce3db2ba23da0f1b82dee4d6fb946341fb",
+    "original_merge": "b046ad2b73b35047ab6fa0bbabc94386086d7d0e",
+    "historical_ci_observations": [
+      {
+        "event": "pull_request",
+        "pr": 1,
+        "pr_head_sha": "79fdb5ce3db2ba23da0f1b82dee4d6fb946341fb",
+        "run_id": 49066828703,
+        "workflow_id": 228849168,
+        "conclusion": "success",
+        "current_source_qualified": false
+      },
+      {
+        "event": "pull_request",
+        "pr": 5,
+        "pr_head_sha": "050bca477b8146e0df47df431131ced8344bba87",
+        "run_id": 49213665241,
+        "workflow_id": 228849168,
+        "conclusion": "success",
+        "current_source_qualified": false
+      },
+      {
+        "event": "push",
+        "head_sha": "2fbed03d53be68e1ac7d0f65d9aea7221a175e08",
+        "run_id": 49215145166,
+        "workflow_id": 228849168,
+        "conclusion": "success",
+        "current_source_qualified": false
+      }
+    ],
+    "devtool_source_interface_review": {
+      "commit": "848f25f6e25378889c3d449dc382259ef258e8ca",
+      "tree": "77195b562ccd1e0809e9af5af8384993ba059c72",
+      "installed_runtime_qualified": false
+    },
+    "skybind_source_review": {
+      "commit": "ac952fc2b02d8a31440204d1520b42294ab67ef0",
+      "tree": "6bb929f82f74f64ada1253adc52b66749b3ab5d3",
+      "launcher_blob": "5c07295cc946d5910dadadf0d24c791f981cb17b",
+      "launcher_sha256": "feb2364d903531f88ad901abfac206c449bbf9a775bba068709552e9990cbcb4",
+      "device_qualified": false
+    },
+    "reuse_admitted": false,
+    "ci24_admitted": false,
+    "release_qualified": false
+  },
+  "phase2_followup": {
+    "status": "SOURCE_HARDENED_EXTERNAL_ACCEPTANCE_PENDING",
+    "milestones": [
+      "STG01",
+      "STG02",
+      "STG03",
+      "STG04",
+      "STG05",
+      "STG06"
+    ],
+    "typed_uri_kind_validation": true,
+    "unique_current_listing_selection": true,
+    "exact_private_staging_lease_path": true,
+    "root_policy_changed": false,
+    "device_qualified": false,
+    "release_qualified": false
+  },
+  "phase3_followup": {
+    "status": "SOURCE_HARDENED_EXTERNAL_ACCEPTANCE_PENDING",
+    "milestones": [
+      "STG07",
+      "STG08",
+      "STG09",
+      "STG10",
+      "STG11",
+      "STG12",
+      "STG13",
+      "STG14",
+      "STG15"
+    ],
+    "unique_volume_path_and_uuid": true,
+    "saved_reference_consistency": true,
+    "provider_batch_cleanup_identity": true,
+    "volume_trigger_mount_roster_and_persistence_fence": true,
+    "volume_trigger_commit_revalidation": true,
+    "stg16_started": false,
+    "device_qualified": false,
+    "release_qualified": false
   }
 }

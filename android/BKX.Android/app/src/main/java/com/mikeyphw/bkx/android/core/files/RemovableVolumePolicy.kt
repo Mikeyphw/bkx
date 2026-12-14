@@ -120,7 +120,7 @@ object RemovableVolumePolicy {
         return catalog.filter { entry ->
             val mount = entry.endpoint as? StorageEndpoint.RemovableVolume ?: return@filter false
             normalized == mount.mountPath || normalized.startsWith(mount.mountPath + "/")
-        }.maxByOrNull { (it.endpoint as StorageEndpoint.RemovableVolume).mountPath.length }
+        }.singleOrNull()
     }
 
     /** An interactive selection must match exactly one observed mount or public non-removable

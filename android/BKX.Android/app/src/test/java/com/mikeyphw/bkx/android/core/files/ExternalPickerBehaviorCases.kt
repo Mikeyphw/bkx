@@ -62,6 +62,8 @@ object ExternalPickerBehaviorCases {
             check(!StoragePickerPolicy.acceptsProvider(backup, action.kind, "file:///storage/emulated/0/private"))
             check(!StoragePickerPolicy.acceptsProvider(backup, action.kind, "/data/adb/private"))
             check(!StoragePickerPolicy.acceptsProvider(destination, action.kind, document))
+            check(!StoragePickerPolicy.acceptsProvider(destination, action.kind, "content://external.provider/tree/a/document/b"))
+            check(!StoragePickerPolicy.acceptsProvider(destination, action.kind, "content://external.provider/tree//a"))
             check(StoragePickerPolicy.acceptsProvider(destination, action.kind, tree) == (action == ExternalPickerAction.OpenTree))
         }
     }

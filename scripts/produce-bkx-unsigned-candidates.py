@@ -44,6 +44,22 @@ def contracts():
             raise ContractError('contradictory APK member contract')
     return doc
 
+def producer_workflow(env, doc):
+    # For reusable workflows GitHub reports the caller's workflow_ref.
+    prefix = doc['repository'] + '/.github/workflows/'
+    ref = '@' + env['GITHUB_REF']
+    actual = env['GITHUB_WORKFLOW_REF']
+    for filename in (doc['workflow'], 'bkx-android-signed-dual-release.yml'):
+        if actual == prefix + filename + ref:
+            if filename != doc['workflow'] and (
+                env['GITHUB_REF'] != 'refs/heads/main' or
+                env.get('GITHUB_EVENT_NAME') != 'workflow_dispatch'
+            ):
+                raise ContractError('hosted signing producer requires main dispatch')
+            return '.github/workflows/' + filename
+    raise ContractError('workflow is not the registered producer')
+
+
 def provenance(env, doc):
     for k in ('GITHUB_REPOSITORY','GITHUB_SHA','GITHUB_RUN_ID','GITHUB_RUN_ATTEMPT','GITHUB_REF','GITHUB_WORKFLOW_REF'):
         if not env.get(k):raise ContractError('missing GitHub provenance: '+k)
@@ -53,8 +69,7 @@ def provenance(env, doc):
         raise ContractError('invalid dispatched SHA')
     if not env['GITHUB_REF'].startswith(('refs/heads/','refs/tags/')):
         raise ContractError('disallowed Github ref')
-    if '.github/workflows/'+doc['workflow']+'@' not in env['GITHUB_WORKFLOW_REF']:
-        raise ContractError('workflow is not the registered producer')
+    workflow_path = producer_workflow(env, doc)
     for key in ('GITHUB_RUN_ID','GITHUB_RUN_ATTEMPT'):
         if not env[key].isdigit() or int(env[key]) < 1:raise ContractError('invalid GitHub run identity')
     result = subprocess.run(['git','rev-parse','HEAD'],cwd=ROOT,capture_output=True,text=True,check=True)
@@ -62,6 +77,7 @@ def provenance(env, doc):
         raise ContractError('checkout and GitHub workflow source SHA differ')
     result=subprocess.run(['git','status','--porcelain','--untracked-files=no'],cwd=ROOT,capture_output=True,text=True,check=True)
     if result.stdout.strip():raise ContractError('GitHub source checkout changed during build')
+    return workflow_path
 
 def android_tools(env):
     sdk = Path(env.get('ANDROID_HOME',''))
@@ -145,6 +161,7 @@ def sha256_file(path):
 def stage(out_root, destination, env):
     doc=contracts()
     provenance(env,doc)
+    workflow_path = producer_workflow(env, doc)
     tools=android_tools(env)
     # Validate BOTH editions before publishing either candidate artifact.
     verified=[]
@@ -171,7 +188,7 @@ def stage(out_root, destination, env):
                 'schema_version':1,'kind':'devtool.unsigned-android-apk',
                 'repository':doc['repository'],'head_sha':env['GITHUB_SHA'],
                 'run_id':int(env['GITHUB_RUN_ID']),'run_attempt':int(env['GITHUB_RUN_ATTEMPT']),
-                'ref':env['GITHUB_REF'],'workflow_path':'.github/workflows/'+doc['workflow'],
+                'ref':env['GITHUB_REF'],'workflow_path':workflow_path,
                 'artifact_name':consumer['artifact'],'apk_file':consumer['apk'],
                 'apk_sha256':sha256_file(copied),
                 'apk_size_bytes':copied.stat().st_size,

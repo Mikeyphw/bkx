@@ -3,6 +3,16 @@
 name: BKX Android - Unsigned Embedded and Lite
 on:
   workflow_dispatch:
+  workflow_call:
+    outputs:
+      embedded_id:
+        value: ${{ jobs.unsigned-dual.outputs.embedded_id }}
+      embedded_digest:
+        value: ${{ jobs.unsigned-dual.outputs.embedded_digest }}
+      lite_id:
+        value: ${{ jobs.unsigned-dual.outputs.lite_id }}
+      lite_digest:
+        value: ${{ jobs.unsigned-dual.outputs.lite_digest }}
 
 permissions:
   contents: read
@@ -15,6 +25,11 @@ jobs:
   unsigned-dual:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    outputs:
+      embedded_id: ${{ steps.embedded-upload.outputs.artifact-id }}
+      embedded_digest: ${{ steps.embedded-upload.outputs.artifact-digest }}
+      lite_id: ${{ steps.lite-upload.outputs.artifact-id }}
+      lite_digest: ${{ steps.lite-upload.outputs.artifact-digest }}
     env:
       BKX_UNSIGNED_CI_RELEASE: '1'
       BKX_RCLONE_REQUIRE_LOCK: '1'
@@ -90,6 +105,7 @@ jobs:
             test "$(find "$RUNNER_TEMP/bkx-unsigned-candidates/$edition" -maxdepth 1 -type f | wc -l)" -eq 2
           done
       - name: Upload exact unsigned Embedded APK and manifest
+        id: embedded-upload
         uses: actions/upload-artifact@v4
         with:
           name: bkx-android-embedded-unsigned-release
@@ -97,6 +113,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: Upload exact unsigned Lite APK and manifest
+        id: lite-upload
         uses: actions/upload-artifact@v4
         with:
           name: bkx-android-lite-unsigned-release

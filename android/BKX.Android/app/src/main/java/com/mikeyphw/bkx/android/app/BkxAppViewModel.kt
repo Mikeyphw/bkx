@@ -94,6 +94,7 @@ import com.mikeyphw.bkx.android.core.drive.GoogleDriveRemoteReadiness
 import com.mikeyphw.bkx.android.core.drive.userMessage
 import com.mikeyphw.bkx.android.core.drive.GoogleDriveUiState
 import com.mikeyphw.bkx.android.core.files.FilesystemPaginationPolicy
+import com.mikeyphw.bkx.android.core.files.StoragePathIdentity
 import com.mikeyphw.bkx.android.core.files.FilesystemPageRequest
 import com.mikeyphw.bkx.android.core.files.FilesystemBrowserEntry
 import com.mikeyphw.bkx.android.core.files.FilesystemBrowserUiState
@@ -1818,7 +1819,7 @@ class BkxAppViewModel(
         if (!browser.open) return
         if (history != null) {
             if (offset != 0 || !browser.navigationHistory.admits(browser, history)) return
-            if (StorageNavigationHistory.reference(browser, path) != history.ref) {
+            if (!StoragePathIdentity.sameReference(StorageNavigationHistory.reference(browser, path), history.ref)) {
                 _state.update { it.copy(filesystemBrowser = it.filesystemBrowser.copy(error = "The history location changed. Choose it again from storage locations.")) }
                 return
             }
@@ -1883,7 +1884,7 @@ class BkxAppViewModel(
                 !acceptActiveBinding(result.requestId, BkxBoundEntityKind.FilesystemPath, requestEntityId, currentFilesystemEntityId())) return@executeRequest
             filesystemListingBindingId = null
             if (result.status == BridgeResultStatus.Success) {
-                val page = FilesystemPaginationPolicy.page(offset, result.artifacts.size, result.summary, previousTotal)
+                val page = FilesystemPaginationPolicy.page(offset, result.artifacts.size, result.summary, previousTotal, path)
                 if (page == null) {
                     failed("The directory listing changed or pagination was inconsistent. Reopen the folder to search again.")
                     return@executeRequest
@@ -1923,7 +1924,7 @@ class BkxAppViewModel(
                     val nextHistory = when {
                         offset != 0 -> observed.navigationHistory
                         history != null -> {
-                            if (ref != history.ref || observed.navigationHistory.entries.getOrNull(history.index) != history.ref ||
+                            if (!StoragePathIdentity.sameReference(ref, history.ref) || observed.navigationHistory.entries.getOrNull(history.index) != history.ref ||
                                 observed.requestId != history.requestId) {
                                 failed("The history location changed. Choose it again from storage locations.")
                                 return@launch
@@ -1998,7 +1999,7 @@ class BkxAppViewModel(
                     val artifact = result?.artifacts?.singleOrNull()
                     val expectedDirectory = entry.kind == FilesystemEntryKind.Directory
                     val expectedLabel = if (expectedDirectory) "directory" else "file"
-                    require(result != null && result.requestId == request.requestId && result.status == BridgeResultStatus.Success && artifact != null && artifact.label == expectedLabel && artifact.path == entry.path) {
+                    require(result != null && result.requestId == request.requestId && result.status == BridgeResultStatus.Success && artifact != null && artifact.label == expectedLabel && StoragePathIdentity.same(entry.path, artifact.path)) {
                         "Could not verify ${entry.name}. Remove it or select it again."
                     }
                     val verified = requireNotNull(artifact)

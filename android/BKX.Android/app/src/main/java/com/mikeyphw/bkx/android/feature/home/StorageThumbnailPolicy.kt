@@ -4,7 +4,7 @@ import com.mikeyphw.bkx.android.core.files.AndroidPathPolicy
 import com.mikeyphw.bkx.android.core.files.FilesystemBrowserEntry
 import com.mikeyphw.bkx.android.core.files.FilesystemBrowserUiState
 import com.mikeyphw.bkx.android.core.files.FilesystemEntryKind
-import com.mikeyphw.bkx.android.core.files.NativeSelectionBasket
+import com.mikeyphw.bkx.android.core.files.StoragePathIdentity
 import com.mikeyphw.bkx.android.core.files.PickerRecoveryCodec
 import com.mikeyphw.bkx.android.core.files.RemovableVolumePolicy
 import com.mikeyphw.bkx.android.core.files.StorageEndpoint
@@ -14,7 +14,7 @@ import java.util.Locale
 internal data class StorageThumbnailKey(val path: String, val size: Long, val modified: Long)
 
 internal object StorageThumbnailPolicy {
-    const val SHARED_ROOT = "/storage/emulated/0"
+    const val SHARED_ROOT = StoragePathIdentity.PRIMARY_ROOT
     const val MAX_INPUT_BYTES = 24L * 1024 * 1024
     const val MAX_SOURCE_SIDE = 8192
     const val MAX_SOURCE_PIXELS = 32L * 1024 * 1024
@@ -31,9 +31,9 @@ internal object StorageThumbnailPolicy {
             AndroidPathPolicy.storageEndpoint(entry.path) !is StorageEndpoint.NativePath ||
             RemovableVolumePolicy.isObservedVolumePath(entry.path) ||
             RemovableVolumePolicy.observedSelection(entry.path, state.storageCatalog) != null ||
-            entry.path.substringBeforeLast('/') != state.currentPath ||
+            !StoragePathIdentity.nativeChildOf(entry.path, state.currentPath) ||
             entry.path.substringAfterLast('.').lowercase(Locale.ROOT) !in extensions) return null
-        val path = NativeSelectionBasket.identity(entry.path)
+        val path = StoragePathIdentity.key(entry.path)
         if (!path.startsWith("$SHARED_ROOT/")) return null
         val size = entry.sizeBytes?.takeIf { it in 1..MAX_INPUT_BYTES } ?: return null
         val modified = entry.modifiedAtEpochMillis?.takeIf { it >= 0 } ?: return null

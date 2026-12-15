@@ -147,10 +147,14 @@ object StorageLibraryPolicy {
                     is StorageEndpoint.PrivilegedPath -> endpoint.path.takeIf { ref.kind == StorageLocationKind.Privileged }
                     else -> null
                 }
-                root != null && (path == root || path.startsWith(root.trimEnd('/') + "/"))
+                root != null && (StoragePathIdentity.same(path, root) ||
+                    StoragePathIdentity.key(path).startsWith(StoragePathIdentity.key(root).trimEnd('/') + "/"))
             }
-            val longest = matches.maxOfOrNull { StoragePickerPolicy.path(it.endpoint)?.length ?: 0 }
-            val nearest = matches.filter { StoragePickerPolicy.path(it.endpoint)?.length == longest }
+            // Equivalent roots have equal specificity; conflicting observations fail closed.
+            fun specificity(entry: StorageCatalogEntry): Int =
+                StoragePickerPolicy.path(entry.endpoint)?.let { StoragePathIdentity.key(it).length } ?: 0
+            val longest = matches.maxOfOrNull(::specificity)
+            val nearest = matches.filter { specificity(it) == longest }
             if (nearest.size > 1) return denied(LocationStatus.Unknown)
             val match = nearest.singleOrNull()
             if (match?.capabilities?.get(StorageCapability.List)?.state == CapabilityState.Unavailable ||

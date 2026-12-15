@@ -1,0 +1,119 @@
+package com.mikeyphw.bkx.android.feature.home
+
+import com.mikeyphw.bkx.android.core.backup.BackupPlanDraft
+import com.mikeyphw.bkx.android.core.files.*
+import org.junit.Test
+
+class StoragePathIdentityTest {
+    private val root = "/storage/emulated/0/Pictures"
+    private val alias = "/sdcard/Pictures"
+    private val photo = FilesystemBrowserEntry("$root/a.jpg", "a.jpg", FilesystemEntryKind.File, 16, 1000)
+    private fun state(path: String = alias, entries: List<FilesystemBrowserEntry> = listOf(photo)) =
+        FilesystemBrowserUiState(open = true, target = FilesystemSelectionTarget.BackupSource,
+            currentPath = path, listedPath = path, requestId = "request", entries = entries)
+
+    @Test fun nativeAliasesPreserveRawPathsAndCase() {
+        for (a in StoragePathIdentity.primaryRoots) for (b in StoragePathIdentity.primaryRoots) {
+            check(StoragePathIdentity.same("$a/Pictures/a.jpg", "$b/Pictures/a.jpg"))
+            check(StoragePathIdentity.nativeChildOf("$a/Pictures/a.jpg", "$b/Pictures"))
+        }
+        for (bad in listOf("/sdcardx/Pictures/a.jpg", "/storage/emulated/10/Pictures/a.jpg", "/sdcard/Pictures/A.jpg",
+            "/sdcard/Pictures/../Pictures/a.jpg", "/sdcard//Pictures/a.jpg", "/SDCARD/Pictures/a.jpg",
+            "/storage/ABCD/Pictures/a.jpg", "/mnt/media_rw/ABCD/Pictures/a.jpg", "rclone://remote/Pictures/a.jpg",
+            "content://provider/Pictures/a.jpg")) {
+            check(!StoragePathIdentity.same(photo.path, bad))
+        }
+        check(!StoragePathIdentity.same("/sdcard/Android/data/pkg/a", "/storage/emulated/0/Android/data/pkg/a"))
+        check(!StoragePathIdentity.nativeChildOf("$root/sub/a.jpg", alias))
+        check(StoragePathIdentity.nativeChildOf(photo.path, "$alias/"))
+        check(!StoragePathIdentity.nativeChildOf(photo.path, "$alias/../Pictures"))
+    }
+
+    @Test fun aliasListingAdmitsBasketAndPreviewButRetainsExactRow() {
+        val browser = state()
+        val draft = BackupPlanDraft()
+        check(NativeBackupBatchPolicy.eligible(browser, draft, photo))
+        check(StorageThumbnailPolicy.candidate(photo, browser)?.path == photo.path)
+        check(browser.uniqueEntry("$alias/a.jpg") == null)
+        check(!browser.canSelect("$alias/a.jpg", false))
+        val batch = NativeBackupBatch(browser.requestId, browser.currentPath, browser.showHidden, listOf(photo))
+        val next = NativeBackupBatchPolicy.applyVerifiedBasket(browser, draft, batch, listOf(photo.copy(path = "$alias/a.jpg")))
+        check(next.filesystemSources == listOf(photo.path))
+        check(!NativeBackupBatchPolicy.eligible(browser, next, photo))
+        check(runCatching { NativeBackupBatchPolicy.applyVerifiedBasket(browser, draft, batch,
+            listOf(photo.copy(path = "$alias/a.jpg", sizeBytes = 17))) }.isFailure)
+        check(runCatching { NativeBackupBatchPolicy.applyVerifiedBasket(browser, draft, batch,
+            listOf(photo.copy(path = "$alias/other.jpg"))) }.isFailure)
+        check(runCatching { NativeBackupBatchPolicy.prepareBasket(browser, draft, batch.copy(directory = root)) }.isFailure)
+    }
+
+    @Test fun duplicateAliasRowsAreRejectedAcrossAndWithinPages() {
+        val other = photo.copy(path = "$alias/a.jpg")
+        check(FilesystemPaginationPolicy.merge(listOf(photo), listOf(other)) == null)
+        check(FilesystemPaginationPolicy.merge(emptyList(), listOf(photo, other)) == null)
+        val browser = state(entries = listOf(photo, other))
+        for (entry in browser.entries) {
+            check(browser.uniqueEntry(entry.path) == null)
+            check(!browser.canSelect(entry.path, false))
+            check(!NativeBackupBatchPolicy.eligible(browser, BackupPlanDraft(), entry))
+            check(StorageThumbnailPolicy.candidate(entry, browser) == null)
+        }
+        check(FilesystemPaginationPolicy.merge(listOf(photo), listOf(photo.copy(path = "$alias/A.jpg")))?.size == 2)
+    }
+
+    @Test fun historyUsesEquivalentNativeReferencesNotEquivalentRequestIds() {
+        val first = StorageLocationRef(StorageLocationKind.Local, root)
+        val equivalent = StorageLocationRef(StorageLocationKind.Local, alias)
+        val second = StorageLocationRef(StorageLocationKind.Local, "$root/sub")
+        val history = StorageNavigationHistory().record(first).record(second)
+        val request = requireNotNull(history.back(state(second.identity)))
+        val moved = history.arrived(request, equivalent)
+        check(moved.cursor == 0 && moved.record(equivalent) == moved)
+        check(moved.forward(state(alias))?.ref == second)
+        check(!history.admits(state(second.identity).copy(requestId = "other"), request))
+        check(runCatching { history.arrived(request, second) }.isFailure)
+        val crumbs = StoragePickerNavigationPolicy.resolve(state()).breadcrumbs
+        check(crumbs.first().path == "/sdcard" && crumbs.last().path == alias)
+    }
+
+    @Test fun catalogAliasCannotBypassUnavailableObservation() {
+        val ref = StorageLocationRef(StorageLocationKind.Local, alias)
+        val row = StorageCatalogEntry("Primary", StorageCapabilityReport(StorageEndpoint.NativePath("/storage/emulated/0"),
+            mapOf(StorageCapability.List to CapabilityAssessment(CapabilityState.Unavailable, "unavailable"))))
+        check(StorageNavigationHistory.resolve(ref, FilesystemSelectionTarget.BackupSource, listOf(row), null).status == LocationStatus.LocalUnavailable)
+        val ready = row.copy(capabilities = StorageCapabilityReport(StorageEndpoint.NativePath("/storage/emulated/0"),
+            mapOf(StorageCapability.List to CapabilityAssessment(CapabilityState.Available, "available"))))
+        check(StorageNavigationHistory.resolve(ref, FilesystemSelectionTarget.BackupSource, listOf(ready), null).path == alias)
+        val aliasRow = ready.copy(capabilities = StorageCapabilityReport(StorageEndpoint.NativePath("/sdcard"), emptyMap()))
+        check(StorageNavigationHistory.resolve(ref, FilesystemSelectionTarget.BackupSource, listOf(ready, aliasRow), null).status == LocationStatus.Unknown)
+    }
+
+    @Test fun continuationMarkerMustAgreeWithCountsAndCompleteSummary() {
+        fun parse(summary: String, count: Int, offset: Int = 0, previous: Int? = null) =
+            FilesystemPaginationPolicy.page(offset, count, summary, previous)
+        check(parse("Listed 500 of 500 remote entries.", 500)?.nextOffset == null)
+        check(parse("Listed 500 of 501 remote entries. More entries are available.", 500)?.nextOffset == 500)
+        check(parse("Listed 1 of 501 entries in /sdcard/Pictures.", 1, 500, 501)?.total == 501)
+        for (bad in listOf("Listed 500 of 500 remote entries. More entries are available.",
+            "Listed 500 of 500 entries in /sdcard. More entries are available.",
+            "Listed 500 of 500 remote entries. Unexpected text.", "Listed 500 of 500 entries in .",
+            "Listed 500 of 500 entries in /sdcard")) check(parse(bad, 500) == null)
+        check(parse("Listed 500 of 501 remote entries.", 500) == null)
+        check(parse("Listed 1 of 501 remote entries. More entries are available.", 1, 500, 501) == null)
+    }
+
+    @Test fun nativeDirectoryNameCannotMasqueradeAsContinuationMarker() {
+        val name = "Pictures. More entries are available"
+        val requested = "/sdcard/$name/"
+        val reported = "/storage/emulated/0/$name"
+        val complete = "Listed 500 of 500 entries in $reported."
+        val intermediate = "Listed 500 of 501 entries in $reported."
+        val marker = " More entries are available."
+        check(FilesystemPaginationPolicy.page(0, 500, complete, null, requested)?.total == 500)
+        check(FilesystemPaginationPolicy.page(0, 500, complete + marker, null, requested) == null)
+        check(FilesystemPaginationPolicy.page(0, 500, intermediate, null, requested) == null)
+        check(FilesystemPaginationPolicy.page(0, 500, intermediate + marker, null, requested)?.nextOffset == 500)
+        check(FilesystemPaginationPolicy.page(0, 500, "Listed 500 of 500 remote entries.", null, root) == null)
+        check(FilesystemPaginationPolicy.page(0, 500, "Listed 500 of 500 entries in $root.", null, "rclone://remote/") == null)
+    }
+}

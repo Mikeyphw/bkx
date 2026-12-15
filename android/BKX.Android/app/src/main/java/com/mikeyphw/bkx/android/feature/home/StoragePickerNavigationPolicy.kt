@@ -4,6 +4,7 @@ import com.mikeyphw.bkx.android.core.files.FilesystemBrowserUiState
 import com.mikeyphw.bkx.android.core.files.RemovableVolumePolicy
 import com.mikeyphw.bkx.android.core.files.StorageEndpoint
 import com.mikeyphw.bkx.android.core.files.StoragePickerPolicy
+import com.mikeyphw.bkx.android.core.files.StoragePathIdentity
 
 internal data class StorageBreadcrumb(val label: String, val path: String, val internalRoot: Boolean = false,
     val catalogEndpoint: StorageEndpoint? = null, val rootFallbackLabel: Boolean = false)
@@ -15,7 +16,7 @@ internal data class StoragePickerNavigation(val breadcrumbs: List<StorageBreadcr
 /** Navigation is a projection of the active picker state, not a new access route.
  * Never decode, canonicalize or guess a route from display labels. */
 internal object StoragePickerNavigationPolicy {
-    private val internalRoots = listOf("/storage/emulated/0", "/storage/self/primary", "/sdcard")
+    private val internalRoots = StoragePathIdentity.primaryRoots
 
     fun resolve(state: FilesystemBrowserUiState): StoragePickerNavigation {
         val path = state.currentPath

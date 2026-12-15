@@ -28,14 +28,14 @@ object NativeBackupBatchPolicy {
     private fun alreadyAdded(draft: BackupPlanDraft, path: String): Boolean =
         draft.sources.any { source -> source.filesystemPath?.let {
             NativeSelectionBasket.overlaps(AndroidPathPolicy.canonicalize(it), path)
-        } == true || source.identity == "path:$path" }
+        } == true || source.identity.startsWith("path:") && StoragePathIdentity.same(source.identity.removePrefix("path:"), path) }
 
     fun remaining(draft: BackupPlanDraft): Int = (MAX_BACKUP_SOURCES -
         draft.sources.count { it.kind == BackupSourceKind.Filesystem }).coerceIn(0, MAX_BACKUP_SOURCES)
 
     fun eligible(state: FilesystemBrowserUiState, draft: BackupPlanDraft, entry: FilesystemBrowserEntry): Boolean =
         available(state) && entry.selectable && validPath(state, entry.path) &&
-            AndroidPathPolicy.canonicalize(entry.path).substringBeforeLast('/', "").ifEmpty { "/" } == AndroidPathPolicy.canonicalize(state.currentPath) &&
+            StoragePathIdentity.nativeChildOf(entry.path, state.currentPath) &&
             state.uniqueEntry(entry.path) == entry &&
             (entry.kind == FilesystemEntryKind.Directory || state.canSelect(entry.path, false)) &&
             !alreadyAdded(draft, entry.path)

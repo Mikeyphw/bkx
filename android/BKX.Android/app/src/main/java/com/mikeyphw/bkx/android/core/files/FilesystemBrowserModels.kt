@@ -194,10 +194,10 @@ data class FilesystemPageRequest(val requestId: String, val path: String, val sh
  * Snapshot-backed native and remote pages still require the same count and identity checks. */
 object FilesystemPaginationPolicy {
     const val PAGE_SIZE = 500
-    private val countPrefix = Regex("^Listed ([0-9]+) of ([0-9]+) (?:entries in |remote entries\\.)")
+    private val countPrefix = Regex("^Listed ([0-9]+) of ([0-9]+) (entries in |remote entries\\.)")
     data class Page(val total: Int, val nextOffset: Int?)
 
-    fun page(offset: Int, received: Int, summary: String, previousTotal: Int?): Page? {
+    fun page(offset: Int, received: Int, summary: String, previousTotal: Int?, requestedPath: String? = null): Page? {
         if (offset < 0 || offset % PAGE_SIZE != 0 || received !in 0..PAGE_SIZE || (offset > 0 && previousTotal == null)) return null
         val counts = countPrefix.find(summary) ?: return null
         val reported = counts.groupValues[1].toIntOrNull() ?: return null
@@ -205,7 +205,21 @@ object FilesystemPaginationPolicy {
         if (reported != received || offset > total || (offset > 0 && offset == total) ||
             (previousTotal != null && previousTotal != total) || received != minOf(PAGE_SIZE, total - offset)) return null
         val end = offset + received // <= total by the above checks
-        if (end < total && !summary.endsWith(" More entries are available.")) return null
+        val remote = counts.groupValues[3] == "remote entries."
+        if (requestedPath != null && remote != requestedPath.startsWith("rclone://", ignoreCase = true)) return null
+        val marker = " More entries are available."
+        val rawTail = summary.substring(counts.range.last + 1)
+        // Legacy native summaries include an unescaped filename. A literal marker in a
+        // confirmed directory name is not a continuation marker. Do not guess the identity
+        // of an unrelated symlink target to disambiguate the old text protocol.
+        val literalDirectory = !remote && requestedPath != null && rawTail.endsWith('.') &&
+            StoragePathIdentity.same(rawTail.dropLast(1), requestedPath.trimEnd('/').ifEmpty { "/" })
+        val hasMore = rawTail.endsWith(marker) && !literalDirectory
+        if ((end < total) != hasMore) return null
+        val tail = if (hasMore) rawTail.removeSuffix(marker) else rawTail
+        if (remote) {
+            if (tail.isNotEmpty()) return null
+        } else if (!tail.startsWith('/') || !tail.endsWith('.') || tail.length < 2) return null
         return Page(total, end.takeIf { it < total })
     }
 
@@ -213,7 +227,7 @@ object FilesystemPaginationPolicy {
         val unique = LinkedHashMap<String, FilesystemBrowserEntry>()
         for (group in listOf(previous, page)) for (entry in group) {
             checkActive()
-            if (unique.putIfAbsent(entry.path, entry) != null) return null
+            if (unique.putIfAbsent(StoragePathIdentity.key(entry.path), entry) != null) return null
         }
         return unique.values.toList()
     }
@@ -279,10 +293,15 @@ data class FilesystemBrowserUiState(
     // silently choosing one of several rows. Selection still rechecks route and freshness.
     private val uniqueEntriesByPath: Map<String, FilesystemBrowserEntry?> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         buildMap {
-            for (entry in this@FilesystemBrowserUiState.entries) put(entry.path, if (containsKey(entry.path)) null else entry)
+            for (entry in this@FilesystemBrowserUiState.entries) {
+                val key = StoragePathIdentity.key(entry.path)
+                put(key, if (containsKey(key)) null else entry)
+            }
         }
     }
-    fun uniqueEntry(path: String): FilesystemBrowserEntry? = uniqueEntriesByPath[path]
+    // Keep selection bound to the exact published row; equivalent aliases only detect ambiguity.
+    fun uniqueEntry(path: String): FilesystemBrowserEntry? =
+        uniqueEntriesByPath[StoragePathIdentity.key(path)]?.takeIf { it.path == path }
 
     fun canSelect(path: String, isDirectory: Boolean): Boolean {
         val selectedTarget = target ?: return false

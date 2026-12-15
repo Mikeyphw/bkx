@@ -10,7 +10,7 @@ data class StorageNavigationHistory(val entries: List<StorageLocationRef> = empt
     }
 
     fun record(ref: StorageLocationRef?): StorageNavigationHistory {
-        if (ref != null && ref == entries.getOrNull(cursor)) return this
+        if (StoragePathIdentity.sameReference(ref, entries.getOrNull(cursor))) return this
         // A successful new route branches from the last confirmed location; failed requests do not call this.
         val retained = entries.take(cursor + 1)
         val next = (retained + listOfNotNull(ref)).takeLast(LIMIT)
@@ -18,7 +18,7 @@ data class StorageNavigationHistory(val entries: List<StorageLocationRef> = empt
     }
 
     fun arrived(request: StorageHistoryRequest, actual: StorageLocationRef?): StorageNavigationHistory {
-        require(entries.getOrNull(request.index) == request.ref && actual == request.ref)
+        require(entries.getOrNull(request.index) == request.ref && StoragePathIdentity.sameReference(actual, request.ref))
         return copy(cursor = request.index)
     }
 
@@ -28,7 +28,7 @@ data class StorageNavigationHistory(val entries: List<StorageLocationRef> = empt
             ?.let { StorageHistoryRequest(state.requestId, index, it) }
 
     private fun atCursor(state: FilesystemBrowserUiState): Boolean =
-        entries.getOrNull(cursor)?.let { it == reference(state, state.currentPath) } == true
+        entries.getOrNull(cursor)?.let { StoragePathIdentity.sameReference(it, reference(state, state.currentPath)) } == true
 
     fun back(state: FilesystemBrowserUiState): StorageHistoryRequest? = request(state, if (atCursor(state)) cursor - 1 else cursor)
     fun forward(state: FilesystemBrowserUiState): StorageHistoryRequest? = if (atCursor(state)) request(state, cursor + 1) else null

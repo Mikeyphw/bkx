@@ -36,6 +36,8 @@ jobs:
         run: bash scripts/api03-source-check.sh
       - name: BKX Go source maintenance gate
         run: bash ./scripts/validate.sh --source-only
+      - name: IQ01-IQ04 native instrumentation profile contracts (host only)
+        run: python3 -B scripts/test-bkx-instrumentation-foundation.py
       - name: BKX REL11-13 infrastructure regressions
         run: python3 -B -m unittest scripts/test_rel11_rel13.py scripts/test_rel14_hosted_signing.py scripts/test_rel14_hosted_artifacts.py -v
 

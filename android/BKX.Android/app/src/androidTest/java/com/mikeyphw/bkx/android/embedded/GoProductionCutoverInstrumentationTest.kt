@@ -11,7 +11,6 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -20,7 +19,7 @@ import org.junit.runner.RunWith
 class GoProductionCutoverInstrumentationTest {
     @Test
     fun productionLocalRouteUsesPackagedGoProtocolRuntime() = runBlocking {
-        assumeTrue(Build.SUPPORTED_ABIS.any { it == "arm64-v8a" })
+        assertTrue("Packaged runtime ABI is not supported by this device", Build.SUPPORTED_ABIS.any { it == GoNativeGateway.ABI })
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val production = GoNativeGateway(context)
         assertTrue("Packaged Go runtime must be extracted and executable.", production.isAvailable())

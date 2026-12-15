@@ -245,10 +245,11 @@ func runtimeCommand(args []string) int {
 	fs := flag.NewFlagSet("runtime", flag.ContinueOnError)
 	min := fs.Uint64("min-page-size", 16384, "minimum page size")
 	version := fs.String("version", "", "required embedded rclone version without leading v")
+	abi := fs.String("abi", "arm64-v8a", "expected Android runtime ABI")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if !validMin(*min) || *version == "" || fs.NArg() != 1 {
+	if !validMin(*min) || *version == "" || fs.NArg() != 1 || (*abi != "arm64-v8a" && *abi != "x86_64") {
 		fmt.Fprintln(os.Stderr, "runtime: --version, power-of-two --min-page-size and one path are required")
 		return 2
 	}
@@ -270,8 +271,12 @@ func runtimeCommand(args []string) int {
 	if info.Type != etDyn {
 		problems = append(problems, fmt.Sprintf("%s: rclone runtime must be position-independent ET_DYN (e_type=%d)", name, info.Type))
 	}
-	if info.Machine != emAarch64 {
-		problems = append(problems, fmt.Sprintf("%s: rclone runtime is not AArch64 (e_machine=%d)", name, info.Machine))
+	expected := emAarch64
+	if *abi == "x86_64" {
+		expected = 62
+	}
+	if info.Machine != expected {
+		problems = append(problems, fmt.Sprintf("%s: rclone runtime ABI %s mismatch (e_machine=%d)", name, *abi, info.Machine))
 	}
 	marker := []byte("v" + *version)
 	if !bytes.Contains(b, marker) {
@@ -402,6 +407,10 @@ func apkCommand(args []string) int {
 			}
 			label := name + "!/" + f.Name
 			problems = append(problems, verifyELFBytes(b, label, *min)...)
+			// A foreign ELF renamed into the ARM64 path is still a foreign ABI.
+			if info, err := parseELF(b); err == nil && (info.Class != 2 || info.Data != 1 || info.Machine != emAarch64) {
+				problems = append(problems, fmt.Sprintf("%s: production APK native ELF is not little-endian AArch64 ELF64", label))
+			}
 			if f.Method == zip.Store {
 				off, e := f.DataOffset()
 				if e != nil {

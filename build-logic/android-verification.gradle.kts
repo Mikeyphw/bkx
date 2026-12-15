@@ -39,8 +39,8 @@ tasks.register("verifyBkxEmbeddedEngineContract") {
             check(forbidden !in appText) { "GO14 Android build still contains retired Python packaging token '$forbidden'." }
         }
         check(appText.contains("minSdk = 24")) { "BKX Android minSdk policy unexpectedly changed during GO14." }
-        check(appText.contains("abiFilters += listOf(\"arm64-v8a\")") && "x86_64" !in appText) {
-            "GO14 Android must be explicitly arm64-v8a-only after Python fallback retirement."
+        check(appText.contains("abiFilters += listOf(bkxRuntimeAbi)") && "bkxRequestedInstrumentationAbi ?: \"arm64-v8a\"" in appText && "variant.enable = false" in appText) {
+            "Production must remain arm64-v8a-only; explicit x86_64 instrumentation must disable release variants."
         }
         check(graphText.contains("EmbeddedBkxBackend") && graphText.contains("GoNativeGateway(appContext)")) {
             "Production BackendPort must resolve directly to the packaged Go runtime."
@@ -55,14 +55,14 @@ tasks.register("verifyBkxEmbeddedEngineContract") {
         check("setOf(\"go-native-android\")" in backendText && "embedded-cpython" !in backendText) {
             "GO14 backend must accept only the go-native-android runtime identity."
         }
-        check("const val ABI = \"arm64-v8a\"" in gatewayText) {
-            "GO14 Go gateway must be sealed to the packaged arm64-v8a ABI."
+        check("const val ABI = BuildConfig.BKX_RUNTIME_ABI" in gatewayText) {
+            "GO14 Go gateway must be bound to the selected packaged ABI."
         }
-        check("GOOS=android GOARCH=arm64" in scriptText && "expected AArch64 (183)" in scriptText) {
+        check("GOOS=android GOARCH=arm64" in scriptText && "arm64-v8a) arch=arm64; machine=183" in scriptText) {
             "GO14 runtime builder is missing the ARM64/AArch64 lane."
         }
-        check("GOARCH=amd64" !in scriptText && "x86_64" !in scriptText) {
-            "GO14 must not claim an unsupported CGO-free Android x86_64 runtime lane."
+        check("GOARCH=amd64" in scriptText && "BKX_INSTRUMENTATION_ONLY" in scriptText && "CGO_ENABLED=1" in scriptText) {
+            "Android x86_64 must require explicit instrumentation and cgo."
         }
     }
 }
@@ -606,12 +606,12 @@ tasks.register("verifyBkxRcloneRemoteTransportContract") {
         ).forEach { token -> check(token !in installerText) { "Latest bclone runtime must not retain pinned upstream token '$token'." } }
         listOf(
             "GOOS=android",
-            "GOARCH=arm64",
+            "local arch=",
             "CGO_ENABLED=1",
             "vcs.revision=",
             "vcs.modified=false",
             "os/type: android",
-            "os/arch: arm64",
+            "os/arch: %s",
         ).forEach { token -> check(token in runtimeContractText) { "Shared rclone runtime contract is missing '$token'." } }
         listOf(
             "archive-safe",
@@ -1231,11 +1231,11 @@ tasks.register("verifyBkxGoOnlyAndroidRuntimeContract") {
         check("setOf(\"go-native-android\")" in backendText && "embedded-cpython" !in backendText) {
             "GO14 backend runtime allowlist is not Go-only."
         }
-        check("const val ABI = \"arm64-v8a\"" in gatewayText) {
-            "GO14 gateway is not sealed to arm64-v8a."
+        check("const val ABI = BuildConfig.BKX_RUNTIME_ABI" in gatewayText) {
+            "GO14 gateway is not bound to the packaged ABI."
         }
-        check("GOOS=android GOARCH=arm64" in scriptText && "GOARCH=amd64" !in scriptText) {
-            "GO14 runtime builder must produce only the CGO-free Android ARM64 runtime."
+        check("CGO_ENABLED=0 GOOS=android GOARCH=arm64" in scriptText && "BKX_INSTRUMENTATION_ONLY" in scriptText) {
+            "Production must retain the CGO-free Android ARM64 runtime."
         }
         check("ndkVersion = \"29.0.14206865\"" in appText) { "GO14 must retain NDK 29.0.14206865." }
         check("check(bkxNdkMajor >= 29)" in appText) { "GO14 must retain the NDK r29+ floor." }

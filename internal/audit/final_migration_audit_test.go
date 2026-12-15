@@ -162,11 +162,10 @@ func TestGO19AndroidRootLocalAndNDKAudit(t *testing.T) {
 	if !reflect.DeepEqual(audit.Android.ABI, []string{"arm64-v8a"}) || audit.Android.NDKMajorFloor < 29 {
 		t.Fatalf("invalid Android audit policy: %#v", audit.Android)
 	}
-	mustContain(t, appBuild, "ndkVersion = \""+audit.Android.NDK+"\"", "abiFilters += listOf(\"arm64-v8a\")")
-	if strings.Contains(appBuild, "x86_64") {
-		t.Fatal("Android production ABI unexpectedly includes x86_64")
-	}
-	mustContain(t, gateway, "const val ABI = \"arm64-v8a\"", "LOCAL_STATE_NAMESPACE = \""+audit.Android.LocalStateNamespace+"\"")
+	mustContain(t, appBuild, "ndkVersion = \""+audit.Android.NDK+"\"", "abiFilters += listOf(bkxRuntimeAbi)",
+		"bkxRequestedInstrumentationAbi ?: \"arm64-v8a\"", "if (bkxInstrumentationOnly) variant.enable = false",
+		"applicationIdSuffix = \".instrumentation\"", "release/publication is forbidden")
+	mustContain(t, gateway, "const val ABI = BuildConfig.BKX_RUNTIME_ABI", "LOCAL_STATE_NAMESPACE = \""+audit.Android.LocalStateNamespace+"\"")
 	mustContain(t, rootService, "GoNativeGateway(baseContext, stateNamespace = ROOT_STATE_NAMESPACE)", "ROOT_STATE_NAMESPACE = \""+audit.Android.RootStateNamespace+"\"")
 	mustContain(t, graph, "GoNativeGateway(appContext, providerStaging = providerStaging(appContext))", "RootAwareGateway")
 }

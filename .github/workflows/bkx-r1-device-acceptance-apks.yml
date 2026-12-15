@@ -29,7 +29,7 @@ jobs:
           java-version: '21'
       - uses: actions/setup-go@v6
         with:
-          go-version: stable
+          go-version: '1.27.2'
           cache: true
       - uses: android-actions/setup-android@v4
         with:
@@ -41,8 +41,15 @@ jobs:
         env:
           BKX_BUILD_COMMIT: ${{ github.sha }}
           BKX_RCLONE_BUILD_JOBS: '2'
+          BKX_RCLONE_REQUIRE_LOCK: '1'
+          BKX_RCLONE_SOURCE_LOCK: ${{ github.workspace }}/config/bclone-android-source.lock
+          BKX_ANDROID_SIGNING_PROPERTIES: ${{ runner.temp }}/bkx-no-personal-signing.properties
+          GOTOOLCHAIN: local
         run: |
           set -euo pipefail
+          test ! -e "$BKX_ANDROID_SIGNING_PROPERTIES"
+          go mod download
+          go mod verify
           cd android/BKX.Android
           chmod +x gradlew
           ./gradlew --no-daemon --stacktrace :app:assembleEmbeddedDebug :app:assembleEmbeddedDebugAndroidTest
@@ -55,18 +62,20 @@ jobs:
           test -s "$APP" && test -s "$TEST"
           test ! -L "$APP" && test ! -L "$TEST"
           APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
-          "$APKSIGNER" verify --verbose --print-certs "$APP" > "$RUNNER_TEMP/app-signature.txt"
-          "$APKSIGNER" verify --verbose --print-certs "$TEST" > "$RUNNER_TEMP/test-signature.txt"
-          grep -q 'Verifies' "$RUNNER_TEMP/app-signature.txt"
-          grep -q 'Verifies' "$RUNNER_TEMP/test-signature.txt"
-          APP_CERT="$(sed -n 's/.*Signer #1 certificate SHA-256 digest: //p' "$RUNNER_TEMP/app-signature.txt" | head -1)"
-          TEST_CERT="$(sed -n 's/.*Signer #1 certificate SHA-256 digest: //p' "$RUNNER_TEMP/test-signature.txt" | head -1)"
-          [[ "$APP_CERT" =~ ^[0-9a-f]{64}$ && "$APP_CERT" == "$TEST_CERT" ]]
+          python3 scripts/verify-bkx-instrumentation-apk-pair.py --app "$APP" --test "$TEST" \
+            --abi arm64-v8a --edition embedded --source "$GITHUB_SHA" \
+            --aapt "$ANDROID_HOME/build-tools/36.0.0/aapt" --apksigner "$APKSIGNER" \
+            > "$RUNNER_TEMP/bkx-r1-native-foundation.json"
+          # Reuse the independently validated signer and hashes, retain the legacy pair format.
+          RECEIPT="$RUNNER_TEMP/bkx-r1-native-foundation.json"
+          APP_CERT="$(jq -er '.signing_certificate_sha256' "$RECEIPT")"
+          APP_SHA="$(jq -er '.app_sha256' "$RECEIPT")"
+          TEST_SHA="$(jq -er '.test_apk_sha256' "$RECEIPT")"
           mkdir -p "$RUNNER_TEMP/bkx-r1-androidtest-candidate"
           cp "$APP" "$RUNNER_TEMP/bkx-r1-androidtest-candidate/bkx-debug.apk"
           cp "$TEST" "$RUNNER_TEMP/bkx-r1-androidtest-candidate/bkx-androidTest-debug.apk"
-          APP_SHA="$(sha256sum "$APP" | cut -d ' ' -f1)"
-          TEST_SHA="$(sha256sum "$TEST" | cut -d ' ' -f1)"
+          [[ "$(sha256sum "$RUNNER_TEMP/bkx-r1-androidtest-candidate/bkx-debug.apk" | cut -d ' ' -f1)" == "$APP_SHA" ]]
+          [[ "$(sha256sum "$RUNNER_TEMP/bkx-r1-androidtest-candidate/bkx-androidTest-debug.apk" | cut -d ' ' -f1)" == "$TEST_SHA" ]]
           jq -n --arg repo 'Mikeyphw/bkx' --arg source "$GITHUB_SHA" --arg run "$GITHUB_RUN_ID" \
             --arg cert "$APP_CERT" --arg app "$APP_SHA" --arg test "$TEST_SHA" \
             '{schema:"bkx-r1-test-apk-pair-v1",repository:$repo,source_sha:$source,run_id:$run,signing_certificate_sha256:$cert,app_sha256:$app,test_apk_sha256:$test,device_qualified:false,release_qualified:false,signing:"ephemeral_hosted_debug"}' \
@@ -76,5 +85,11 @@ jobs:
         with:
           name: bkx-r1-androidtest-source-bound-pair
           path: ${{ runner.temp }}/bkx-r1-androidtest-candidate
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bkx-r1-native-foundation-evidence
+          path: ${{ runner.temp }}/bkx-r1-native-foundation.json
           retention-days: 7
           if-no-files-found: error

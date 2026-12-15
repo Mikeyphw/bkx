@@ -23,10 +23,10 @@ def elf(*, kind=3, machine=183, interp=b'/system/bin/linker64\0', align=65536):
     return bytes(raw)
 
 class TestGoAndroidExecutable(unittest.TestCase):
-    def check(self,blob):
+    def check(self,blob,abi="arm64-v8a"):
         with tempfile.TemporaryDirectory() as folder:
             path=Path(folder)/'libbkxgo.so';path.write_bytes(blob)
-            return v.inspect(path)
+            return v.inspect(path,abi)
     def test_good_android_pie(self):
         self.assertEqual(self.check(elf())['interpreter'],'/system/bin/linker64')
     def test_linux_glibc_interpreter_rejected(self):
@@ -41,6 +41,19 @@ class TestGoAndroidExecutable(unittest.TestCase):
     def test_abi_rejected(self):
         with self.assertRaisesRegex(v.Rejected,'PIE'):
             self.check(elf(machine=62))
+    def test_explicit_amd64_accepted(self):
+        self.assertEqual(self.check(elf(machine=62), 'x86_64')['abi'], 'x86_64')
+    def test_arm64_renamed_as_amd64_rejected(self):
+        with self.assertRaisesRegex(v.Rejected, 'PIE'):
+            self.check(elf(), 'x86_64')
+    def test_amd64_linux_linker_rejected(self):
+        with self.assertRaisesRegex(v.Rejected, 'interpreter'):
+            self.check(elf(machine=62, interp=b'/lib64/ld-linux-x86-64.so.2\0'), 'x86_64')
+    def test_invalid_load_extent_rejected(self):
+        raw = bytearray(elf(machine=62))
+        struct.pack_into('<Q',raw,64+32,1024)
+        with self.assertRaisesRegex(v.Rejected, 'bounds'):
+            self.check(raw, 'x86_64')
     def test_4k_alignment_rejected(self):
         with self.assertRaisesRegex(v.Rejected,'16 KiB'):
             self.check(elf(align=4096))

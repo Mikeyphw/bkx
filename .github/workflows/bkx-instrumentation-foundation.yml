@@ -1,0 +1,99 @@
+# IQ01-IQ04: native compilation and package identity only. No installation or
+# emulator execution, no production signing, and no release publication.
+name: BKX instrumentation native foundation
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native-foundation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, x86_64]
+    env:
+      BKX_BUILD_COMMIT: ${{ github.sha }}
+      BKX_RCLONE_REQUIRE_LOCK: '1'
+      BKX_RCLONE_SOURCE_LOCK: ${{ github.workspace }}/config/bclone-android-source.lock
+      BKX_RCLONE_BUILD_JOBS: '2'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify exact source and lock
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=normal)"
+          python3 scripts/verify-bclone-source-lock.py config/bclone-android-source.lock
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.2'
+          cache: true
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: 'platforms;android-36 build-tools;36.0.0 platform-tools ndk;29.0.14206865'
+          log-accepted-android-sdk-licenses: 'false'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.7.1'
+      - name: Build both debug editions and test APKs
+        env:
+          ABI: ${{ matrix.abi }}
+          BKX_ANDROID_SIGNING_PROPERTIES: ${{ runner.temp }}/bkx-no-personal-signing.properties
+        run: |
+          set -euo pipefail
+          test ! -e "$BKX_ANDROID_SIGNING_PROPERTIES"
+          test "$(go env GOVERSION)" = "$(python3 scripts/verify-bclone-source-lock.py config/bclone-android-source.lock --field go_version)"
+          go mod download
+          go mod verify
+          mkdir -p "$RUNNER_TEMP/bkx-foundation"
+          flags=()
+          if [[ "$ABI" == x86_64 ]]; then flags+=(-PbkxInstrumentationAbi=x86_64); fi
+          gradle -p android/BKX.Android --no-daemon --stacktrace "${flags[@]}" \
+            :app:assembleEmbeddedDebug :app:assembleEmbeddedDebugAndroidTest \
+            :app:assembleLiteDebug :app:assembleLiteDebugAndroidTest \
+            2>&1 | tee "$RUNNER_TEMP/bkx-foundation/build.log"
+      - name: Verify each exact application and test APK pair
+        env:
+          ABI: ${{ matrix.abi }}
+        run: |
+          set -euo pipefail
+          build=android/BKX.Android/app/build
+          if [[ "$ABI" == x86_64 ]]; then build=android/BKX.Android/app/build-instrumentation-x86_64; fi
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          for edition in embedded lite; do
+            python3 scripts/verify-bkx-instrumentation-apk-pair.py \
+              --app "$build/outputs/apk/$edition/debug/app-$edition-debug.apk" \
+              --test "$build/outputs/apk/androidTest/$edition/debug/app-$edition-debug-androidTest.apk" \
+              --edition "$edition" --abi "$ABI" --source "$GITHUB_SHA" \
+              --aapt "$tools/aapt" --apksigner "$tools/apksigner" --generated "$build/generated" \
+              > "$RUNNER_TEMP/bkx-foundation/$edition.json"
+          done
+      - name: Refuse release or aggregate tasks with the test-only profile
+        if: matrix.abi == 'x86_64'
+        run: |
+          set -euo pipefail
+          for task in :app:assembleEmbeddedRelease :app:assembleLiteRelease :app:assemble; do
+            logfile="$RUNNER_TEMP/bkx-foundation/refusal-${task##*:}.log"
+            if gradle -p android/BKX.Android -PbkxInstrumentationAbi=x86_64 --no-daemon "$task" > "$logfile" 2>&1; then
+              echo "Unsafe test profile task accepted: $task" >&2; exit 1
+            fi
+            grep -F 'release/publication is forbidden' "$logfile"
+          done
+          test ! -d android/BKX.Android/app/build-instrumentation-x86_64/outputs/apk/embedded/release
+          test ! -d android/BKX.Android/app/build-instrumentation-x86_64/outputs/apk/lite/release
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bkx-native-foundation-${{ matrix.abi }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bkx-foundation/
+          retention-days: 7
+          if-no-files-found: error

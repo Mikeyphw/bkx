@@ -2,6 +2,7 @@ package com.mikeyphw.bkx.android.embedded
 
 import com.mikeyphw.bkx.android.core.files.payload
 import android.content.Context
+import com.mikeyphw.bkx.android.BuildConfig
 import android.os.Build
 import android.os.CancellationSignal
 import android.net.Uri
@@ -453,7 +454,7 @@ class GoNativeGateway(
     private fun rcloneRuntimeFile(): File = File(appContext.applicationInfo.nativeLibraryDir, RCLONE_RUNTIME_LIBRARY)
 
     private companion object {
-        const val ABI = "arm64-v8a"
+        const val ABI = BuildConfig.BKX_RUNTIME_ABI
         const val LOCAL_STATE_NAMESPACE = "go-local"
         const val ROOT_STATE_NAMESPACE = "go-root"
         val ALLOWED_STATE_NAMESPACES = setOf(LOCAL_STATE_NAMESPACE, ROOT_STATE_NAMESPACE)

@@ -7,6 +7,7 @@ source "$script_dir/rclone-runtime-contract.sh"
 fixture_revision=0123456789abcdef0123456789abcdef01234567
 pass_build_info=$'path\tgithub.com/rclone/rclone\nbuild\tGOOS=android\nbuild\tGOARCH=arm64\nbuild\tCGO_ENABLED=1\nbuild\tvcs.revision='"$fixture_revision"$'\nbuild\tvcs.modified=false'
 bkx_rclone_validate_build_info "$pass_build_info" "$fixture_revision"
+bkx_rclone_validate_build_info "${pass_build_info/GOARCH=arm64/GOARCH=amd64}" "$fixture_revision" amd64
 
 for bad in \
     $'path\texample.invalid/not-rclone\nbuild\tGOOS=android\nbuild\tGOARCH=arm64\nbuild\tCGO_ENABLED=1' \
@@ -35,6 +36,7 @@ fi
 
 pass_version=$'rclone v9.99.7\n- os/version: android 16\n- os/kernel: 6.1\n- os/type: android\n- os/arch: arm64\n- go/version: go1.26.7'
 bkx_rclone_validate_version_output "$pass_version" '9.99.7'
+bkx_rclone_validate_version_output "${pass_version/os\/arch: arm64/os\/arch: amd64}" '9.99.7' amd64
 
 for bad in \
     $'rclone v9.99.6\n- os/type: android\n- os/arch: arm64' \

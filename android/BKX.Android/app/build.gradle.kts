@@ -33,6 +33,12 @@ abstract class BuildBkxGoAndroidRuntimeTask @Inject constructor(
     @get:Input
     abstract val buildCommit: Property<String>
 
+    @get:Input
+    abstract val ndkDirectoryPath: Property<String>
+
+    @get:Input
+    abstract val runtimeAbi: Property<String>
+
     @get:OutputDirectory
     abstract val outputDirectory: DirectoryProperty
 
@@ -41,10 +47,13 @@ abstract class BuildBkxGoAndroidRuntimeTask @Inject constructor(
         execOperations.exec {
             workingDir(repositoryRootPath.get())
             environment("BKX_BUILD_COMMIT", buildCommit.get())
+            environment("BKX_INSTRUMENTATION_ONLY", if (runtimeAbi.get() == "x86_64") "1" else "0")
             commandLine(
                 "bash",
                 buildScriptPath.get(),
                 outputDirectory.get().asFile.absolutePath,
+                runtimeAbi.get(),
+                ndkDirectoryPath.get(),
             )
         }
     }
@@ -61,7 +70,13 @@ abstract class InstallBkxRcloneAndroidRuntimeTask @Inject constructor(
     abstract val installerScriptPath: Property<String>
 
     @get:Input
+    abstract val reviewedLockPath: Property<String>
+
+    @get:Input
     abstract val ndkDirectoryPath: Property<String>
+
+    @get:Input
+    abstract val runtimeAbi: Property<String>
 
     @get:OutputDirectory
     abstract val outputDirectory: DirectoryProperty
@@ -73,12 +88,18 @@ abstract class InstallBkxRcloneAndroidRuntimeTask @Inject constructor(
     fun installRuntime() {
         execOperations.exec {
             workingDir(repositoryRootPath.get())
+            environment("BKX_INSTRUMENTATION_ONLY", if (runtimeAbi.get() == "x86_64") "1" else "0")
+            if (runtimeAbi.get() == "x86_64") {
+                environment("BKX_RCLONE_REQUIRE_LOCK", "1")
+                environment("BKX_RCLONE_SOURCE_LOCK", reviewedLockPath.get())
+            }
             commandLine(
                 "bash",
                 installerScriptPath.get(),
                 outputDirectory.get().asFile.absolutePath,
                 ndkDirectoryPath.get(),
                 provenanceOutputDirectory.get().asFile.absolutePath,
+                runtimeAbi.get(),
             )
         }
     }
@@ -206,6 +227,29 @@ val bkxValidationSdk = 36
 val bkxBuildToolsVersion = "36.0.0"
 val bkxJavaVersion = JavaVersion.VERSION_21
 val bkxNdkVersion = "29.0.14206865"
+// Architecture is a debug instrumentation profile, never a production edition.
+val bkxRequestedInstrumentationAbi = providers.gradleProperty("bkxInstrumentationAbi").orNull
+check(bkxRequestedInstrumentationAbi == null || bkxRequestedInstrumentationAbi == "x86_64") {
+    "bkxInstrumentationAbi only accepts x86_64; omit it for production ARM64."
+}
+val bkxInstrumentationOnly = bkxRequestedInstrumentationAbi != null
+val bkxRuntimeAbi = bkxRequestedInstrumentationAbi ?: "arm64-v8a"
+if (bkxInstrumentationOnly) {
+    // Reject aggregate/release/publication tasks, including abbreviated task names.
+    val allowed = setOf(
+        "assembleEmbeddedDebug", "assembleLiteDebug", "assembleEmbeddedDebugAndroidTest",
+        "assembleLiteDebugAndroidTest", "testEmbeddedDebugUnitTest", "testLiteDebugUnitTest",
+        "lintEmbeddedDebug", "lintLiteDebug", "connectedEmbeddedDebugAndroidTest",
+        "connectedLiteDebugAndroidTest", "buildBkxGoAndroidRuntime", "installBkxRcloneAndroidRuntime",
+    )
+    check(gradle.startParameter.taskNames.isNotEmpty() && gradle.startParameter.taskNames.all {
+        it in allowed || it.removePrefix(":app:") in allowed
+    }) { "x86_64 instrumentation requires explicit debug-only task names; release/publication is forbidden." }
+    check(providers.environmentVariable("BKX_UNSIGNED_CI_RELEASE").orNull != "1") {
+        "x86_64 instrumentation cannot produce an unsigned release."
+    }
+    layout.buildDirectory.set(layout.projectDirectory.dir("build-instrumentation-x86_64"))
+}
 val bkxGoRuntimeJniDir = layout.buildDirectory.dir("generated/bkx-go-runtime/jniLibs")
 val bkxRcloneRuntimeJniDir = layout.buildDirectory.dir("generated/bkx-rclone-runtime/jniLibs")
 val bkxRcloneRuntimeAssetsDir = layout.buildDirectory.dir("generated/bkx-rclone-runtime/assets")
@@ -248,6 +292,9 @@ val bkxSigningPropertiesFile = File(
         ?: File(System.getProperty("user.home"), ".config/devtool/bkx/android-signing.properties").absolutePath,
 ).absoluteFile
 val bkxPersonalSigningConfigured = bkxSigningPropertiesFile.isFile
+check(!bkxInstrumentationOnly || !bkxPersonalSigningConfigured) {
+    "x86_64 instrumentation must not load a personal signing identity."
+}
 val bkxSigningProperties = Properties().apply {
     if (bkxPersonalSigningConfigured) {
         bkxSigningPropertiesFile.inputStream().use { load(it) }
@@ -310,6 +357,7 @@ android {
 
     buildTypes {
         getByName("debug") {
+            if (bkxInstrumentationOnly) applicationIdSuffix = ".instrumentation"
             if (bkxPersonalSigningConfigured) {
                 signingConfig = signingConfigs.getByName("bkxPersonal")
             }
@@ -334,12 +382,14 @@ android {
         versionCode = bkxVersionCode
         versionName = bkxVersionName
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        buildConfigField("String", "BKX_RUNTIME_ABI", "\"$bkxRuntimeAbi\"")
         ndk {
-            abiFilters += listOf("arm64-v8a")
+            abiFilters += listOf(bkxRuntimeAbi)
         }
     }
 
     buildFeatures {
+        buildConfig = true
         compose = true
         aidl = true
     }
@@ -357,6 +407,10 @@ android {
             // Real filesystem extraction is required for ProcessBuilder(execve).
             // Runtime ELF must never be moved to writable app-private storage.
             useLegacyPackaging = true
+            if (bkxInstrumentationOnly) {
+                // Preserve native provenance bytes for source-bound test APKs.
+                keepDebugSymbols += setOf("**/libbkxgo.so", "**/libbkxrclone_exec.so")
+            }
         }
         resources {
             excludes += setOf(
@@ -581,10 +635,12 @@ tasks.register("verifyBkxAndroidSdk36DependencyLane") {
 
 val buildBkxGoAndroidRuntime = tasks.register<BuildBkxGoAndroidRuntimeTask>("buildBkxGoAndroidRuntime") {
     group = "build"
-    description = "Build the generated ARM64 Go protocol-v1 runtime packaged by BKX Android."
+    description = "Build the generated $bkxRuntimeAbi Go protocol-v1 runtime packaged by BKX Android."
     repositoryRootPath.set(bkxRepositoryRoot.absolutePath)
     buildScriptPath.set(bkxRepositoryRoot.resolve("scripts/build-go-android-runtime.sh").absolutePath)
     buildCommit.set(bkxBuildCommit)
+    runtimeAbi.set(bkxRuntimeAbi)
+    ndkDirectoryPath.set(if (bkxInstrumentationOnly) androidComponents.sdkComponents.ndkDirectory.map { it.asFile.absolutePath } else providers.provider { "" })
     outputDirectory.set(bkxGoRuntimeJniDir)
     inputs.file(bkxRepositoryRoot.resolve("go.mod"))
     inputs.file(bkxRepositoryRoot.resolve("go.sum"))
@@ -592,14 +648,24 @@ val buildBkxGoAndroidRuntime = tasks.register<BuildBkxGoAndroidRuntimeTask>("bui
     inputs.dir(bkxRepositoryRoot.resolve("cmd/bkx"))
     inputs.dir(bkxRepositoryRoot.resolve("internal"))
     inputs.file(bkxRepositoryRoot.resolve("scripts/build-go-android-runtime.sh"))
+    inputs.file(bkxRepositoryRoot.resolve("scripts/verify-bkx-go-android-executable.py"))
+    inputs.file(bkxRepositoryRoot.resolve("scripts/verify-bclone-source-lock.py"))
+    inputs.file(bkxRepositoryRoot.resolve("config/bclone-android-source.lock"))
+    // Avoid Gradle reuse across unrecorded compiler/environment changes in this test profile.
+    if (bkxInstrumentationOnly) {
+        outputs.upToDateWhen { false }
+        outputs.doNotCacheIf("external Android compiler inputs are not exhaustively fingerprinted") { true }
+    }
     inputs.property("bkxBuildCommit", bkxBuildCommit)
 }
 
 val installBkxRcloneAndroidRuntime = tasks.register<InstallBkxRcloneAndroidRuntimeTask>("installBkxRcloneAndroidRuntime") {
     group = "build"
-    description = "Build the optional Embedded-edition rclone-compatible ARM64 runtime with 16 KiB page-size alignment."
+    description = "Build the optional Embedded-edition rclone-compatible $bkxRuntimeAbi runtime with 16 KiB page-size alignment."
     repositoryRootPath.set(bkxRepositoryRoot.absolutePath)
     installerScriptPath.set(bkxRepositoryRoot.resolve("scripts/install-rclone-android-runtime.sh").absolutePath)
+    reviewedLockPath.set(bkxRepositoryRoot.resolve("config/bclone-android-source.lock").absolutePath)
+    runtimeAbi.set(bkxRuntimeAbi)
     ndkDirectoryPath.set(androidComponents.sdkComponents.ndkDirectory.map { it.asFile.absolutePath })
     outputDirectory.set(bkxRcloneRuntimeJniDir)
     provenanceOutputDirectory.set(bkxRcloneRuntimeAssetsDir)
@@ -608,7 +674,8 @@ val installBkxRcloneAndroidRuntime = tasks.register<InstallBkxRcloneAndroidRunti
     inputs.file(bkxRepositoryRoot.resolve("scripts/verify-bclone-source-lock.py"))
     inputs.file(bkxRepositoryRoot.resolve("config/bclone-android-source.lock"))
     inputs.file(bkxRepositoryRoot.resolve("scripts/verify-native-page-size.go"))
-    inputs.property("rcloneAndroidRuntime", "bclone/source-reviewed-or-development-latest/android-24-arm64/16k")
+    inputs.file(bkxRepositoryRoot.resolve("scripts/verify-bkx-go-android-executable.py"))
+    inputs.property("rcloneAndroidRuntime", if (bkxInstrumentationOnly) "bclone/reviewed-only/android-24-amd64/16k" else "bclone/source-reviewed-or-development-latest/android-24-arm64/16k")
     // The task is @UntrackedTask because GitHub's latest-release pointer is mutable;
     // the installer itself reuses a verified cache keyed by resolved tag + commit.
 }
@@ -642,6 +709,9 @@ tasks.register("verifyBkx16KbNativePageSizeContract") {
 }
 
 androidComponents {
+    beforeVariants(selector().withBuildType("release")) { variant ->
+        if (bkxInstrumentationOnly) variant.enable = false
+    }
     onVariants(selector().all()) { variant ->
         variant.sources.jniLibs?.addGeneratedSourceDirectory(
             buildBkxGoAndroidRuntime,

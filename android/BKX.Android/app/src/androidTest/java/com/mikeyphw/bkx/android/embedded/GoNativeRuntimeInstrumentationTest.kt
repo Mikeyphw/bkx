@@ -10,7 +10,6 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -18,7 +17,7 @@ import org.junit.runner.RunWith
 class GoNativeRuntimeInstrumentationTest {
     @Test
     fun packagedGoRuntimeSpeaksProtocolV1OnSupportedAbi() = runBlocking {
-        assumeTrue(Build.SUPPORTED_ABIS.any { it == "arm64-v8a" })
+        assertTrue("Packaged runtime ABI is not supported by this device", Build.SUPPORTED_ABIS.any { it == GoNativeGateway.ABI })
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val gateway = GoNativeGateway(context)
         val extractedGo = java.io.File(context.applicationInfo.nativeLibraryDir, "libbkxgo.so")

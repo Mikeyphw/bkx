@@ -2,12 +2,13 @@ package main
 
 import (
 	"archive/zip"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"testing"
 )
 
-func apkFixture(t *testing.T, members []string, weak string) string {
+func apkFixture(t *testing.T, members []string, weak string, wrongMachine ...bool) string {
 	t.Helper()
 	dir := t.TempDir()
 	good := filepath.Join(dir, "good.so")
@@ -21,6 +22,9 @@ func apkFixture(t *testing.T, members []string, weak string) string {
 	gp, err := os.ReadFile(good)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(wrongMachine) != 0 && wrongMachine[0] {
+		binary.LittleEndian.PutUint16(gp[18:20], 62)
 	}
 	bp, err := os.ReadFile(bad)
 	if err != nil {
@@ -104,5 +108,12 @@ func TestApkRejectsImplicitEditionAndInvalidSelection(t *testing.T) {
 		if got := apkCommand(args); got != 2 {
 			t.Fatalf("unsafe arguments %v returned %d (expected 2)", args, got)
 		}
+	}
+}
+
+func TestProductionApkRejectsAmd64RenamedIntoArm64Path(t *testing.T) {
+	apk := apkFixture(t, []string{"lib/arm64-v8a/libbkxgo.so"}, "", true)
+	if got := apkCommand([]string{"--edition", "lite", apk}); got != 1 {
+		t.Fatalf("renamed x86_64 ELF accepted: %d", got)
 	}
 }

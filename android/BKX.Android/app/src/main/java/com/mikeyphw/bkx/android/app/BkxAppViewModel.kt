@@ -6,6 +6,8 @@ import com.mikeyphw.bkx.android.core.files.StorageLibraryStore
 import com.mikeyphw.bkx.android.core.files.StorageLibraryPolicy
 import com.mikeyphw.bkx.android.core.files.StorageReferenceRecovery
 import com.mikeyphw.bkx.android.core.files.StorageLocationRef
+import com.mikeyphw.bkx.android.core.files.StorageHistoryRequest
+import com.mikeyphw.bkx.android.core.files.StorageNavigationHistory
 import com.mikeyphw.bkx.android.core.files.LocationStatus
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -376,6 +378,7 @@ sealed interface BkxHomeEvent {
     data object LoadMoreFilesystemEntries : BkxHomeEvent
     data class LoadFilesystemPage(val page: FilesystemPageRequest) : BkxHomeEvent
     data class NavigateFilesystem(val path: String) : BkxHomeEvent
+    data class NavigateFilesystemHistory(val request: StorageHistoryRequest) : BkxHomeEvent
     data class CreateFilesystemFolder(val name: String) : BkxHomeEvent
     data object ToggleFilesystemHidden : BkxHomeEvent
     data class SelectNativeBackupBatch(val batch: com.mikeyphw.bkx.android.core.files.NativeBackupBatch) : BkxHomeEvent
@@ -715,6 +718,7 @@ class BkxAppViewModel(
                 }
             }
             is BkxHomeEvent.NavigateFilesystem -> loadFilesystem(event.path)
+            is BkxHomeEvent.NavigateFilesystemHistory -> openStorageLocation(event.request.requestId, event.request.ref, event.request)
             is BkxHomeEvent.CreateFilesystemFolder -> createFilesystemFolder(event.name)
             BkxHomeEvent.ToggleFilesystemHidden -> {
                 val browser = _state.value.filesystemBrowser
@@ -1627,13 +1631,16 @@ class BkxAppViewModel(
     }
 
     /** Reopen through the same picker routes. Never apply a stale cached grant, path or volume UUID. */
-    private fun openStorageLocation(requestId: String, ref: StorageLocationRef) {
+    private fun openStorageLocation(requestId: String, ref: StorageLocationRef, history: StorageHistoryRequest? = null) {
         if (!storageRequestActive(requestId)) return
         val current = _state.value
         val browser = current.filesystemBrowser
         val target = browser.target ?: return
-        if (current.providerImportInProgress || !current.storageLibraryReady || browser.catalogRefreshing || browser.volumeVerificationPending ||
-            browser.basketVerificationPending || !StorageReferenceRecovery.contains(current.storageLibrary, ref)) return
+        fun referenceActive(value: BkxHomeUiState): Boolean = if (history != null)
+            history.ref == ref && value.filesystemBrowser.navigationHistory.admits(value.filesystemBrowser.copy(catalogRefreshing = false), history)
+        else value.storageLibraryReady && StorageReferenceRecovery.contains(value.storageLibrary, ref)
+        if (current.providerImportInProgress || browser.catalogRefreshing || browser.volumeVerificationPending ||
+            browser.basketVerificationPending || !referenceActive(current)) return
         val catalogGeneration = storageCatalogSequence.incrementAndGet()
         val libraryGeneration = storageLibraryEditSequence.get()
         val listingGeneration = invalidateFilesystemListing()
@@ -1646,22 +1653,25 @@ class BkxAppViewModel(
             if (catalogGeneration != storageCatalogSequence.get() || !storageRequestActive(requestId)) return@launch
             val active = _state.value
             if (active.readiness != readiness || listingGeneration != filesystemListingSequence.get() ||
-                libraryGeneration != storageLibraryEditSequence.get() || !active.storageLibraryReady || active.providerImportInProgress ||
-                !StorageReferenceRecovery.contains(active.storageLibrary, ref)) {
+                (history == null && libraryGeneration != storageLibraryEditSequence.get()) || active.providerImportInProgress ||
+                !referenceActive(active)) {
                 _state.update { it.copy(filesystemBrowser = it.filesystemBrowser.copy(catalogRefreshing = false)) }
                 return@launch
             }
             val catalog = RemovableVolumePolicy.reconcileCatalog(active.filesystemBrowser.storageCatalog, fresh)
-            val resolution = StorageLibraryPolicy.resolve(ref, target, fresh, browser.boundary, false)
+            val resolution = if (history != null) StorageNavigationHistory.resolve(ref, target, fresh, browser.boundary)
+                else StorageLibraryPolicy.resolve(ref, target, fresh, browser.boundary, false)
             _state.update { it.copy(filesystemBrowser = it.filesystemBrowser.copy(storageCatalog = catalog, storageLibraryCatalog = fresh, catalogRefreshing = false)) }
             val path = resolution.path
             if (resolution.status != LocationStatus.ReadyToCheck || path == null) {
-                _state.update { it.copy(storageLibraryError = resolution.status.description) }
+                _state.update { if (history == null) it.copy(storageLibraryError = resolution.status.description)
+                    else it.copy(filesystemBrowser = it.filesystemBrowser.copy(error = resolution.status.description)) }
                 return@launch
             }
             _state.update { it.copy(storageLibraryError = null) }
             val kind = resolution.provider
-            if (kind != null) completeFilesystemProviderSelection(requestId, kind, listOf(path), null)
+            if (history != null) { if (kind == null) loadFilesystem(path, history = history) }
+            else if (kind != null) completeFilesystemProviderSelection(requestId, kind, listOf(path), null)
             else loadFilesystem(path)
         }
     }
@@ -1802,10 +1812,17 @@ class BkxAppViewModel(
         }
     }
 
-    private fun loadFilesystem(path: String, offset: Int = 0) {
+    private fun loadFilesystem(path: String, offset: Int = 0, history: StorageHistoryRequest? = null) {
         val browser = _state.value.filesystemBrowser
         val target = browser.target ?: return
         if (!browser.open) return
+        if (history != null) {
+            if (offset != 0 || !browser.navigationHistory.admits(browser, history)) return
+            if (StorageNavigationHistory.reference(browser, path) != history.ref) {
+                _state.update { it.copy(filesystemBrowser = it.filesystemBrowser.copy(error = "The history location changed. Choose it again from storage locations.")) }
+                return
+            }
+        }
         if (!StoragePickerPolicy.acceptsPath(target, path, browser.boundary)) {
             invalidateFilesystemListing()
             _state.update { it.copy(filesystemBrowser = it.filesystemBrowser.copy(error = "Choose an allowed absolute path or configured remote.", loading = false, listedPath = null, entries = emptyList(), nextOffset = null)) }
@@ -1901,9 +1918,24 @@ class BkxAppViewModel(
                         failed("The directory returned duplicate entry identities. Reopen the folder to obtain a fresh listing.")
                         return@launch
                     }
+                    val observed = _state.value.filesystemBrowser
+                    val ref = if (offset == 0) StorageNavigationHistory.reference(observed, path) else null
+                    val nextHistory = when {
+                        offset != 0 -> observed.navigationHistory
+                        history != null -> {
+                            if (ref != history.ref || observed.navigationHistory.entries.getOrNull(history.index) != history.ref ||
+                                observed.requestId != history.requestId) {
+                                failed("The history location changed. Choose it again from storage locations.")
+                                return@launch
+                            }
+                            observed.navigationHistory.arrived(history, ref)
+                        }
+                        else -> observed.navigationHistory.record(ref)
+                    }
                     _state.update { current -> current.copy(filesystemBrowser = current.filesystemBrowser.copy(
                         entries = entries, loading = false, error = null, listedPath = path,
-                        nextOffset = page.nextOffset, listingRevision = sequence, listingTotal = page.total)) }
+                        nextOffset = page.nextOffset, listingRevision = sequence, listingTotal = page.total,
+                        navigationHistory = nextHistory)) }
                     val latest = _state.value.filesystemBrowser
                     if (offset == 0 && (!RemovableVolumePolicy.isObservedVolumePath(path) || !latest.catalogRefreshing)) {
                         rememberStorageVisit(StorageLibraryPolicy.folder(path, latest.storageLibraryCatalog))

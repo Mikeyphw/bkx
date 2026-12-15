@@ -11,10 +11,13 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -57,14 +60,21 @@ internal fun StoragePickerNavigationBar(
     onOpenRecent: (() -> Unit)? = null,
     onOpenViewOptions: (() -> Unit)? = null,
     canToggleHidden: Boolean = currentPath.isNotBlank(),
+    onBack: (() -> Unit)? = null,
+    onForward: (() -> Unit)? = null,
+    onOpenHistory: (() -> Unit)? = null,
+    historyEnabled: Boolean = true,
 ) {
     val crumbs = navigation.breadcrumbs
+    var showAncestors by remember(currentPath) { mutableStateOf(false) }
     val scroll = rememberLazyListState()
     LaunchedEffect(crumbs) {
         if (crumbs.isNotEmpty()) scroll.scrollToItem(crumbs.lastIndex)
     }
     BoxWithConstraints(Modifier.fillMaxWidth().testTag("storage-picker-navigation")) {
-        val compactHeight = StoragePickerAdaptivePolicy.compactNavigation(maxWidth.value, maxHeight.value, LocalDensity.current.fontScale)
+        val fontScale = LocalDensity.current.fontScale
+        val compactHeight = StoragePickerAdaptivePolicy.compactNavigation(maxWidth.value, maxHeight.value, fontScale)
+        val showHistoryButtons = !compactHeight && maxWidth.value >= 440f * fontScale.coerceAtLeast(1f)
         Column(Modifier.fillMaxWidth()) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 8.dp),
@@ -74,6 +84,16 @@ internal fun StoragePickerNavigationBar(
                 IconButton(onClick = { navigation.parent?.let(onNavigate) }, enabled = navigation.parent != null,
                     modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).testTag("storage-picker-up")) {
                     Icon(painterResource(R.drawable.ic_storage_up), contentDescription = "Go to parent folder")
+                }
+                if (showHistoryButtons && onOpenHistory != null) {
+                    IconButton(onClick = { onBack?.invoke() }, enabled = onBack != null && historyEnabled,
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).testTag("storage-picker-history-back")) {
+                        Icon(painterResource(R.drawable.ic_storage_back), contentDescription = "Previous visited folder")
+                    }
+                    IconButton(onClick = { onForward?.invoke() }, enabled = onForward != null && historyEnabled,
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).testTag("storage-picker-history-forward")) {
+                        Icon(painterResource(R.drawable.ic_storage_forward), contentDescription = "Next visited folder")
+                    }
                 }
                 if (compactHeight) {
                     StorageBreadcrumbStrip(crumbs, scroll, onNavigate, Modifier.weight(1f))
@@ -85,12 +105,31 @@ internal fun StoragePickerNavigationBar(
                 if (favorite != null) StorageFavoriteToggle(favorite, onFavorite)
                 StorageNavigationMenu(currentPath, showHidden, refreshing, compactHeight,
                     onEnterPath, onToggleHidden, onRefreshLocations, onOpenFavorites, onOpenRecent, onOpenViewOptions, canToggleHidden,
-                    Modifier)
+                    Modifier, onBack, onForward, onOpenHistory, historyEnabled,
+                    if (crumbs.size > 1) ({ showAncestors = true }) else null)
             }
             if (!compactHeight) StorageBreadcrumbStrip(crumbs, scroll, onNavigate, Modifier.fillMaxWidth())
             HorizontalDivider()
         }
     }
+    if (showAncestors) AlertDialog(
+        onDismissRequest = { showAncestors = false },
+        title = { Text("Folder ancestors") },
+        text = {
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
+                itemsIndexed(crumbs.dropLast(1), key = { _, crumb -> crumb.path }) { index, crumb ->
+                    TextButton(onClick = { showAncestors = false; onNavigate(crumb.path) },
+                        modifier = Modifier.fillMaxWidth().testTag("storage-picker-ancestor-$index")) {
+                        Column(Modifier.fillMaxWidth()) {
+                            Text(crumb.label, style = MaterialTheme.typography.bodyLarge)
+                            Text(crumb.path, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { showAncestors = false }) { Text("Close") } },
+    )
 }
 
 @Composable
@@ -107,6 +146,11 @@ private fun StorageNavigationMenu(
     onOpenViewOptions: (() -> Unit)?,
     canToggleHidden: Boolean,
     modifier: Modifier,
+    onBack: (() -> Unit)?,
+    onForward: (() -> Unit)?,
+    onOpenHistory: (() -> Unit)?,
+    historyEnabled: Boolean,
+    onOpenAncestors: (() -> Unit)?,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     Box(modifier) {
@@ -114,6 +158,16 @@ private fun StorageNavigationMenu(
             Icon(painterResource(R.drawable.ic_storage_more), contentDescription = "More navigation options")
         }
         DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+            if (onOpenHistory != null) {
+                DropdownMenuItem(text = { Text("Back to previous folder") }, enabled = onBack != null && historyEnabled,
+                    onClick = { menuOpen = false; onBack?.invoke() }, modifier = Modifier.testTag("storage-history-menu-back"))
+                DropdownMenuItem(text = { Text("Forward to next folder") }, enabled = onForward != null && historyEnabled,
+                    onClick = { menuOpen = false; onForward?.invoke() }, modifier = Modifier.testTag("storage-history-menu-forward"))
+                DropdownMenuItem(text = { Text("Navigation history") }, enabled = historyEnabled,
+                    onClick = { menuOpen = false; onOpenHistory() }, modifier = Modifier.testTag("storage-history-menu-open"))
+            }
+            if (onOpenAncestors != null) DropdownMenuItem(text = { Text("Folder ancestors") },
+                onClick = { menuOpen = false; onOpenAncestors() }, modifier = Modifier.testTag("storage-ancestors-menu-open"))
             if (includePath) DropdownMenuItem(
                 text = { Text("Enter path") },
                 onClick = { menuOpen = false; onEnterPath() },

@@ -70,6 +70,7 @@ import com.mikeyphw.bkx.android.core.files.StorageLibrary
 import com.mikeyphw.bkx.android.core.files.StorageLibraryPolicy
 import com.mikeyphw.bkx.android.core.files.StorageLocationRef
 import com.mikeyphw.bkx.android.core.files.StorageLocationKind
+import com.mikeyphw.bkx.android.core.files.StorageHistoryRequest
 import com.mikeyphw.bkx.android.core.files.StorageReferenceRecovery
 import com.mikeyphw.bkx.android.core.files.RemovableVolumePolicy
 import com.mikeyphw.bkx.android.core.files.StorageCapability
@@ -263,6 +264,19 @@ fun FilesystemBrowserDialog(
         locationsRequested = false
         openLocationPage(StorageLocationPage.Main)
         onEvent(BkxHomeEvent.NavigateFilesystem(path))
+    }
+    val history = state.navigationHistory
+    val historyEnabled = providerIdle && pendingRepair == null && !state.catalogRefreshing &&
+        !state.volumeVerificationPending && !state.basketVerificationPending
+    val historyBack = history.back(state).takeIf { historyEnabled }
+    val historyForward = history.forward(state).takeIf { historyEnabled }
+    var showHistory by remember(state.requestId) { mutableStateOf(false) }
+    fun navigateHistory(request: StorageHistoryRequest) {
+        if (!historyEnabled || !history.admits(state, request)) return
+        showHistory = false
+        locationsRequested = false
+        openLocationPage(StorageLocationPage.Main)
+        onEvent(BkxHomeEvent.NavigateFilesystemHistory(request))
     }
     fun launchProvider(kind: PickerProviderKind, external: ExternalPickerHandler? = null) {
         if (!providerAvailable || pendingRepair != null || kind !in StoragePickerPolicy.providerKinds(target)) return
@@ -659,6 +673,10 @@ fun FilesystemBrowserDialog(
         Column(Modifier.fillMaxSize()) {
             StoragePickerNavigationBar(
                 navigation = navigation,
+                onBack = historyBack?.let { request -> { navigateHistory(request) } },
+                onForward = historyForward?.let { request -> { navigateHistory(request) } },
+                onOpenHistory = { showHistory = true },
+                historyEnabled = historyEnabled,
                 currentPath = state.currentPath,
                 showHidden = state.showHidden,
                 refreshing = state.catalogRefreshing,
@@ -836,8 +854,10 @@ fun FilesystemBrowserDialog(
     Dialog(
         onDismissRequest = {
             if (state.basketVerificationPending) { clearBatch(); onEvent(BkxHomeEvent.CloseFilesystemBrowser) }
-            else if (batchActive) clearBatch()
             else if (locationPage != StorageLocationPage.Main) openLocationPage(StorageLocationPage.Main)
+            else if (locationsRequested && state.currentPath.isNotBlank()) locationsRequested = false
+            else if (historyBack != null) navigateHistory(historyBack)
+            else if (batchActive) clearBatch()
             else { clearBatch(); onEvent(BkxHomeEvent.CloseFilesystemBrowser) }
         },
         properties = DialogProperties(
@@ -867,6 +887,29 @@ fun FilesystemBrowserDialog(
             },
         )
     }
+    if (showHistory) AlertDialog(
+        onDismissRequest = { showHistory = false },
+        title = { Text("Navigation history") },
+        text = {
+            if (history.entries.isEmpty()) Text("No folders visited in this picker.")
+            else LazyColumn(Modifier.fillMaxWidth().heightIn(max = 360.dp).testTag("storage-navigation-history")) {
+                items(history.entries.size) { index ->
+                    val ref = history.entries[index]
+                    val request = history.request(state, index)
+                    val active = index == history.cursor
+                    TextButton(onClick = { request?.let(::navigateHistory) }, enabled = historyEnabled && request != null,
+                        modifier = Modifier.fillMaxWidth().testTag("storage-history-entry-$index")) {
+                        Column(Modifier.fillMaxWidth()) {
+                            Text(if (active) "Last confirmed folder" else if (index < history.cursor) "Previous folder" else "Next folder",
+                                style = MaterialTheme.typography.labelMedium)
+                            Text(ref.displayName, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { showHistory = false }) { Text("Close") } },
+    )
     val candidate = replacementCandidate
     if (candidate != null && pendingRepair != null) AlertDialog(
         onDismissRequest = { replacementCandidate = null },

@@ -30,6 +30,10 @@ import com.mikeyphw.bkx.android.core.files.FilesystemBrowserEntry
 import com.mikeyphw.bkx.android.core.files.FilesystemBrowserUiState
 import com.mikeyphw.bkx.android.core.files.FilesystemEntryKind
 import com.mikeyphw.bkx.android.core.files.FilesystemSelectionTarget
+import com.mikeyphw.bkx.android.core.files.StorageNavigationHistory
+import com.mikeyphw.bkx.android.core.files.StorageLocationRef
+import com.mikeyphw.bkx.android.core.files.StorageLocationKind
+import com.mikeyphw.bkx.android.core.files.StorageHistoryRequest
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -213,6 +217,57 @@ class StoragePickerLayoutInstrumentationTest {
         composeRule.runOnIdle {
             assertEquals(root, navigationPath)
             assertEquals(1, pathActions)
+        }
+    }
+
+    @Test fun historyOverflowAndAncestorNavigationAreIndependent() {
+        val root = "/storage/emulated/0"
+        var back = 0
+        var forward = 0
+        var history = 0
+        var navigated = ""
+        composeRule.setContent {
+            MaterialTheme {
+                Box(Modifier.size(320.dp, 160.dp)) {
+                    StoragePickerNavigationBar(
+                        navigation = StoragePickerNavigation(listOf(StorageBreadcrumb("Internal storage", root),
+                            StorageBreadcrumb("Docs", "$root/Docs"), StorageBreadcrumb("Child", "$root/Docs/Child"))),
+                        currentPath = "$root/Docs/Child", showHidden = true, refreshing = false,
+                        onNavigate = { navigated = it }, onEnterPath = {}, onToggleHidden = {}, onRefreshLocations = {},
+                        onBack = { back++ }, onForward = { forward++ }, onOpenHistory = { history++ },
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithTag("storage-picker-more").performClick()
+        composeRule.onNodeWithTag("storage-history-menu-back").performClick()
+        composeRule.onNodeWithTag("storage-picker-more").performClick()
+        composeRule.onNodeWithTag("storage-history-menu-forward").performClick()
+        composeRule.onNodeWithTag("storage-picker-more").performClick()
+        composeRule.onNodeWithTag("storage-history-menu-open").performClick()
+        composeRule.onNodeWithTag("storage-picker-more").performClick()
+        composeRule.onNodeWithTag("storage-ancestors-menu-open").performClick()
+        composeRule.onNodeWithTag("storage-picker-ancestor-0").performClick()
+        composeRule.runOnIdle {
+            assertEquals(1, back); assertEquals(1, forward); assertEquals(1, history); assertEquals(root, navigated)
+        }
+    }
+
+    @Test fun historyJumpDispatchesRequestBoundReference() {
+        val root = "/storage/emulated/0"
+        val a = StorageLocationRef(StorageLocationKind.Local, "$root/A")
+        val b = StorageLocationRef(StorageLocationKind.Local, "$root/B")
+        val history = StorageNavigationHistory().record(a).record(b)
+        val browser = FilesystemBrowserUiState(open = true, target = FilesystemSelectionTarget.BackupSource,
+            requestId = "history-picker", currentPath = b.identity, listedPath = b.identity, navigationHistory = history)
+        val events = mutableListOf<BkxHomeEvent>()
+        composeRule.setContent { MaterialTheme { FilesystemBrowserDialog(browser, { events.add(it) }) } }
+        composeRule.onNodeWithTag("storage-picker-more").performClick()
+        composeRule.onNodeWithTag("storage-history-menu-open").performClick()
+        composeRule.onNodeWithTag("storage-history-entry-0").performClick()
+        composeRule.runOnIdle {
+            assertEquals(listOf(BkxHomeEvent.NavigateFilesystemHistory(StorageHistoryRequest("history-picker", 0, a))),
+                events.filterIsInstance<BkxHomeEvent.NavigateFilesystemHistory>())
         }
     }
 

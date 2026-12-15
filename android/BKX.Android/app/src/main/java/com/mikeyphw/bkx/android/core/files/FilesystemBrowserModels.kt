@@ -243,6 +243,7 @@ data class FilesystemBrowserUiState(
     val listingSnapshotId: String? = null,
     val basketVerificationPending: Boolean = false,
     val basketValidationError: String? = null,
+    val navigationHistory: StorageNavigationHistory = StorageNavigationHistory(),
 ) {
     val currentVolume: StorageCatalogEntry? get() = RemovableVolumePolicy.containingMount(currentPath, storageCatalog)
     val storageEndpoint: StorageEndpoint? get() = currentVolume?.endpoint?.takeIf {

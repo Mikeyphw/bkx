@@ -148,3 +148,14 @@ func TestDirectoryEntriesPreserveUnknownSizeAndRejectInvalidScalars(t *testing.T
 		}
 	}
 }
+
+func TestStreamCancellationBeforeNextRowPublication(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rows := `[{"Name":"first","Path":"first"},{"Name":"second","Path":"second"}]`
+	count := 0
+	err := streamEntries(ctx, strings.NewReader(rows), func(Entry) error { count++; cancel(); return nil })
+	if count != 1 || !errors.Is(err, context.Canceled) {
+		t.Fatal(count, err)
+	}
+}

@@ -21,10 +21,17 @@ func streamEntries(ctx context.Context, input io.Reader, emit func(Entry) error)
 	const maxOutput = int64(256 << 20)
 	limited := &io.LimitedReader{R: input, N: maxOutput + 1}
 	r := bufio.NewReaderSize(limited, 32<<10)
+	// Poll cancellation at a bounded byte interval and immediately before
+	// publishing each row. A blocked child read is independently interrupted
+	// by StreamSnapshot's pipe-close watcher. Avoid a context lock per byte.
+	var scanned uint64
 	next := func() (byte, error) {
-		if e := ctx.Err(); e != nil {
-			return 0, e
+		if scanned%256 == 0 {
+			if e := ctx.Err(); e != nil {
+				return 0, e
+			}
 		}
+		scanned++
 		b, e := r.ReadByte()
 		if limited.N == 0 {
 			return 0, dirsnapshot.ErrCapacity
@@ -101,6 +108,9 @@ func streamEntries(ctx context.Context, input io.Reader, emit func(Entry) error)
 			}
 			if strings.TrimSpace(entry.Name) == "" || entry.Path != entry.Name || entry.Path == "." || entry.Path == ".." || strings.ContainsAny(entry.Path, "/\\\x00") {
 				return fmt.Errorf("rclone returned an invalid remote entry")
+			}
+			if e = ctx.Err(); e != nil {
+				return e
 			}
 			if e = emit(entry); e != nil {
 				return e

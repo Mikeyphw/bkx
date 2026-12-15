@@ -2,6 +2,7 @@ package dirtext
 
 import (
 	"strconv"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -13,10 +14,13 @@ func ValidJSONScalars(raw string) bool {
 		return false
 	}
 	for i := 0; i < len(raw); i++ {
-		if raw[i] != '\\' {
-			continue
+		// The overwhelmingly common case is a run of ordinary UTF-8 bytes.
+		// Jump to escapes without a second per-byte Go loop.
+		next := strings.IndexByte(raw[i:], '\\')
+		if next < 0 {
+			return true
 		}
-		i++
+		i += next + 1
 		if i >= len(raw) {
 			return false
 		}

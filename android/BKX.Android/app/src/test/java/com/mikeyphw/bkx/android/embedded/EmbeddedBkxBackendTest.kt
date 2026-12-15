@@ -187,6 +187,10 @@ class EmbeddedBkxBackendTest {
         val actual = FakeGateway()
         val gateway = object : EmbeddedRuntimeGateway by actual {
             override suspend fun executeJson(requestJson: String): String = throw CancellationException("execute stopped")
+            // Interface delegation forwards default methods to actual, not to the
+            // overriding executeJson above. Inject cancellation at both entrypoints.
+            override suspend fun executeCancellableJson(requestJson: String, superseded: () -> Boolean): String =
+                throw CancellationException("cancellable execute stopped")
             override suspend fun progressJson(requestId: String): String = throw CancellationException("progress stopped")
             override suspend fun cancelJson(requestId: String): String = throw CancellationException("cancel stopped")
         }
@@ -194,30 +198,38 @@ class EmbeddedBkxBackendTest {
         val root = Files.createTempDirectory("bkx-backend-coroutine-cancel").toFile()
         val files = BridgeRequestFiles("listing-cancelled", root.resolve("request.json").path,
             root.resolve("result.json").path, root.resolve("progress.jsonl").path, root.resolve("cancel.json").path)
-        suspend fun expectCancellation(block: suspend () -> Unit) {
+        suspend fun expectCancellation(message: String, block: suspend () -> Unit) {
             try {
                 block()
-                throw AssertionError("Expected coroutine cancellation to propagate")
-            } catch (_: CancellationException) { /* expected */ }
+                throw AssertionError("Expected coroutine cancellation to propagate: $message")
+            } catch (exc: CancellationException) { assertEquals(message, exc.message) }
         }
         try {
-            expectCancellation {
+            expectCancellation("cancellable execute stopped") {
                 backend.submitCancellableListing(BridgeRequestEnvelope(requestId = files.requestId,
                     operation = "filesystem.list"), files) { false }
             }
+            assertTrue(root.resolve("request.json").isFile)
             assertFalse(root.resolve("result.json").exists())
+            assertEquals(null, actual.lastRequestJson)
             // Dispatch registration must have been released by finally. No cancellation
             // for this completed attempt should be sent to the shared gateway.
             assertTrue(backend.cancelListing(files.requestId, files.cancelFilePath).accepted)
             assertTrue(root.resolve("cancel.json").delete())
-            expectCancellation { backend.progress(files.requestId) }
-            expectCancellation { backend.cancel(files.requestId, files.cancelFilePath) }
+            assertEquals(null, actual.cancelledRequestId)
+            expectCancellation("execute stopped") {
+                backend.submit(BridgeRequestEnvelope(requestId = files.requestId,
+                    operation = "filesystem.list"), files)
+            }
+            assertFalse(root.resolve("result.json").exists())
+            expectCancellation("progress stopped") { backend.progress(files.requestId) }
+            expectCancellation("cancel stopped") { backend.cancel(files.requestId, files.cancelFilePath) }
             assertFalse(root.resolve("cancel.json").exists())
             val readinessBackend = EmbeddedBkxBackend(object : EmbeddedRuntimeGateway by actual {
                 override suspend fun readinessJson(): String = throw CancellationException("readiness stopped")
             }, StandardTestDispatcher(testScheduler))
-            expectCancellation { readinessBackend.checkReadiness() }
-            expectCancellation {
+            expectCancellation("readiness stopped") { readinessBackend.checkReadiness() }
+            expectCancellation("readiness stopped") {
                 readinessBackend.submit(BridgeRequestEnvelope(requestId = files.requestId,
                     operation = "filesystem.list"), files)
             }

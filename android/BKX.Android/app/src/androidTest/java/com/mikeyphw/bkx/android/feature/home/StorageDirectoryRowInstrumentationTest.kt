@@ -49,6 +49,38 @@ class StorageDirectoryRowInstrumentationTest {
         composeRule.onNodeWithTag("storage-entry:${folder.path}").assertIsNotEnabled()
     }
 
+    @Test fun gridFolderCheckboxIsIndependentOfNavigationAndFileToggle() {
+        val opened = mutableListOf<String>()
+        val chosen = mutableListOf<String>()
+        val toggled = mutableListOf<String>()
+        val selected = mutableStateOf(emptySet<String>())
+        composeRule.setContent { MaterialTheme { Column(Modifier.width(220.dp)) {
+            for (entry in listOf(folder, file)) StorageDirectoryEntryRow(entry, state(), { opened.add(it) }, { chosen.add(it) },
+                batchMode = true, batchEligible = true, checked = entry.path in selected.value,
+                onToggle = { toggled.add(entry.path); selected.value = selected.value + entry.path }, layout = StorageLayout.Grid)
+        } } }
+        composeRule.onNodeWithTag("storage-folder-check:${folder.path}", useUnmergedTree = true).performClick()
+        composeRule.runOnIdle { assertEquals(listOf(folder.path), toggled); check(opened.isEmpty()) }
+        composeRule.onNodeWithTag("storage-entry:${folder.path}").performClick()
+        composeRule.onNodeWithTag("storage-entry:${file.path}").performClick()
+        composeRule.runOnIdle {
+            assertEquals(listOf(folder.path), opened)
+            assertEquals(listOf(folder.path, file.path), toggled)
+            check(chosen.isEmpty())
+        }
+    }
+
+    @Test fun largeGridStillRejectsUnavailableEntries() {
+        val model = mutableStateOf(state())
+        val events = mutableListOf<String>()
+        composeRule.setContent { MaterialTheme { Column(Modifier.width(220.dp)) {
+            StorageDirectoryEntryRow(link, model.value, { events.add(it) }, { events.add(it) },
+                layout = StorageLayout.LargeGrid, showMetadata = false)
+        } } }
+        composeRule.onNodeWithTag("storage-entry:${link.path}").assertIsNotEnabled()
+        composeRule.runOnIdle { check(events.isEmpty()) }
+    }
+
     @Test fun sharedPickerEmitsExistingExactEvents() {
         val events = mutableListOf<BkxHomeEvent>()
         composeRule.setContent { MaterialTheme { FilesystemBrowserDialog(state(), { events.add(it) }) } }

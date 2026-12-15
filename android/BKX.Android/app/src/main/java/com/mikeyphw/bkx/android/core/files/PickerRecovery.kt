@@ -4,15 +4,20 @@ import java.security.MessageDigest
 
 /** Presentation only. Unknown enum values and corrupt preference records fall back safely. */
 data class PickerDisplayPreferences(val sort: String = "Listing", val descending: Boolean = false,
-    val foldersFirst: Boolean = false, val filter: String = "All") {
-    fun encode(): String = "1|$sort|$descending|$foldersFirst|$filter"
+    val foldersFirst: Boolean = false, val filter: String = "All", val layout: String = "List",
+    val thumbnails: Boolean = false, val metadata: Boolean = true) {
+    fun encode(): String = "2|$sort|$descending|$foldersFirst|$filter|$layout|$thumbnails|$metadata"
     companion object {
         fun decode(raw: String?): PickerDisplayPreferences {
             val parts = raw?.takeIf { it.length <= 128 }?.split('|') ?: return PickerDisplayPreferences()
-            if (parts.size != 5 || parts[0] != "1" || parts[1] !in setOf("Listing", "Name", "Modified", "Size", "Type") ||
+            val legacy = parts.size == 5 && parts[0] == "1"
+            val current = parts.size == 8 && parts[0] == "2"
+            if ((!legacy && !current) || parts[1] !in setOf("Listing", "Name", "Modified", "Size", "Type") ||
                 parts[2] !in setOf("true", "false") || parts[3] !in setOf("true", "false") ||
                 parts[4] !in setOf("All", "Folders", "Files", "Other")) return PickerDisplayPreferences()
-            return PickerDisplayPreferences(parts[1], parts[2] == "true", parts[3] == "true", parts[4])
+            if (legacy) return PickerDisplayPreferences(parts[1], parts[2] == "true", parts[3] == "true", parts[4])
+            if (parts[5] !in setOf("List", "Grid", "LargeGrid") || parts[6] !in setOf("true", "false") || parts[7] !in setOf("true", "false")) return PickerDisplayPreferences()
+            return PickerDisplayPreferences(parts[1], parts[2] == "true", parts[3] == "true", parts[4], parts[5], parts[6] == "true", parts[7] == "true")
         }
     }
 }

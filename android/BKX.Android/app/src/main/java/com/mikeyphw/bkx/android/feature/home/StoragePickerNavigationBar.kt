@@ -123,7 +123,7 @@ private fun StorageNavigationMenu(
                 onClick = { menuOpen = false; onOpenFavorites() }, modifier = Modifier.testTag("storage-browser-favorites"))
             if (onOpenRecent != null) DropdownMenuItem(text = { Text("Recent locations") },
                 onClick = { menuOpen = false; onOpenRecent() }, modifier = Modifier.testTag("storage-browser-recent"))
-            if (onOpenViewOptions != null) DropdownMenuItem(text = { Text("Search and sort") },
+            if (onOpenViewOptions != null) DropdownMenuItem(text = { Text("View options") },
                 enabled = currentPath.isNotBlank(), onClick = { menuOpen = false; onOpenViewOptions() }, modifier = Modifier.testTag("storage-view-options"))
             DropdownMenuItem(
                 text = { Text(if (showHidden) "Hide dotfiles" else "Show dotfiles") },

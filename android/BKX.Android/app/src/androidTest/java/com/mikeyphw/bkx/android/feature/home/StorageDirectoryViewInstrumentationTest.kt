@@ -5,6 +5,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.hasTestTag
 import com.mikeyphw.bkx.android.app.BkxHomeEvent
@@ -29,6 +30,24 @@ class StorageDirectoryViewInstrumentationTest {
         composeRule.onNodeWithTag("storage-view-apply").performClick()
         composeRule.runOnIdle { check(applied?.query == "ZIP" && applied?.sort == StorageSort.Name) }
     }
+    @Test fun presentationOptionsApplyWithoutChangingListingOptions() {
+        val options = StorageViewOptions(query = "needle", sort = StorageSort.Name)
+        var applied: StorageViewOptions? = null
+        composeRule.setContent { MaterialTheme { StorageDirectoryViewDialog(options, {}, { applied = it }) } }
+        // The preference controls may be below the fold on compact devices.
+        composeRule.onNodeWithTag("storage-layout-choice").performScrollTo().performClick()
+        composeRule.onNodeWithText("Large grid").performClick()
+        composeRule.onNodeWithTag("storage-thumbnails-toggle").performScrollTo().performClick()
+        composeRule.onNodeWithTag("storage-metadata-toggle").performScrollTo().performClick()
+        composeRule.runOnIdle { check(applied == null) }
+        composeRule.onNodeWithTag("storage-view-apply").performClick()
+        composeRule.runOnIdle {
+            val result = requireNotNull(applied)
+            check(result.layout == StorageLayout.LargeGrid && result.thumbnails && !result.metadata)
+            check(result.listingOptions() == options)
+        }
+    }
+
     @Test fun fullDirectorySearchPausesAndResumesBetweenPages() {
         val root = "/storage/emulated/0"
         fun row(name: String) = FilesystemBrowserEntry("$root/$name", name, FilesystemEntryKind.File)

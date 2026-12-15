@@ -12,15 +12,21 @@ internal enum class StorageSort(val label: String) {
 internal enum class StorageKindFilter(val label: String) {
     All("All entries"), Folders("Folders"), Files("Files"), Other("Other entries")
 }
+internal enum class StorageLayout(val label: String) { List("List"), Grid("Grid"), LargeGrid("Large grid") }
 internal data class StorageViewOptions(
     val query: String = "",
     val sort: StorageSort = StorageSort.Listing,
     val descending: Boolean = false,
     val foldersFirst: Boolean = false,
     val filter: StorageKindFilter = StorageKindFilter.All,
+    val layout: StorageLayout = StorageLayout.List,
+    val thumbnails: Boolean = false,
+    val metadata: Boolean = true,
 ) {
     val filtered: Boolean get() = query.isNotBlank() || filter != StorageKindFilter.All
-    val customized: Boolean get() = this != StorageViewOptions()
+    val customized: Boolean get() = listingOptions() != StorageViewOptions()
+    /** Presentation changes never restart a directory scan or reorder results. */
+    fun listingOptions(): StorageViewOptions = copy(layout = StorageLayout.List, thumbnails = false, metadata = true)
     val requiresCompleteListing: Boolean get() = filtered || sort != StorageSort.Listing || foldersFirst
 }
 internal data class StorageDirectoryView(val entries: List<FilesystemBrowserEntry>, val loadedCount: Int, val more: Boolean) {

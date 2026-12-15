@@ -12,7 +12,7 @@ class PickerPreferenceStoreInstrumentationTest {
         try {
             val first = SharedPreferencesPickerStore(context, name)
             val second = SharedPreferencesPickerStore(context, name)
-            val display = PickerDisplayPreferences("Size", true, true, "Files")
+            val display = PickerDisplayPreferences("Size", true, true, "Files", "LargeGrid", true, false)
             first.setShowHidden(false)
             first.setDisplay("BackupSource", display)
             check(!second.showHidden())

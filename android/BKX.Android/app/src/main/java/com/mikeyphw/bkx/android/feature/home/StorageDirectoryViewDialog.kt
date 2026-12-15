@@ -37,7 +37,7 @@ internal fun StorageDirectoryViewDialog(
     var draft by remember(options) { mutableStateOf(options) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Search and sort") },
+        title = { Text("View options") },
         text = {
             Column(Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Searches and sorts this folder across all pages. Sort and kind choices are remembered for this picker; search text is folder-local. Loading may take time for large or remote folders; you can pause and resume.", style = MaterialTheme.typography.bodySmall)
@@ -57,7 +57,20 @@ internal fun StorageDirectoryViewDialog(
                     Text("Folders first")
                 }
                 StorageViewChoice("Show", draft.filter, StorageKindFilter.values().toList(), { it.label }, "storage-kind-filter") { draft = draft.copy(filter = it) }
-                TextButton(onClick = { draft = StorageViewOptions() }, modifier = Modifier.testTag("storage-view-reset")) { Text("Reset search and sorting") }
+                StorageViewChoice("Layout", draft.layout, StorageLayout.entries, { it.label }, "storage-layout-choice") { draft = draft.copy(layout = it) }
+                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("storage-thumbnails-toggle")
+                    .toggleable(value = draft.thumbnails, role = Role.Checkbox, onValueChange = { draft = draft.copy(thumbnails = it) }),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = draft.thumbnails, onCheckedChange = null)
+                    Text("Image thumbnails (local shared storage only)")
+                }
+                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("storage-metadata-toggle")
+                    .toggleable(value = draft.metadata, role = Role.Checkbox, onValueChange = { draft = draft.copy(metadata = it) }),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = draft.metadata, onCheckedChange = null)
+                    Text("Show file details")
+                }
+                TextButton(onClick = { draft = StorageViewOptions() }, modifier = Modifier.testTag("storage-view-reset")) { Text("Reset view options") }
             }
         },
         confirmButton = { TextButton(onClick = { onApply(draft) }, modifier = Modifier.testTag("storage-view-apply")) { Text("Apply") } },

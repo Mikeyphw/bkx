@@ -14,6 +14,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -32,13 +33,15 @@ import com.mikeyphw.bkx.android.core.files.FilesystemBrowserUiState
 import com.mikeyphw.bkx.android.core.files.LocationStatus
 import com.mikeyphw.bkx.android.core.files.StorageLibraryPolicy
 import com.mikeyphw.bkx.android.core.files.StorageLocationRef
+import com.mikeyphw.bkx.android.core.files.StorageReferenceRecovery
 import java.text.DateFormat
 import java.util.Date
 
 /** Reuse existing resolution and request-bound callbacks. Management never implies access. */
 @Composable
 internal fun StorageSavedLocationRow(ref: StorageLocationRef, state: FilesystemBrowserUiState, providerAvailable: Boolean,
-    current: Boolean, visitedAt: Long? = null, onOpen: () -> Unit, onRemove: () -> Unit, onRepair: (() -> Unit)? = null) {
+    current: Boolean, visitedAt: Long? = null, onOpen: () -> Unit, onRemove: () -> Unit, onRepair: (() -> Unit)? = null,
+    onCheckAgain: (() -> Unit)? = null, onReauthorize: (() -> Unit)? = null) {
     val target = state.target ?: return
     val resolved = StorageLibraryPolicy.resolve(ref, target, state.storageLibraryCatalog, state.boundary,
         state.catalogRefreshing || state.volumeVerificationPending)
@@ -53,6 +56,11 @@ internal fun StorageSavedLocationRow(ref: StorageLocationRef, state: FilesystemB
             Text(ref.displayName, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (current) Text("Current folder", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
             Text(resolved.status.description, style = MaterialTheme.typography.bodySmall)
+            StorageReferenceRecovery.guidance(resolved.status)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+            if (resolved.status == LocationStatus.ReadyToCheck && resolved.provider == null && resolved.path == state.currentPath &&
+                state.error != null && !state.loading) {
+                Text("The last folder check failed. Open again to retry, or choose a replacement.", style = MaterialTheme.typography.bodySmall)
+            }
             access?.let { Text(it.summary, style = MaterialTheme.typography.labelMedium); if (it.status.caution) Text(it.detail, style = MaterialTheme.typography.bodySmall) }
             visitedAt?.let { at ->
                 Text("Last opened: ${remember(at) { DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(at)) }}",
@@ -64,7 +72,18 @@ internal fun StorageSavedLocationRow(ref: StorageLocationRef, state: FilesystemB
                 .semantics { contentDescription = "Manage ${ref.displayName}" }) { Text("⋮", style = MaterialTheme.typography.titleLarge) }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                 DropdownMenuItem(text = { Text(if (onRepair == null) "Forget" else "Unpin") }, onClick = { menu = false; onRemove() })
-                if (onRepair != null) DropdownMenuItem(text = { Text("Replace favorite") }, onClick = { menu = false; onRepair() })
+                if (onRepair != null) DropdownMenuItem(text = { Text("Replace favorite") }, enabled = providerAvailable && !state.catalogRefreshing,
+                    onClick = { menu = false; onRepair() })
+            }
+        }
+    }
+    if (resolved.status != LocationStatus.ReadyToCheck && resolved.status != LocationStatus.RefreshRequired) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (onCheckAgain != null) TextButton(onClick = onCheckAgain, enabled = providerAvailable,
+                modifier = Modifier.testTag("storage-saved-recheck")) { Text("Check again") }
+            if (onReauthorize != null && StorageReferenceRecovery.canReauthorize(ref, target, resolved.status)) {
+                TextButton(onClick = onReauthorize, enabled = providerAvailable,
+                    modifier = Modifier.testTag("storage-saved-reauthorize")) { Text("Reauthorize") }
             }
         }
     }

@@ -4,6 +4,7 @@ import com.mikeyphw.bkx.android.core.files.StorageCatalogEntry
 import com.mikeyphw.bkx.android.core.files.StorageLibrary
 import com.mikeyphw.bkx.android.core.files.StorageLibraryStore
 import com.mikeyphw.bkx.android.core.files.StorageLibraryPolicy
+import com.mikeyphw.bkx.android.core.files.StorageReferenceRecovery
 import com.mikeyphw.bkx.android.core.files.StorageLocationRef
 import com.mikeyphw.bkx.android.core.files.LocationStatus
 import kotlinx.coroutines.sync.Mutex
@@ -370,6 +371,8 @@ sealed interface BkxHomeEvent {
     data class FilesystemPickerError(val requestId: String, val message: String) : BkxHomeEvent
     data class ConsumeEditorStorageSelection(val ownerKey: String) : BkxHomeEvent
     data class RefreshStorageVolumes(val requestId: String) : BkxHomeEvent
+    data class RefreshStorageReferences(val requestId: String) : BkxHomeEvent
+    data class StorageReferenceRecoveryError(val requestId: String) : BkxHomeEvent
     data object LoadMoreFilesystemEntries : BkxHomeEvent
     data class LoadFilesystemPage(val page: FilesystemPageRequest) : BkxHomeEvent
     data class NavigateFilesystem(val path: String) : BkxHomeEvent
@@ -380,6 +383,8 @@ sealed interface BkxHomeEvent {
     data object CloseFilesystemBrowser : BkxHomeEvent
     data class OpenStorageLocation(val requestId: String, val ref: StorageLocationRef) : BkxHomeEvent
     data class PinStorageLocation(val requestId: String, val providerUri: String? = null, val replace: StorageLocationRef? = null, val expectedRef: StorageLocationRef? = null) : BkxHomeEvent
+    data class ReauthorizeStorageLocation(val requestId: String, val ref: StorageLocationRef, val kind: PickerProviderKind,
+        val uris: List<String>, val flags: Int) : BkxHomeEvent
     data class RemoveStorageFavorite(val requestId: String, val ref: StorageLocationRef) : BkxHomeEvent
     data class ForgetStorageVisit(val requestId: String, val ref: StorageLocationRef) : BkxHomeEvent
     data class ClearStorageVisits(val requestId: String) : BkxHomeEvent
@@ -485,6 +490,7 @@ class BkxAppViewModel(
         super.onCleared()
     }
     private val storageLibraryMutex = Mutex()
+    private val storageLibraryEditSequence = AtomicLong(0L)
     private val messageSequence = AtomicLong(0L)
     private val routeSequence = AtomicLong(0L)
     private val activeResponseBindings = mutableMapOf<String, BkxResponseBinding>()
@@ -692,6 +698,13 @@ class BkxAppViewModel(
                 if (current.editorStorageSelection?.ownerKey == event.ownerKey) current.copy(editorStorageSelection = null) else current
             }
             is BkxHomeEvent.RefreshStorageVolumes -> if (_state.value.filesystemBrowser.requestId == event.requestId) refreshStorageCatalog(mediaChanged = true)
+            is BkxHomeEvent.StorageReferenceRecoveryError -> if (storageRequestActive(event.requestId)) {
+                _state.update { it.copy(storageLibraryError = "Could not complete permission recovery. Choose the exact saved location using the Android picker.") }
+            }
+            is BkxHomeEvent.RefreshStorageReferences -> if (storageRequestActive(event.requestId)) {
+                if (!_state.value.storageLibraryReady) readStorageLibrary()
+                refreshStorageCatalog()
+            }
             BkxHomeEvent.LoadMoreFilesystemEntries -> {
                 val browser = _state.value.filesystemBrowser
                 browser.nextPageRequest()?.let { loadFilesystem(it.path, it.offset) }
@@ -720,9 +733,19 @@ class BkxAppViewModel(
             is BkxHomeEvent.SelectFilesystemPath -> selectFilesystemPath(event.path, event.isDirectory)
             is BkxHomeEvent.OpenStorageLocation -> openStorageLocation(event.requestId, event.ref)
             is BkxHomeEvent.PinStorageLocation -> pinStorageLocation(event.requestId, event.providerUri, event.replace, event.expectedRef)
-            is BkxHomeEvent.RemoveStorageFavorite -> if (storageRequestActive(event.requestId)) changeStorageLibrary { it.unpin(event.ref) }
-            is BkxHomeEvent.ForgetStorageVisit -> if (storageRequestActive(event.requestId)) changeStorageLibrary { it.forget(event.ref) }
-            is BkxHomeEvent.ClearStorageVisits -> if (storageRequestActive(event.requestId)) changeStorageLibrary { it.clearRecent() }
+            is BkxHomeEvent.ReauthorizeStorageLocation -> reauthorizeStorageLocation(event)
+            is BkxHomeEvent.RemoveStorageFavorite -> if (storageRequestActive(event.requestId)) {
+                storageLibraryEditSequence.incrementAndGet()
+                changeStorageLibrary { it.unpin(event.ref) }
+            }
+            is BkxHomeEvent.ForgetStorageVisit -> if (storageRequestActive(event.requestId)) {
+                storageLibraryEditSequence.incrementAndGet()
+                changeStorageLibrary { it.forget(event.ref) }
+            }
+            is BkxHomeEvent.ClearStorageVisits -> if (storageRequestActive(event.requestId)) {
+                storageLibraryEditSequence.incrementAndGet()
+                changeStorageLibrary { it.clearRecent() }
+            }
             BkxHomeEvent.CloseFilesystemBrowser -> {
                 pickerPreferenceStore?.clearInterrupted(_state.value.filesystemBrowser.requestId)
                 filesystemPickerSequence.incrementAndGet()
@@ -1527,7 +1550,7 @@ class BkxAppViewModel(
                     _state.update { it.copy(storageLibrary = value, storageLibraryReady = true, storageLibraryError = null) }
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Exception) {
-                    _state.update { it.copy(storageLibraryError = "Could not read or update the private storage library. No access permission was changed.") }
+                    _state.update { it.copy(storageLibraryReady = false, storageLibraryError = "Could not read or update the private storage library. No access permission was changed.") }
                 }
             }
         }
@@ -1548,7 +1571,9 @@ class BkxAppViewModel(
         if (!storageRequestActive(requestId)) return
         val current = _state.value
         val browser = current.filesystemBrowser
-        if (!current.storageLibraryReady || (replace != null && replace !in current.storageLibrary.favorites) || browser.catalogRefreshing || browser.volumeVerificationPending) return
+        val target = browser.target ?: return
+        if (!current.storageLibraryReady || current.providerImportInProgress || browser.basketVerificationPending ||
+            (replace != null && (replace !in current.storageLibrary.favorites || expectedRef == null)) || browser.catalogRefreshing || browser.volumeVerificationPending) return
         val ref = if (providerUri == null) {
             if (!browser.listingCurrent) return
             StorageLibraryPolicy.folder(browser.currentPath, browser.storageLibraryCatalog)
@@ -1559,14 +1584,46 @@ class BkxAppViewModel(
                 is StorageEndpoint.SafDocument -> PickerProviderKind.Document
                 else -> return
             }
-            StorageLibraryPolicy.provider(providerUri, kind, providerStagingPort?.hasPersistedReadGrant(providerUri) == true)
+            StorageLibraryPolicy.provider(providerUri, kind, providerStagingPort?.hasPersistedBookmarkGrant(providerUri, target.destination) == true)
         }
         if (ref == null) {
             _state.update { it.copy(storageLibraryError = "This location has no safe durable identity or persistent grant. Choose another location.") }
             return
         }
         if (expectedRef != null && ref != expectedRef) return
-        changeStorageLibrary { it.pin(ref, replace) }
+        if (StorageLibraryPolicy.resolve(ref, target, browser.storageLibraryCatalog, browser.boundary, false).status != LocationStatus.ReadyToCheck) {
+            _state.update { it.copy(storageLibraryError = "The replacement is not currently available for this picker. Check access again.") }
+            return
+        }
+        if (replace == ref) return
+        storageLibraryEditSequence.incrementAndGet()
+        changeStorageLibrary { if (replace == null) it.pin(ref) else StorageReferenceRecovery.replace(it, replace, ref) }
+    }
+
+    private fun reauthorizeStorageLocation(event: BkxHomeEvent.ReauthorizeStorageLocation) {
+        if (!storageRequestActive(event.requestId)) return
+        val current = _state.value
+        val browser = current.filesystemBrowser
+        val target = browser.target ?: return
+        if (!current.storageLibraryReady || current.providerImportInProgress || browser.catalogRefreshing ||
+            browser.volumeVerificationPending || browser.basketVerificationPending) return
+        try {
+            StorageReferenceRecovery.requireReauthorization(current.storageLibrary, event.ref, target, event.uris, event.kind,
+                event.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0,
+                event.flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION != 0,
+                event.flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION != 0)
+            val port = requireNotNull(providerStagingPort) { "Android permission recovery is unavailable." }
+            val kind = if (event.kind == PickerProviderKind.Tree) UserSelectionKind.Tree else UserSelectionKind.Document
+            check(port.reauthorizeBookmark(ProviderReadSelection(event.ref.identity, kind, persistable = true), target.destination)) {
+                "Android did not retain the required permission."
+            }
+        } catch (_: Exception) {
+            _state.update { it.copy(storageLibraryError = "Could not reauthorize the saved location. Choose the exact saved URI with persistent access, or replace the favorite.") }
+            return
+        }
+        _state.update { it.copy(storageLibraryError = null) }
+        // Only refresh observations. Never complete a picker selection, stage content, or open a job.
+        refreshStorageCatalog()
     }
 
     /** Reopen through the same picker routes. Never apply a stale cached grant, path or volume UUID. */
@@ -1576,8 +1633,9 @@ class BkxAppViewModel(
         val browser = current.filesystemBrowser
         val target = browser.target ?: return
         if (current.providerImportInProgress || !current.storageLibraryReady || browser.catalogRefreshing || browser.volumeVerificationPending ||
-            (ref !in current.storageLibrary.favorites && current.storageLibrary.recent.none { it.ref == ref })) return
+            browser.basketVerificationPending || !StorageReferenceRecovery.contains(current.storageLibrary, ref)) return
         val catalogGeneration = storageCatalogSequence.incrementAndGet()
+        val libraryGeneration = storageLibraryEditSequence.get()
         val listingGeneration = invalidateFilesystemListing()
         val readiness = current.readiness
         _state.update { it.copy(filesystemBrowser = it.filesystemBrowser.copy(catalogRefreshing = true, loading = false, listedPath = null, entries = emptyList(), nextOffset = null)) }
@@ -1587,7 +1645,9 @@ class BkxAppViewModel(
             catch (_: Exception) { emptyList() }
             if (catalogGeneration != storageCatalogSequence.get() || !storageRequestActive(requestId)) return@launch
             val active = _state.value
-            if (active.readiness != readiness || listingGeneration != filesystemListingSequence.get()) {
+            if (active.readiness != readiness || listingGeneration != filesystemListingSequence.get() ||
+                libraryGeneration != storageLibraryEditSequence.get() || !active.storageLibraryReady || active.providerImportInProgress ||
+                !StorageReferenceRecovery.contains(active.storageLibrary, ref)) {
                 _state.update { it.copy(filesystemBrowser = it.filesystemBrowser.copy(catalogRefreshing = false)) }
                 return@launch
             }

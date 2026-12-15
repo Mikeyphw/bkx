@@ -59,6 +59,13 @@ interface ProviderStagingPort {
     /** Reuse only an actual persisted read grant; acquire only on a fresh explicit picker result. */
     fun prepareReadSelection(selection: ProviderReadSelection): PersistedUriGrantRecord? = null
     fun hasPersistedReadGrant(uri: String): Boolean = false
+    /** Bookmark repair never stages data, creates output leases or releases other grants. */
+    fun hasPersistedBookmarkGrant(uri: String, write: Boolean): Boolean = !write && hasPersistedReadGrant(uri)
+    fun reauthorizeBookmark(selection: ProviderReadSelection, write: Boolean): Boolean {
+        if (write || !selection.persistable) return false
+        prepareReadSelection(selection)
+        return hasPersistedBookmarkGrant(selection.uri, false)
+    }
     fun validateStagedSource(leaseId: String, path: String, expiresAt: Long): Boolean = false
     suspend fun inspectStreamingDocument(uri: String, maxBytes: Long = MAX_PROVIDER_STAGED_BYTES): ProviderStreamSelection? = null
     fun lookupStreamingDocument(id: String): ProviderStreamSelection? = null

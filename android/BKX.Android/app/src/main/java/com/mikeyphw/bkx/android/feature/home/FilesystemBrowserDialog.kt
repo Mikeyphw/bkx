@@ -64,6 +64,8 @@ import com.mikeyphw.bkx.android.core.files.StoragePickerPolicy
 import com.mikeyphw.bkx.android.core.files.StorageLibrary
 import com.mikeyphw.bkx.android.core.files.StorageLibraryPolicy
 import com.mikeyphw.bkx.android.core.files.StorageLocationRef
+import com.mikeyphw.bkx.android.core.files.StorageLocationKind
+import com.mikeyphw.bkx.android.core.files.StorageReferenceRecovery
 import com.mikeyphw.bkx.android.core.files.RemovableVolumePolicy
 import com.mikeyphw.bkx.android.core.files.StorageCapability
 import android.content.ClipData
@@ -92,6 +94,9 @@ fun FilesystemBrowserDialog(
     var pendingTree by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingDocument by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingDocumentTransient by rememberSaveable { mutableStateOf(false) }
+    var grantRequest by rememberSaveable { mutableStateOf<String?>(null) }
+    var grantIdentity by rememberSaveable { mutableStateOf<String?>(null) }
+    var grantKind by rememberSaveable { mutableStateOf<String?>(null) }
     // StartActivityForResult preserves the actual returned grant flags and ClipData.
     fun complete(id: String?, kind: PickerProviderKind, data: Intent?, transient: Boolean = false) {
         if (id == null) return
@@ -134,6 +139,21 @@ fun FilesystemBrowserDialog(
         pendingDocumentTransient = false
         if (result.resultCode == Activity.RESULT_OK) complete(id, PickerProviderKind.Document, result.data, transient)
     }
+    // Dedicated result channel: a repair must never reach the normal import/staging callback.
+    val grantLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val id = grantRequest
+        val ref = runCatching { StorageLocationRef(StorageLocationKind.valueOf(requireNotNull(grantKind)), requireNotNull(grantIdentity)) }.getOrNull()
+        grantRequest = null; grantIdentity = null; grantKind = null
+        if (id != null && ref != null && result.resultCode == Activity.RESULT_OK) {
+            val data = result.data
+            val kind = StorageReferenceRecovery.providerKind(ref)
+            val clip = data?.clipData
+            if (data != null && kind != null && (clip == null || (clip.itemCount == 1 && clip.getItemAt(0).uri != null))) {
+                val uris = listOfNotNull(data.data?.toString(), clip?.getItemAt(0)?.uri?.toString()).distinct()
+                onEvent(BkxHomeEvent.ReauthorizeStorageLocation(id, ref, kind, uris, data.flags))
+            } else onEvent(BkxHomeEvent.StorageReferenceRecoveryError(id))
+        }
+    }
     if (!state.open) return
     val target = state.target ?: return
     val latestEvent by rememberUpdatedState(onEvent)
@@ -168,15 +188,30 @@ fun FilesystemBrowserDialog(
     val locationPage = StorageLocationPage.entries.firstOrNull { it.name == locationPageName } ?: StorageLocationPage.Main
     fun openLocationPage(page: StorageLocationPage) { locationPageName = page.name }
     var repairRef by remember(state.requestId) { mutableStateOf<StorageLocationRef?>(null) }
+    var replacementCandidate by remember(state.requestId) { mutableStateOf<StorageLocationRef?>(null) }
     var diagnosticCopyResult by remember(state.requestId) { mutableStateOf<String?>(null) }
     val pendingRepair = repairRef?.takeIf { it in storageLibrary.favorites }
     val currentRef = StorageSavedUiPolicy.currentRef(state)
     val favorite = StorageSavedUiPolicy.favorite(state, storageLibrary, storageLibraryReady, pendingRepair != null)
     var confirmClearRecent by remember(state.requestId) { mutableStateOf(false) }
     fun pin(providerUri: String? = null) {
-        if (providerUri == null && currentRef == null) return
-        onEvent(BkxHomeEvent.PinStorageLocation(state.requestId, providerUri, pendingRepair, if (providerUri == null) currentRef else null))
-        repairRef = null
+        val candidate = if (providerUri == null) currentRef else {
+            val choice = state.choices.singleOrNull { it.enabled && it.path == providerUri } ?: return
+            val kind = when (choice.endpoint) {
+                is com.mikeyphw.bkx.android.core.files.StorageEndpoint.SafTree -> PickerProviderKind.Tree
+                is com.mikeyphw.bkx.android.core.files.StorageEndpoint.SafDocument -> PickerProviderKind.Document
+                else -> return
+            }
+            // The ViewModel checks the actual OS-owned permission again at confirmation.
+            StorageLibraryPolicy.provider(providerUri, kind, persistedRead = true)
+        } ?: return
+        if (pendingRepair != null) {
+            if (candidate != pendingRepair) replacementCandidate = candidate
+        } else onEvent(BkxHomeEvent.PinStorageLocation(state.requestId, providerUri, expectedRef = candidate))
+    }
+    fun cancelReplacement() { repairRef = null; replacementCandidate = null }
+    LaunchedEffect(storageLibrary.favorites, repairRef) {
+        if (repairRef != null && repairRef !in storageLibrary.favorites) cancelReplacement()
     }
     val draftKey = remember(backupDraft) { backupDraft?.let { PickerRecoveryCodec.draftKey(it.fingerprint()) } }
     // No provider URI, outstanding activity result, listing token or verification status is persisted.
@@ -193,8 +228,26 @@ fun FilesystemBrowserDialog(
         pickerPreferences?.clearInterrupted(state.requestId)
         batchMode = false; batchEntries = emptyList(); showBasket = false; bulkSelectionError = null; recoveryError = null
     }
-    val providerIdle = !providerBusy && pendingTree == null && pendingDocument == null
+    val providerIdle = !providerBusy && pendingTree == null && pendingDocument == null && grantRequest == null
     val providerAvailable = providerIdle && !batchMode && !state.basketVerificationPending
+    fun reauthorize(ref: StorageLocationRef) {
+        if (!providerAvailable || !storageLibraryReady || state.catalogRefreshing || state.volumeVerificationPending ||
+            !StorageReferenceRecovery.contains(storageLibrary, ref)) return
+        val status = StorageLibraryPolicy.resolve(ref, target, state.storageLibraryCatalog, state.boundary, false).status
+        if (!StorageReferenceRecovery.canReauthorize(ref, target, status)) return
+        val kind = StorageReferenceRecovery.providerKind(ref) ?: return
+        try {
+            val intent = when (kind) {
+                PickerProviderKind.Tree -> SafIntentFactory.openTree(write = target.destination)
+                PickerProviderKind.Document -> SafIntentFactory.openDocument(multiple = false)
+            }
+            grantRequest = state.requestId; grantIdentity = ref.identity; grantKind = ref.kind.name
+            grantLauncher.launch(intent)
+        } catch (_: Exception) {
+            grantRequest = null; grantIdentity = null; grantKind = null
+            onEvent(BkxHomeEvent.StorageReferenceRecoveryError(state.requestId))
+        }
+    }
     val navigation = StoragePickerNavigationPolicy.resolve(state)
     fun openManualPath() {
         manualPath = state.currentPath
@@ -206,7 +259,7 @@ fun FilesystemBrowserDialog(
         onEvent(BkxHomeEvent.NavigateFilesystem(path))
     }
     fun launchProvider(kind: PickerProviderKind, external: ExternalPickerHandler? = null) {
-        if (!providerAvailable || kind !in StoragePickerPolicy.providerKinds(target)) return
+        if (!providerAvailable || pendingRepair != null || kind !in StoragePickerPolicy.providerKinds(target)) return
         val id = state.requestId
         try {
             val intent = if (external != null) {
@@ -269,7 +322,7 @@ fun FilesystemBrowserDialog(
         }
     val listingStatus = remember(state, directoryView, viewOptions) { StorageListingStatusPolicy.resolve(state, directoryView, viewOptions) }
     val resultsAvailable = listingStatus.showEntries && !scanning && !projecting
-    val canBatch = resultsAvailable && backupDraft != null && providerIdle && NativeBackupBatchPolicy.available(state) &&
+    val canBatch = pendingRepair == null && resultsAvailable && backupDraft != null && providerIdle && NativeBackupBatchPolicy.available(state) &&
         NativeBackupBatchPolicy.remaining(backupDraft) > 0
     val batchActive = batchMode && backupDraft != null && target == com.mikeyphw.bkx.android.core.files.FilesystemSelectionTarget.BackupSource
     val eligibleBatchEntries = remember(state, directoryView, canBatch, backupDraft) {
@@ -323,7 +376,7 @@ fun FilesystemBrowserDialog(
     fun resumeSelection() {
         val offer = recoveryOffer ?: return
         val draft = backupDraft ?: return
-        if (!providerIdle || batchMode || state.basketVerificationPending) return
+        if (!providerIdle || batchMode || pendingRepair != null || state.basketVerificationPending) return
         // Recheck at click time, including expiry, current draft and mount observations.
         val entries = runCatching { NativeBackupBatchPolicy.recoveryEntries(state, draft, offer, System.currentTimeMillis()) }.getOrElse {
             recoveryError = "This interrupted selection is no longer available. Discard it or reopen the picker."
@@ -347,8 +400,8 @@ fun FilesystemBrowserDialog(
     }
     // Activity recreation keeps the same live request. Reclaim its own basket without replaying
     // any operation; a new request (including process death) always requires the Resume action.
-    LaunchedEffect(state.requestId, recoveryOffer, offeredEntries, providerIdle) {
-        if (recoveryOffer?.owner == state.requestId && offeredEntries != null && providerIdle && !batchMode) resumeSelection()
+    LaunchedEffect(state.requestId, recoveryOffer, offeredEntries, providerIdle, pendingRepair) {
+        if (recoveryOffer?.owner == state.requestId && offeredEntries != null && providerIdle && !batchMode && pendingRepair == null) resumeSelection()
     }
     // Remember the last successfully listed native folder, never a failed or pending route.
     LaunchedEffect(state.requestId, state.currentPath, state.listingRevision, batchActive, batchEntries, state.basketVerificationPending) {
@@ -362,7 +415,7 @@ fun FilesystemBrowserDialog(
             Text(if (offeredEntries != null) "An interrupted selection can be recovered for review. Sources must be verified again."
                 else "An interrupted selection is unavailable for this draft or storage route.", style = MaterialTheme.typography.bodySmall)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                TextButton(onClick = ::resumeSelection, enabled = offeredEntries != null && providerIdle,
+                TextButton(onClick = ::resumeSelection, enabled = offeredEntries != null && providerIdle && pendingRepair == null,
                     modifier = Modifier.weight(1f).testTag("storage-resume-selection")) { Text("Resume selection") }
                 TextButton(onClick = ::discardRecovery, modifier = Modifier.weight(1f).testTag("storage-discard-selection")) { Text("Discard") }
             }
@@ -421,8 +474,9 @@ fun FilesystemBrowserDialog(
                         storageLibraryError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                         state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                         if (pendingRepair != null) {
-                            Text("Replace the selected favorite by opening a new folder or choosing a currently granted provider below. This will not run a job.")
-                            TextButton(onClick = { repairRef = null }) { Text("Cancel replacement") }
+                            Text("Replacing: ${pendingRepair.displayName}")
+                            Text("Browse to a new folder or choose a currently granted provider. Review the replacement before saving. No job will run.")
+                            TextButton(onClick = ::cancelReplacement) { Text("Cancel replacement") }
                         }
                         if (state.catalogRefreshing) Text("Refreshing storage observations…", style = MaterialTheme.typography.bodySmall,
                             modifier = Modifier.testTag("storage-locations-refreshing"))
@@ -449,7 +503,8 @@ fun FilesystemBrowserDialog(
                                 StorageCatalogLocationRow(item,
                                     onOpen = {
                                         val kind = item.provider
-                                        if (kind != null) onEvent(BkxHomeEvent.CompleteFilesystemProviderSelection(state.requestId, kind, choice.path))
+                                        if (kind != null && pendingRepair != null) pin(choice.path)
+                                        else if (kind != null) onEvent(BkxHomeEvent.CompleteFilesystemProviderSelection(state.requestId, kind, choice.path))
                                         else navigate(choice.path)
                                     },
                                     onPin = if (item.provider != null) ({ pin(choice.path) }) else null,
@@ -468,7 +523,7 @@ fun FilesystemBrowserDialog(
                                 StorageLocationActionRow(
                                     if (kind == PickerProviderKind.Tree) "Android file picker · folder" else if (StoragePickerPolicy.allowsMultipleProviderDocuments(target, kind)) "Android file picker · files" else "Android file picker · file",
                                     StorageAccessPolicy.picker(target, if (kind == PickerProviderKind.Tree) ExternalPickerAction.OpenTree else ExternalPickerAction.OpenDocument).lines.joinToString("\n"),
-                                    enabled = providerAvailable, onClick = { launchProvider(kind) }, modifier = Modifier.testTag("storage-location-android:$kind"))
+                                    enabled = providerAvailable && pendingRepair == null, onClick = { launchProvider(kind) }, modifier = Modifier.testTag("storage-location-android:$kind"))
                             }
                         }
                         item {
@@ -486,7 +541,10 @@ fun FilesystemBrowserDialog(
                     val favoritesPage = locationPage == StorageLocationPage.Saved
                     item(key = "saved-library-status") {
                         storageLibraryError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                        if (!storageLibraryReady) Text("Private location library is not loaded.")
+                        if (!storageLibraryReady) {
+                            Text("Private location library is not loaded.")
+                            TextButton(onClick = { onEvent(BkxHomeEvent.RefreshStorageReferences(state.requestId)) }, enabled = !state.catalogRefreshing) { Text("Reload saved locations") }
+                        }
                         else if (favoritesPage && storageLibrary.favorites.isEmpty()) Text("No favorites yet. Use the star while browsing a folder, or pin a granted provider.")
                         else if (!favoritesPage && storageLibrary.recent.isEmpty()) Text("No recent locations.")
                         if (!favoritesPage && storageLibraryReady && storageLibrary.recent.isNotEmpty()) {
@@ -495,14 +553,24 @@ fun FilesystemBrowserDialog(
                     }
                     if (storageLibraryReady && favoritesPage) items(storageLibrary.favorites, key = { "favorite:${it.kind}:${it.identity}" }) { ref ->
                         StorageSavedLocationRow(ref, state, providerAvailable, current = currentRef == ref,
-                            onOpen = { locationsRequested = false; openLocationPage(StorageLocationPage.Main); onEvent(BkxHomeEvent.OpenStorageLocation(state.requestId, ref)) },
+                            onOpen = {
+                                if (pendingRepair != null && StorageReferenceRecovery.providerKind(ref) != null) pin(ref.identity)
+                                else { locationsRequested = false; openLocationPage(StorageLocationPage.Main); onEvent(BkxHomeEvent.OpenStorageLocation(state.requestId, ref)) }
+                            },
                             onRemove = { onEvent(BkxHomeEvent.RemoveStorageFavorite(state.requestId, ref)) },
-                            onRepair = { repairRef = ref; openLocationPage(StorageLocationPage.Main) })
+                            onRepair = { replacementCandidate = null; repairRef = ref; openLocationPage(StorageLocationPage.Main) },
+                            onCheckAgain = { onEvent(BkxHomeEvent.RefreshStorageReferences(state.requestId)) },
+                            onReauthorize = { reauthorize(ref) })
                     }
                     if (storageLibraryReady && !favoritesPage) items(storageLibrary.recent, key = { "recent:${it.ref.kind}:${it.ref.identity}" }) { visit ->
                         StorageSavedLocationRow(visit.ref, state, providerAvailable, current = currentRef == visit.ref, visitedAt = visit.at,
-                            onOpen = { locationsRequested = false; openLocationPage(StorageLocationPage.Main); onEvent(BkxHomeEvent.OpenStorageLocation(state.requestId, visit.ref)) },
-                            onRemove = { onEvent(BkxHomeEvent.ForgetStorageVisit(state.requestId, visit.ref)) })
+                            onOpen = {
+                                if (pendingRepair != null && StorageReferenceRecovery.providerKind(visit.ref) != null) pin(visit.ref.identity)
+                                else { locationsRequested = false; openLocationPage(StorageLocationPage.Main); onEvent(BkxHomeEvent.OpenStorageLocation(state.requestId, visit.ref)) }
+                            },
+                            onRemove = { onEvent(BkxHomeEvent.ForgetStorageVisit(state.requestId, visit.ref)) },
+                            onCheckAgain = { onEvent(BkxHomeEvent.RefreshStorageReferences(state.requestId)) },
+                            onReauthorize = { reauthorize(visit.ref) })
                     }
                 }
                 if (locationPage == StorageLocationPage.Diagnostics) item {
@@ -538,7 +606,7 @@ fun FilesystemBrowserDialog(
                         item { StorageLocationSectionTitle("Compatible file apps") }
                         items(externalApps, key = { "external:${it.app.packageName}" }) { item ->
                             StorageExternalAppRow(item, expandedExternalPackage == item.app.packageName,
-                                enabled = providerAvailable, target = target,
+                                enabled = providerAvailable && pendingRepair == null, target = target,
                                 onToggle = { expandedExternalPackage = if (expandedExternalPackage == item.app.packageName) null else item.app.packageName },
                                 onLaunch = { handler -> launchProvider(handler.action.kind, handler) })
                         }
@@ -608,10 +676,11 @@ fun FilesystemBrowserDialog(
                     }
                     storageLibraryError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     if (pendingRepair != null) {
-                        Text("Replacing a favorite", style = MaterialTheme.typography.labelSmall)
-                        OutlinedButton(onClick = { repairRef = null }) { Text("Cancel replacement") }
+                        Text("Replacing: ${pendingRepair.displayName}", style = MaterialTheme.typography.labelSmall)
+                        Text("Browse and review a replacement folder; normal source selection is paused.", style = MaterialTheme.typography.bodySmall)
+                        OutlinedButton(onClick = ::cancelReplacement) { Text("Cancel replacement") }
                     }
-                    if (pendingRepair != null) TextButton(onClick = { pin() }, enabled = storageLibraryReady && currentRef != null) {
+                    if (pendingRepair != null) TextButton(onClick = { pin() }, enabled = storageLibraryReady && currentRef != null && currentRef != pendingRepair && providerAvailable) {
                         Text("Replace favorite with current folder")
                     }
                     if (state.listingCurrent && currentRef == null) Text("Favorite unavailable until a safe persistent folder identity is verified.", style = MaterialTheme.typography.bodySmall)
@@ -683,7 +752,8 @@ fun FilesystemBrowserDialog(
                 }
                 if (resultsAvailable) items(directoryView.entries, key = { "entry:${it.path}" }) { entry ->
                     StorageDirectoryEntryRow(entry, state, onNavigate = ::navigate,
-                        onChoose = { onEvent(BkxHomeEvent.SelectFilesystemPath(it, false)) },
+                        onChoose = { if (pendingRepair == null) onEvent(BkxHomeEvent.SelectFilesystemPath(it, false)) },
+                        selectionEnabled = pendingRepair == null,
                         batchMode = batchActive,
                         batchEligible = !state.basketVerificationPending && (NativeSelectionBasket.identity(entry.path) in selectedKeys ||
                             (entry in eligibleBatchEntries && batchEntries.size < batchRemaining)),
@@ -720,8 +790,8 @@ fun FilesystemBrowserDialog(
             onToggleLocations = { locationsRequested = !locationsRequested; openLocationPage(StorageLocationPage.Main) },
             onCancel = { if (batchActive && !state.basketVerificationPending) clearBatch() else { clearBatch(); onEvent(BkxHomeEvent.CloseFilesystemBrowser) } },
             allowFolderSelection = target.allowCurrentFolder,
-            canUseFolder = resultsAvailable && !batchActive && !state.basketVerificationPending && state.canUseCurrentFolder,
-            onUseFolder = { onEvent(BkxHomeEvent.SelectFilesystemPath(state.currentPath, true)) },
+            canUseFolder = pendingRepair == null && resultsAvailable && !batchActive && !state.basketVerificationPending && state.canUseCurrentFolder,
+            onUseFolder = { if (pendingRepair == null) onEvent(BkxHomeEvent.SelectFilesystemPath(state.currentPath, true)) },
             currentFolderLabel = state.currentPath.ifBlank { "Choose a storage location" },
             locations = locationsContent,
             browser = browseContent,
@@ -735,6 +805,24 @@ fun FilesystemBrowserDialog(
             },
         )
     }
+    val candidate = replacementCandidate
+    if (candidate != null && pendingRepair != null) AlertDialog(
+        onDismissRequest = { replacementCandidate = null },
+        title = { Text("Replace favorite?") },
+        text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Old: ${pendingRepair.displayName}")
+            Text("New: ${candidate.displayName}")
+            Text("Only the favorite will be replaced. Saved job definitions and existing permissions will not be rewritten or revoked.")
+        } },
+        confirmButton = { TextButton(onClick = {
+            val providerUri = candidate.identity.takeIf { StorageReferenceRecovery.providerKind(candidate) != null }
+            onEvent(BkxHomeEvent.PinStorageLocation(state.requestId, providerUri, pendingRepair, candidate))
+            replacementCandidate = null
+        }, enabled = providerAvailable && storageLibraryReady && !state.catalogRefreshing && !state.volumeVerificationPending &&
+            (StorageReferenceRecovery.providerKind(candidate) != null || currentRef == candidate),
+            modifier = Modifier.testTag("storage-confirm-replacement")) { Text("Replace") } },
+        dismissButton = { TextButton(onClick = { replacementCandidate = null }) { Text("Cancel") } },
+    )
     if (showBasket && batchActive) AlertDialog(
         onDismissRequest = { showBasket = false },
         title = { Text("Selected sources (${batchEntries.size})") },

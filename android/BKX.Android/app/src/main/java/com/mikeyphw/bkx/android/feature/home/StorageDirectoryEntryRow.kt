@@ -39,11 +39,13 @@ internal fun StorageDirectoryEntryRow(
     batchEligible: Boolean = false,
     checked: Boolean = false,
     onToggle: () -> Unit = {},
+    selectionEnabled: Boolean = true,
 ) {
     val row = StorageDirectoryRowPolicy.resolve(entry, state)
     val togglesFile = batchMode && row.action == StorageEntryAction.Choose
     val folderCheckbox = batchMode && row.action == StorageEntryAction.Navigate
-    val enabled = if (togglesFile) batchEligible else row.action != StorageEntryAction.None
+    val enabled = if (togglesFile) batchEligible else row.action != StorageEntryAction.None &&
+        (row.action != StorageEntryAction.Choose || selectionEnabled)
     val actionLabel = if (togglesFile) { if (checked) "Remove from selection" else "Select file" } else when (row.action) {
         StorageEntryAction.Navigate -> "Open folder"
         StorageEntryAction.Choose -> StorageSelectionUiPolicy.fileAction(state.target)
@@ -78,7 +80,7 @@ internal fun StorageDirectoryEntryRow(
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (details.isNotEmpty()) Text(details, style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                if (!batchMode && row.action == StorageEntryAction.Choose) Text(StorageSelectionUiPolicy.fileAction(state.target),
+                if (!batchMode && selectionEnabled && row.action == StorageEntryAction.Choose) Text(StorageSelectionUiPolicy.fileAction(state.target),
                     color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
             }
             if (togglesFile) {

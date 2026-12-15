@@ -30,6 +30,27 @@ class StorageSavedUiInstrumentationTest {
         composeRule.onNodeWithTag("storage-current-favorite").assertIsNotEnabled()
     }
 
+    @Test fun permissionRecoveryAndRecheckNeverOpenTheSavedLocation() {
+        val ref = StorageLocationRef(StorageLocationKind.ProviderTree, "content://provider/tree/opaque")
+        val state = mutableStateOf(FilesystemBrowserUiState(open = true, target = FilesystemSelectionTarget.BackupSource, requestId = "recovery"))
+        var opened = 0
+        var checked = 0
+        var reauthorized = 0
+        composeRule.setContent { MaterialTheme {
+            StorageSavedLocationRow(ref, state.value, true, false, onOpen = { opened++ }, onRemove = {},
+                onCheckAgain = { checked++ }, onReauthorize = { reauthorized++ })
+        } }
+        composeRule.onNodeWithTag("storage-saved-open").assertIsNotEnabled()
+        composeRule.onNodeWithTag("storage-saved-recheck").performClick()
+        composeRule.onNodeWithTag("storage-saved-reauthorize").performClick()
+        composeRule.runOnIdle {
+            check(opened == 0 && checked == 1 && reauthorized == 1)
+            state.value = state.value.copy(catalogRefreshing = true)
+        }
+        composeRule.onNodeWithTag("storage-saved-open").assertIsNotEnabled()
+        composeRule.onNodeWithTag("storage-saved-reauthorize").assertDoesNotExist()
+    }
+
     @Test fun unavailableSavedProviderStillAllowsManagementWithoutOpening() {
         val ref = StorageLocationRef(StorageLocationKind.ProviderTree, "content://provider/tree/opaque")
         val state = FilesystemBrowserUiState(open = true, target = FilesystemSelectionTarget.BackupSource, requestId = "saved")

@@ -128,8 +128,8 @@ object StorageLibraryPolicy {
             if (!StoragePickerPolicy.acceptsProvider(target, kind, ref.identity)) return denied(LocationStatus.Restricted)
             val rows = catalog.filter { StoragePickerPolicy.path(it.endpoint) == ref.identity && it.endpoint.route == StorageRoute.Saf }
             val row = rows.singleOrNull() ?: return denied(LocationStatus.GrantMissing)
-            if (row.capabilities[StorageCapability.Read].state == CapabilityState.Unavailable) return denied(LocationStatus.GrantMissing)
-            if (target.destination && row.capabilities[StorageCapability.Write].state == CapabilityState.Unavailable) return denied(LocationStatus.ReadOnly)
+            if (row.persistedGrant?.read == false || row.capabilities[StorageCapability.Read].state == CapabilityState.Unavailable) return denied(LocationStatus.GrantMissing)
+            if (target.destination && (row.persistedGrant?.write == false || row.capabilities[StorageCapability.Write].state == CapabilityState.Unavailable)) return denied(LocationStatus.ReadOnly)
             return available(ref.identity, kind)
         }
         val path = if (ref.kind == StorageLocationKind.Volume) {
@@ -141,15 +141,20 @@ object StorageLibraryPolicy {
         if (!StoragePickerPolicy.acceptsPath(target, path, boundary)) return denied(LocationStatus.Restricted)
         if (ref.kind == StorageLocationKind.Privileged && catalog.none { it.endpoint is StorageEndpoint.PrivilegedPath && it.capabilities[StorageCapability.List].state != CapabilityState.Unavailable }) return denied(LocationStatus.RootUnavailable)
         if (ref.kind == StorageLocationKind.Local || ref.kind == StorageLocationKind.Privileged) {
-            val match = catalog.filter { entry ->
+            val matches = catalog.filter { entry ->
                 val root = when (val endpoint = entry.endpoint) {
                     is StorageEndpoint.NativePath -> endpoint.path.takeIf { ref.kind == StorageLocationKind.Local }
                     is StorageEndpoint.PrivilegedPath -> endpoint.path.takeIf { ref.kind == StorageLocationKind.Privileged }
                     else -> null
                 }
                 root != null && (path == root || path.startsWith(root.trimEnd('/') + "/"))
-            }.maxByOrNull { StoragePickerPolicy.path(it.endpoint)?.length ?: 0 }
-            if (match?.capabilities?.get(StorageCapability.List)?.state == CapabilityState.Unavailable)
+            }
+            val longest = matches.maxOfOrNull { StoragePickerPolicy.path(it.endpoint)?.length ?: 0 }
+            val nearest = matches.filter { StoragePickerPolicy.path(it.endpoint)?.length == longest }
+            if (nearest.size > 1) return denied(LocationStatus.Unknown)
+            val match = nearest.singleOrNull()
+            if (match?.capabilities?.get(StorageCapability.List)?.state == CapabilityState.Unavailable ||
+                match?.capabilities?.get(StorageCapability.Read)?.state == CapabilityState.Unavailable)
                 return denied(if (ref.kind == StorageLocationKind.Privileged) LocationStatus.RootUnavailable else LocationStatus.LocalUnavailable)
             if (target.destination && match?.capabilities?.get(StorageCapability.Write)?.state == CapabilityState.Unavailable)
                 return denied(LocationStatus.ReadOnly)
@@ -157,7 +162,9 @@ object StorageLibraryPolicy {
         if (ref.kind == StorageLocationKind.Remote) {
             val remote = path.substringAfter("://").substringBefore('/')
             val match = catalog.singleOrNull { (it.endpoint as? StorageEndpoint.Rclone)?.location?.substringAfter("://")?.substringBefore('/') == remote }
-            if (match == null || match.capabilities[StorageCapability.List].state == CapabilityState.Unavailable) return denied(LocationStatus.RemoteUnavailable)
+            if (match == null || match.capabilities[StorageCapability.List].state == CapabilityState.Unavailable ||
+                match.capabilities[StorageCapability.Read].state == CapabilityState.Unavailable) return denied(LocationStatus.RemoteUnavailable)
+            if (target.destination && match.capabilities[StorageCapability.Write].state == CapabilityState.Unavailable) return denied(LocationStatus.ReadOnly)
         }
         if (StoragePickerPolicy.selectionIssue(target, path, boundary, catalog) != null) return denied(LocationStatus.Restricted)
         return available(path)

@@ -51,6 +51,24 @@ class AndroidProviderStagingManager(
         resolver.persistedUriPermissions.any { it.uri.toString() == uri && it.isReadPermission }
     }.getOrDefault(false)
 
+    override fun hasPersistedBookmarkGrant(uri: String, write: Boolean): Boolean = runCatching {
+        resolver.persistedUriPermissions.any { it.uri.toString() == uri && it.isReadPermission && (!write || it.isWritePermission) }
+    }.getOrDefault(false)
+
+    override fun reauthorizeBookmark(selection: ProviderReadSelection, write: Boolean): Boolean {
+        require(selection.persistable && (!write || selection.kind == UserSelectionKind.Tree))
+        val parsed = requireContentUri(selection.uri)
+        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or (if (write) Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0)
+        check(appContext.checkUriPermission(parsed, Process.myPid(), Process.myUid(), flags) == PackageManager.PERMISSION_GRANTED) {
+            "Required Android permission is missing."
+        }
+        if (!hasPersistedBookmarkGrant(selection.uri, write)) {
+            safAccess.persistGrant(SafGrantRequest(selection.uri, selection.kind, read = true, write = write,
+                persistedAtEpochMillis = System.currentTimeMillis()))
+        }
+        return hasPersistedBookmarkGrant(selection.uri, write)
+    }
+
     private fun actualReadGrant(uri: String, kind: UserSelectionKind): PersistedUriGrantRecord? =
         resolver.persistedUriPermissions.firstOrNull { it.uri.toString() == uri && it.isReadPermission }?.let {
             PersistedUriGrantRecord(uri, kind, read = true, write = false, state = UriGrantState.Active, persistedAtEpochMillis = it.persistedTime)

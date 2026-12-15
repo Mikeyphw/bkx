@@ -42,6 +42,8 @@ jobs:
         run: python3 -B scripts/test-bkx-hosted-instrumentation.py
       - name: IQ15-IQ18 adaptive matrix and performance evidence contracts (host only)
         run: python3 -B scripts/test-bkx-instrumentation-matrix.py
+      - name: IQ19-IQ23 ARM64 handoff and device evidence contracts (host only)
+        run: python3 -B scripts/test-bkx-device-instrumentation.py
       - name: BKX REL11-13 infrastructure regressions
         run: python3 -B -m unittest scripts/test_rel11_rel13.py scripts/test_rel14_hosted_signing.py scripts/test_rel14_hosted_artifacts.py -v
 

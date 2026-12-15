@@ -60,7 +60,8 @@ func TestRemoteDirectorySnapshotRunsOneListingPerGeneration(t *testing.T) {
 	t.Setenv("BKX_RCLONE_CONFIG", conf)
 	t.Setenv("BKX_TEST_LIST_COUNTER", counter)
 	d := New(nil)
-	ctx := OperationContext{Owner: "android"}
+	var observed []Progress
+	ctx := OperationContext{Owner: "android", Progress: func(p Progress) { observed = append(observed, p) }}
 	id := "00000000-0000-4000-8000-000000000003"
 	page := func(offset int) (Result, error) {
 		return d.filesystemList(ctx, map[string]any{"path": "rclone://drive/root", "limit": 2, "offset": offset, directorySnapshotField: id})
@@ -73,6 +74,9 @@ func TestRemoteDirectorySnapshotRunsOneListingPerGeneration(t *testing.T) {
 	}
 	if data, e := os.ReadFile(counter); e != nil || string(data) != "x" {
 		t.Fatal(string(data), e)
+	}
+	if len(observed) != 1 || observed[0].Phase != "remote-listing" || observed[0].Message != "Reading remote directory entries." {
+		t.Fatal("Remote enumeration progress must occur once and contain no remote identity", observed)
 	}
 	if err := os.WriteFile(conf, []byte("[drive]\ntype = local\n# changed\n"), 0600); err != nil {
 		t.Fatal(err)

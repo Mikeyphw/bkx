@@ -126,7 +126,20 @@ func (d *Dispatcher) filesystemSnapshotList(ctx OperationContext, location strin
 		if remote {
 			commandCtx, cancel := listcancel.Context(ctx.Cancelled, 2*time.Minute)
 			defer cancel()
+			observed := false
 			e := runtime.StreamSnapshot(commandCtx, location, func(entry rcloneops.Entry) error {
+				// A preparing event is not evidence that the remote subprocess has
+				// emitted anything. Report the first decoded row, without its name
+				// or location. Terminal completion still waits for the child reap.
+				if !observed {
+					observed = true
+					if ctx.Progress != nil {
+						ctx.Progress(Progress{Phase: "remote-listing", Message: "Reading remote directory entries."})
+					}
+				}
+				if err := check(); err != nil {
+					return err
+				}
 				if !hidden && strings.HasPrefix(entry.Name, ".") {
 					return nil
 				}

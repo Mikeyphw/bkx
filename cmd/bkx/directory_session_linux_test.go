@@ -29,7 +29,7 @@ func TestDirectorySessionCancellationAndBackupIsolation(t *testing.T) {
 		return p
 	}
 	marker := filepath.Join(root, "listing-started")
-	runtime := write("rclone", "#!/bin/sh\ncase \"$1\" in\nlsjson) : > \"$BKX_TEST_LIST_STARTED\"; exec sleep 60;;\n*) exit 9;;\nesac\n", 0700)
+	runtime := write("rclone", "#!/bin/sh\ncase \"$1\" in\nlsjson) : > \"$BKX_TEST_LIST_STARTED\"; printf '[{\"Name\":\"fixture\",\"Path\":\"fixture\"},'; exec sleep 60;;\n*) exit 9;;\nesac\n", 0700)
 	config := write("rclone.conf", "[drive]\ntype = local\n", 0600)
 	source := write("source.txt", "verified backup payload", 0600)
 	dest := filepath.Join(root, "archives")
@@ -99,6 +99,28 @@ func TestDirectorySessionCancellationAndBackupIsolation(t *testing.T) {
 		}
 		if time.Now().After(deadline) {
 			t.Fatal("remote child never started")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Require the production dispatcher to observe a decoded remote row, not
+	// just the generic bridge preparing state or the child's launch marker.
+	for {
+		send("progress", "progress", "listing", "", nil)
+		var reply struct {
+			ID    string           `json:"id"`
+			Value *bridge.Progress `json:"value"`
+		}
+		if e := decoder.Decode(&reply); e != nil {
+			t.Fatal(e)
+		}
+		if reply.ID != "progress" {
+			t.Fatal(reply.ID)
+		}
+		if reply.Value != nil && reply.Value.Phase == "remote-listing" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("No decoded remote row progress")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

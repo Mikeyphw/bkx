@@ -28,17 +28,21 @@ func TestReviewedPythonToolPolicy(t *testing.T) {
 }
 
 func TestAndroidGoRuntimePythonHookFailClosed(t *testing.T) {
-	const ok = `python3 "$repo/scripts/verify-bkx-go-android-executable.py" "$tmp"`
+	const elf = `python3 "$repo/scripts/verify-bkx-go-android-executable.py" "$tmp" --abi "$abi"`
+	const lock = `expected_go=$(python3 "$repo/scripts/verify-bclone-source-lock.py" "$repo/config/bclone-android-source.lock" --field go_version)`
+	const ok = lock + "\n" + elf
 	cases := []struct {
 		script   string
 		approved bool
 	}{
 		{ok, true},
-		{"echo native\n" + ok, true},
-		{ok + "\n" + ok, false},
+		{"echo native\n  " + ok, true},
+		{elf, false}, {lock, false},
+		{ok + "\n" + elf, false},
 		{ok + "\npython3 unexpected.py", false},
-		{`python3 "$repo/scripts/verify-bkx-go-android-executable.py" "$wrong"`, false},
-		{`python3 "$repo/scripts/other-check.py" "$tmp"`, false},
+		{ok + " && echo extra", false},
+		{lock + "\n" + `python3 "$repo/scripts/verify-bkx-go-android-executable.py" "$wrong" --abi "$abi"`, false},
+		{lock + "\n" + `python3 "$repo/scripts/other-check.py" "$tmp"`, false},
 		{"", false},
 	}
 	for _, tc := range cases {

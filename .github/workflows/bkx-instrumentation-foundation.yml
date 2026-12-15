@@ -147,6 +147,20 @@ jobs:
           path: ${{ runner.temp }}/bkx-hosted-pairs/
           retention-days: 7
           if-no-files-found: error
+      - name: Stage ARM64 device handoff APK pairs (debug only)
+        if: matrix.abi == 'arm64-v8a'
+        run: |
+          python3 -B scripts/bkx-device-instrumentation.py publish \
+            --build android/BKX.Android/app/build \
+            --receipts "$RUNNER_TEMP/bkx-foundation" \
+            --out "$RUNNER_TEMP/bkx-device-pairs"
+      - uses: actions/upload-artifact@v4
+        if: matrix.abi == 'arm64-v8a'
+        with:
+          name: bkx-arm64-device-pairs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bkx-device-pairs/
+          retention-days: 7
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
         with:

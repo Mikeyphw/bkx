@@ -313,13 +313,13 @@ def publish(build, receipts, out, bind):
     shared_pairs(out, bind)
 
 
-def parse_instrumentation(raw, expected):
+def parse_instrumentation(raw, expected, *, admitted=None):
     """One exact method per invocation; AndroidJUnitRunner raw status protocol.
 
     Reject incomplete, failed, ignored, assumption-skipped, duplicate, foreign,
     and empty tests even when the shell exit is zero or a summary says OK.
     """
-    require(expected in MATRIX_TESTS and isinstance(raw,str) and len(raw.encode()) <= MAX_LOG, 'Invalid instrumentation input')
+    require(expected in (MATRIX_TESTS if admitted is None else admitted) and isinstance(raw,str) and len(raw.encode()) <= MAX_LOG, 'Invalid instrumentation input')
     target_class, method = expected.split('#')
     statuses, fields, finals = [], {}, []
     in_result = False

@@ -9,6 +9,9 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.mikeyphw.bkx.android.app.BkxAppViewModel
 import com.mikeyphw.bkx.android.app.BkxHomeEvent
+import com.mikeyphw.bkx.android.BuildConfig
+import com.mikeyphw.bkx.android.app.drive.GoogleDriveAuthorizationManager
+import com.mikeyphw.bkx.android.app.drive.GoogleDriveAuthorizationOutcome
 import com.mikeyphw.bkx.android.core.backend.BackendReadiness
 import com.mikeyphw.bkx.android.core.bridge.BridgeJson
 import com.mikeyphw.bkx.android.core.bridge.BridgeRequestEnvelope
@@ -231,9 +234,95 @@ class ProductionDirectoryIntegrationTest {
         exerciseBackupIsolation(true)
     }
 
-    private fun listingRequest(path: File) = BridgeRequestEnvelope(
+    /** Opt-in, read-only live fixture; never enumerate the account root or create
+     * remote objects. The operator prepares the exact synthetic roster via the
+     * already authorized app and does not supply tokens to instrumentation. */
+    @Test fun liveManagedDriveCancellationAndBackupIsolation() = runBlocking {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue("Live Drive requires explicit operator opt-in", args.getString("bkxLiveDriveQualification") == "true")
+        assertEquals("embedded", BuildConfig.FLAVOR)
+        assertEquals("arm64-v8a", GoNativeGateway.ABI)
+        val fixture = requireNotNull(args.getString("bkxDriveFixture"))
+        require(Regex("bkx-iq-[a-f0-9]{32}").matches(fixture)) { "Expected dedicated synthetic Drive fixture" }
+        val remote = "rclone://bkx-google-drive/$fixture"
+        val manager = GoogleDriveAuthorizationManager(context)
+        // No consent UI launched, no credentials passed in args or output.
+        check(manager.hasManagedConfiguration()) { "Operator must authorize the test account first" }
+        suspend fun refresh() {
+            val outcome = CompletableDeferred<GoogleDriveAuthorizationOutcome>()
+            val release = withContext(Dispatchers.Main.immediate) { manager.authorize(showConnecting = false) { outcome.complete(it) } }
+            try {
+                check(withTimeout(60_000) { outcome.await() } == GoogleDriveAuthorizationOutcome.Connected) { "Managed Drive refresh did not complete" }
+            } finally { release() }
+        }
+        refresh()
+        exerciseBackupIsolation(false, "$remote/large")
+        refresh()
+        val gateway = GoNativeGateway(context)
+        val rootClient = RootBkxServiceClient(context)
+        var vm: BkxAppViewModel? = null
+        val requests = context.cacheDir.resolve("iq-drive-${UUID.randomUUID()}")
+        try {
+            val backend = EmbeddedBkxBackend(RootAwareGateway(gateway, rootClient) { RootAccessMode.Disabled })
+            val active = withContext(Dispatchers.Main.immediate) {
+                BkxAppViewModel(backend, InMemoryRunSummaryStore(), InMemoryOperationStateStore(),
+                    InMemorySettingsStore(BkxSettings(rootAccessMode = RootAccessMode.Disabled)),
+                    googleDriveAuthorizationManager = manager, requestBaseDirectoryPath = requests.path)
+            }
+            vm = active
+            check(withTimeout(60_000) { active.state.first { it.readiness !is BackendReadiness.Checking && !it.isRefreshing }.readiness } is BackendReadiness.Ready)
+            suspend fun event(value: BkxHomeEvent) = withContext(Dispatchers.Main.immediate) { active.onEvent(value) }
+            suspend fun page(path: String, offset: Int): FilesystemBrowserUiState {
+                val value = withTimeout(90_000) { active.state.first { it.filesystemBrowser.let { b ->
+                    b.currentPath == path && (b.error != null || (b.listingCurrent && b.windowStart == offset))
+                } }.filesystemBrowser }
+                check(value.error == null) { "Managed Drive listing failed" }
+                return value
+            }
+            val large = "$remote/large"
+            event(BkxHomeEvent.OpenFilesystemBrowser(FilesystemSelectionTarget.Archive, large))
+            val first = page(large, 0)
+            assertEquals(2, first.listingVersion)
+            assertEquals(2048, first.listingTotal)
+            val next = requireNotNull(first.nextPageRequest())
+            event(BkxHomeEvent.LoadFilesystemPage(next))
+            val second = page(large, next.offset)
+            check(second.listingSnapshotId == first.listingSnapshotId && second.entries.isNotEmpty()) { "Managed Drive continuation failed" }
+            check((first.entries + second.entries).all { Regex("item-[0-9]{4}\\.zip").matches(it.name) }) { "Unexpected remote fixture content" }
+            val replay = requireNotNull(second.previousWindowRequest())
+            event(BkxHomeEvent.LoadFilesystemPage(replay))
+            var current = page(large, 0)
+            check(current.entries == first.entries) { "Managed Drive replay differs" }
+            val observed = current.entries.map { it.name }.toMutableList()
+            while (current.nextPageRequest() != null) {
+                val continuation = requireNotNull(current.nextPageRequest())
+                check(continuation.offset == observed.size) { "Unexpected remote continuation" }
+                event(BkxHomeEvent.LoadFilesystemPage(continuation))
+                current = page(large, continuation.offset)
+                check(current.listingSnapshotId == first.listingSnapshotId && current.entries.isNotEmpty()) { "Remote snapshot changed" }
+                observed.addAll(current.entries.map { it.name })
+                check(observed.size <= 2048) { "Remote fixture exceeded bound" }
+            }
+            val expected = (0 until 2048).map { String.format(Locale.ROOT, "item-%04d.zip", it) }.toSet()
+            check(observed.size == expected.size && observed.toSet() == expected) { "Remote fixture roster differs" }
+            val small = "$remote/small"
+            event(BkxHomeEvent.NavigateFilesystem(small))
+            check(page(small, 0).entries.map { it.name } == listOf("kept.zip")) { "Managed Drive recovery fixture mismatch" }
+        } finally {
+            withContext(NonCancellable + Dispatchers.Main.immediate) {
+                vm?.onEvent(BkxHomeEvent.CloseFilesystemBrowser)
+                vm?.viewModelScope?.cancel()
+                rootClient.release()
+            }
+            withContext(NonCancellable + Dispatchers.IO) { gateway.close(); requests.deleteRecursively() }
+        }
+    }
+
+    private fun listingRequest(path: File) = listingRequest(path.canonicalPath)
+
+    private fun listingRequest(path: String) = BridgeRequestEnvelope(
         requestId = "iq-list-${UUID.randomUUID()}", operation = "filesystem.list", payload = buildJsonObject {
-            put("path", path.canonicalPath); put("limit", 64); put("offset", 0); put("show_hidden", true)
+            put("path", path); put("limit", 64); put("offset", 0); put("show_hidden", true)
             put("directory_page_metadata", true); put("directory_adaptive_pages", true)
             put("directory_snapshot_id", UUID.randomUUID().toString())
         })
@@ -247,7 +336,8 @@ class ProductionDirectoryIntegrationTest {
     /** A real backup must be active before we supersede a listing. The privileged
      * client serializes execution, so the listing must leave its queue without
      * interrupting that backup. The local client admits simultaneous dispatch. */
-    private suspend fun exerciseBackupIsolation(privileged: Boolean) {
+    private suspend fun exerciseBackupIsolation(privileged: Boolean, remoteDirectory: String? = null) {
+        check(!privileged || remoteDirectory == null)
         val metrics = InstrumentationBaselineMetrics(context)
         val fixture = fixtureDirectory()
         val gateway = GoNativeGateway(context)
@@ -278,8 +368,8 @@ class ProductionDirectoryIntegrationTest {
                 // overlap window without sleeping inside or replacing production code.
                 val random = java.util.Random(130014L)
                 val bytes = ByteArray(1024 * 1024)
-                source.outputStream().buffered().use { stream -> repeat(128) { random.nextBytes(bytes); stream.write(bytes) } }
-                if (!privileged) repeat(20000) { check(rows.resolve("item-$it.zip").createNewFile()) }
+                source.outputStream().buffered().use { stream -> repeat(if (remoteDirectory == null) 128 else 512) { random.nextBytes(bytes); stream.write(bytes) } }
+                if (!privileged && remoteDirectory == null) repeat(20000) { check(rows.resolve("item-$it.zip").createNewFile()) }
             }
             val payload = buildJsonObject {
                 put("sources", buildJsonArray { add(buildJsonObject { put("staged_path", source.path) }) })
@@ -310,7 +400,7 @@ class ProductionDirectoryIntegrationTest {
                         }
                     }
                     val overlapStart = metrics.now()
-                    val listing = listingRequest(if (privileged) small else rows)
+                    val listing = if (remoteDirectory != null) listingRequest(remoteDirectory) else listingRequest(if (privileged) small else rows)
                     val superseded = AtomicBoolean(false)
                     val entered = CompletableDeferred<Unit>()
                     val waiting = async(Dispatchers.IO) { execute(listing) { entered.complete(Unit); superseded.get() } }
@@ -325,7 +415,7 @@ class ProductionDirectoryIntegrationTest {
                             while (true) {
                                 check(!waiting.isCompleted && !backup.isCompleted) { "Concurrent native progress was not witnessed" }
                                 val p = progress(listing.requestId)
-                                if (p != null && p.phase !in setOf("success", "failure", "cancelled")) break
+                                if (p != null && (if (remoteDirectory != null) p.phase == "remote-listing" else p.phase !in setOf("success", "failure", "cancelled"))) break
                                 delay(5)
                             }
                         }
@@ -335,7 +425,7 @@ class ProductionDirectoryIntegrationTest {
                     }
                     val stopped = withTimeout(30_000) { waiting.await() }
                     metrics.elapsed("cancellation_ns", cancelStart)
-                    assertEquals(stopped.summary, BridgeResultStatus.Cancelled, stopped.status)
+                    assertEquals("Expected cancelled directory result", BridgeResultStatus.Cancelled, stopped.status)
                     assertTrue(stopped.artifacts.isEmpty())
                     if (privileged) assertFalse("Queued supersession must return before backup terminates", backup.isCompleted)
                     withTimeout(120_000) { backup.await() }.also { metrics.elapsed("backup_overlap_ns", overlapStart) }

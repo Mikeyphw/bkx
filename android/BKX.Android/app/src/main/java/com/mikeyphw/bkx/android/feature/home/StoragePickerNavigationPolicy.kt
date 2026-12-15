@@ -5,7 +5,8 @@ import com.mikeyphw.bkx.android.core.files.RemovableVolumePolicy
 import com.mikeyphw.bkx.android.core.files.StorageEndpoint
 import com.mikeyphw.bkx.android.core.files.StoragePickerPolicy
 
-internal data class StorageBreadcrumb(val label: String, val path: String)
+internal data class StorageBreadcrumb(val label: String, val path: String, val internalRoot: Boolean = false,
+    val catalogEndpoint: StorageEndpoint? = null, val rootFallbackLabel: Boolean = false)
 
 internal data class StoragePickerNavigation(val breadcrumbs: List<StorageBreadcrumb>) {
     val parent: String? get() = breadcrumbs.getOrNull(breadcrumbs.lastIndex - 1)?.path
@@ -54,8 +55,10 @@ internal object StoragePickerNavigationPolicy {
             floor == remoteRoot -> floor.substringAfter("://")
             else -> floor.trimEnd('/').substringAfterLast('/').ifBlank { "/" }
         }
-        if (tail.isEmpty()) return StoragePickerNavigation(listOf(StorageBreadcrumb(rootLabel, path)))
-        val chain = mutableListOf(StorageBreadcrumb(rootLabel, rootPath))
+        val catalog = mount.takeIf { floor == observedRoot && floor != internal }
+        val rootCrumb = StorageBreadcrumb(rootLabel, rootPath, floor == internal, catalog?.endpoint, catalog?.rootFallbackLabel == true)
+        if (tail.isEmpty()) return StoragePickerNavigation(listOf(rootCrumb.copy(path = path)))
+        val chain = mutableListOf(rootCrumb)
         var prefix = floor.trimEnd('/')
         for (segment in tail.split('/')) {
             prefix += "/$segment"

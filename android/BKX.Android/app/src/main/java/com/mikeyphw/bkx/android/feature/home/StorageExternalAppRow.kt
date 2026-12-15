@@ -1,5 +1,9 @@
 package com.mikeyphw.bkx.android.feature.home
 
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.semantics.clearAndSetSemantics
+
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -32,12 +36,13 @@ import com.mikeyphw.bkx.android.core.files.FilesystemSelectionTarget
 @Composable
 internal fun StorageExternalAppRow(item: StorageExternalAppItem, expanded: Boolean, enabled: Boolean,
                                    target: FilesystemSelectionTarget, onToggle: () -> Unit, onLaunch: (ExternalPickerHandler) -> Unit) {
+    val copy = storageText()
     val app = item.app
     val direct = app.directRoute
     Column(Modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("storage-external-app:${app.packageName}")
-            .semantics { if (direct == null) stateDescription = if (expanded) "Expanded" else "Collapsed" }
-            .clickable(enabled = enabled, role = Role.Button, onClickLabel = if (direct == null) "Choose action" else StorageExternalAppPolicy.actionLabel(direct.action)) {
+            .semantics { if (direct == null) stateDescription = if (expanded) copy.get(R.string.bkx_picker_expanded_e72d5d8) else copy.get(R.string.bkx_picker_collapsed_b322b65) }
+            .clickable(enabled = enabled, role = Role.Button, onClickLabel = if (direct == null) copy.get(R.string.bkx_picker_choose_action_3956a83) else copy.fixed(StorageExternalAppPolicy.actionLabel(direct.action))) {
                 if (direct == null) onToggle() else onLaunch(direct)
             }.padding(horizontal = 8.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -47,15 +52,15 @@ internal fun StorageExternalAppRow(item: StorageExternalAppItem, expanded: Boole
                 tint = MaterialTheme.colorScheme.onSurfaceVariant)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(app.label, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Text(app.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (direct != null) Text(StorageExternalAppPolicy.actionDetail(direct.action, target),
+                Text(app.routes.joinToString(" · ") { copy.fixed(StorageExternalAppPolicy.actionLabel(it.action)) }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (direct != null) Text(copy.accessLines(StorageAccessPolicy.picker(target, direct.action)),
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            Text(if (direct == null && expanded) "−" else "›", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(if (direct == null && expanded) "−" else if (LocalLayoutDirection.current == LayoutDirection.Rtl) "‹" else "›", modifier = Modifier.clearAndSetSemantics {}, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         if (direct == null && expanded) app.routes.forEach { route ->
-            StorageLocationActionRow(StorageExternalAppPolicy.actionLabel(route.action),
-                StorageExternalAppPolicy.actionDetail(route.action, target), enabled = enabled,
+            StorageLocationActionRow(copy.fixed(StorageExternalAppPolicy.actionLabel(route.action)),
+                copy.accessLines(StorageAccessPolicy.picker(target, route.action)), enabled = enabled,
                 onClick = { onLaunch(route) }, modifier = Modifier.padding(start = 40.dp)
                     .testTag("storage-external-route:${app.packageName}:${route.action}"))
         }

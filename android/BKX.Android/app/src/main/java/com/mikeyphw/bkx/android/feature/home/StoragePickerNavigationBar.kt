@@ -1,5 +1,10 @@
 package com.mikeyphw.bkx.android.feature.home
 
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.draw.scale
+
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -65,6 +70,7 @@ internal fun StoragePickerNavigationBar(
     onOpenHistory: (() -> Unit)? = null,
     historyEnabled: Boolean = true,
 ) {
+    val copy = storageText()
     val crumbs = navigation.breadcrumbs
     var showAncestors by remember(currentPath) { mutableStateOf(false) }
     val scroll = rememberLazyListState()
@@ -83,23 +89,23 @@ internal fun StoragePickerNavigationBar(
             ) {
                 IconButton(onClick = { navigation.parent?.let(onNavigate) }, enabled = navigation.parent != null,
                     modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).testTag("storage-picker-up")) {
-                    Icon(painterResource(R.drawable.ic_storage_up), contentDescription = "Go to parent folder")
+                    Icon(painterResource(R.drawable.ic_storage_up), contentDescription = copy.get(R.string.bkx_picker_go_to_parent_folder_7d4c500))
                 }
                 if (showHistoryButtons && onOpenHistory != null) {
                     IconButton(onClick = { onBack?.invoke() }, enabled = onBack != null && historyEnabled,
                         modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).testTag("storage-picker-history-back")) {
-                        Icon(painterResource(R.drawable.ic_storage_back), contentDescription = "Previous visited folder")
+                        Icon(painterResource(R.drawable.ic_storage_back), modifier = Modifier.scale(scaleX = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -1f else 1f, scaleY = 1f), contentDescription = copy.get(R.string.bkx_picker_previous_visited_folder_0241301))
                     }
                     IconButton(onClick = { onForward?.invoke() }, enabled = onForward != null && historyEnabled,
                         modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).testTag("storage-picker-history-forward")) {
-                        Icon(painterResource(R.drawable.ic_storage_forward), contentDescription = "Next visited folder")
+                        Icon(painterResource(R.drawable.ic_storage_forward), modifier = Modifier.scale(scaleX = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -1f else 1f, scaleY = 1f), contentDescription = copy.get(R.string.bkx_picker_next_visited_folder_7ee9532))
                     }
                 }
                 if (compactHeight) {
                     StorageBreadcrumbStrip(crumbs, scroll, onNavigate, Modifier.weight(1f))
                 } else {
                     TextButton(onClick = onEnterPath, modifier = Modifier.weight(1f).sizeIn(minHeight = 48.dp).testTag("storage-picker-enter-path")) {
-                        Text("Path")
+                        Text(copy.get(R.string.bkx_picker_path_62fa5a5))
                     }
                 }
                 if (favorite != null) StorageFavoriteToggle(favorite, onFavorite)
@@ -114,21 +120,21 @@ internal fun StoragePickerNavigationBar(
     }
     if (showAncestors) AlertDialog(
         onDismissRequest = { showAncestors = false },
-        title = { Text("Folder ancestors") },
+        title = { Text(copy.get(R.string.bkx_picker_folder_ancestors_224ec6a)) },
         text = {
             LazyColumn(Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
                 itemsIndexed(crumbs.dropLast(1), key = { _, crumb -> crumb.path }) { index, crumb ->
                     TextButton(onClick = { showAncestors = false; onNavigate(crumb.path) },
-                        modifier = Modifier.fillMaxWidth().testTag("storage-picker-ancestor-$index")) {
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("storage-picker-ancestor-$index")) {
                         Column(Modifier.fillMaxWidth()) {
-                            Text(crumb.label, style = MaterialTheme.typography.bodyLarge)
+                            Text(copy.crumbLabel(crumb), style = MaterialTheme.typography.bodyLarge)
                             Text(crumb.path, style = MaterialTheme.typography.bodySmall)
                         }
                     }
                 }
             }
         },
-        confirmButton = { TextButton(onClick = { showAncestors = false }) { Text("Close") } },
+        confirmButton = { TextButton(onClick = { showAncestors = false }) { Text(copy.get(R.string.bkx_picker_close_7d9eb7a)) } },
     )
 }
 
@@ -152,40 +158,41 @@ private fun StorageNavigationMenu(
     historyEnabled: Boolean,
     onOpenAncestors: (() -> Unit)?,
 ) {
+    val copy = storageText()
     var menuOpen by remember { mutableStateOf(false) }
     Box(modifier) {
         IconButton(onClick = { menuOpen = true }, modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).testTag("storage-picker-more")) {
-            Icon(painterResource(R.drawable.ic_storage_more), contentDescription = "More navigation options")
+            Icon(painterResource(R.drawable.ic_storage_more), contentDescription = copy.get(R.string.bkx_picker_more_navigation_options_35329d5))
         }
         DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
             if (onOpenHistory != null) {
-                DropdownMenuItem(text = { Text("Back to previous folder") }, enabled = onBack != null && historyEnabled,
+                DropdownMenuItem(text = { Text(copy.get(R.string.bkx_picker_back_to_previous_folder_82b6311)) }, enabled = onBack != null && historyEnabled,
                     onClick = { menuOpen = false; onBack?.invoke() }, modifier = Modifier.testTag("storage-history-menu-back"))
-                DropdownMenuItem(text = { Text("Forward to next folder") }, enabled = onForward != null && historyEnabled,
+                DropdownMenuItem(text = { Text(copy.get(R.string.bkx_picker_forward_to_next_folder_238c494)) }, enabled = onForward != null && historyEnabled,
                     onClick = { menuOpen = false; onForward?.invoke() }, modifier = Modifier.testTag("storage-history-menu-forward"))
-                DropdownMenuItem(text = { Text("Navigation history") }, enabled = historyEnabled,
+                DropdownMenuItem(text = { Text(copy.get(R.string.bkx_picker_navigation_history_8ea697b)) }, enabled = historyEnabled,
                     onClick = { menuOpen = false; onOpenHistory() }, modifier = Modifier.testTag("storage-history-menu-open"))
             }
-            if (onOpenAncestors != null) DropdownMenuItem(text = { Text("Folder ancestors") },
+            if (onOpenAncestors != null) DropdownMenuItem(text = { Text(copy.get(R.string.bkx_picker_folder_ancestors_224ec6a)) },
                 onClick = { menuOpen = false; onOpenAncestors() }, modifier = Modifier.testTag("storage-ancestors-menu-open"))
             if (includePath) DropdownMenuItem(
-                text = { Text("Enter path") },
+                text = { Text(copy.get(R.string.bkx_picker_enter_path_05f855b)) },
                 onClick = { menuOpen = false; onEnterPath() },
                 modifier = Modifier.testTag("storage-picker-enter-path"),
             )
-            if (onOpenFavorites != null) DropdownMenuItem(text = { Text("Favorites") },
+            if (onOpenFavorites != null) DropdownMenuItem(text = { Text(copy.get(R.string.bkx_picker_favorites_7a1f2a8)) },
                 onClick = { menuOpen = false; onOpenFavorites() }, modifier = Modifier.testTag("storage-browser-favorites"))
-            if (onOpenRecent != null) DropdownMenuItem(text = { Text("Recent locations") },
+            if (onOpenRecent != null) DropdownMenuItem(text = { Text(copy.get(R.string.bkx_picker_recent_locations_9a0e60a)) },
                 onClick = { menuOpen = false; onOpenRecent() }, modifier = Modifier.testTag("storage-browser-recent"))
-            if (onOpenViewOptions != null) DropdownMenuItem(text = { Text("View options") },
+            if (onOpenViewOptions != null) DropdownMenuItem(text = { Text(copy.get(R.string.bkx_picker_view_options_1d55ff7)) },
                 enabled = currentPath.isNotBlank(), onClick = { menuOpen = false; onOpenViewOptions() }, modifier = Modifier.testTag("storage-view-options"))
             DropdownMenuItem(
-                text = { Text(if (showHidden) "Hide dotfiles" else "Show dotfiles") },
+                text = { Text(if (showHidden) copy.get(R.string.bkx_picker_hide_dotfiles_6f372c9) else copy.get(R.string.bkx_picker_show_dotfiles_13e0a8d)) },
                 enabled = canToggleHidden,
                 onClick = { menuOpen = false; onToggleHidden() }, modifier = Modifier.testTag("storage-toggle-hidden"),
             )
             DropdownMenuItem(
-                text = { Text(if (refreshing) "Refreshing storage…" else "Refresh storage locations") },
+                text = { Text(if (refreshing) copy.get(R.string.bkx_picker_refreshing_storage_7558b68) else copy.get(R.string.bkx_picker_refresh_storage_locations_1391d9f)) },
                 enabled = !refreshing,
                 onClick = { menuOpen = false; onRefreshLocations() },
             )
@@ -200,8 +207,9 @@ private fun StorageBreadcrumbStrip(
     onNavigate: (String) -> Unit,
     modifier: Modifier,
 ) {
+    val copy = storageText()
     if (crumbs.isEmpty()) {
-        Text("Choose a storage location", modifier = modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+        Text(copy.get(R.string.bkx_picker_choose_a_storage_location_b969eca), modifier = modifier.padding(horizontal = 12.dp, vertical = 8.dp),
             maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
     } else {
         LazyRow(
@@ -211,16 +219,16 @@ private fun StorageBreadcrumbStrip(
         ) {
             itemsIndexed(crumbs, key = { _, crumb -> crumb.path }) { index, crumb ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (index != 0) Text("›", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (index != 0) Text(if (LocalLayoutDirection.current == LayoutDirection.Rtl) "‹" else "›", modifier = Modifier.clearAndSetSemantics {}, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     if (index == crumbs.lastIndex) {
-                        Text(crumb.label, modifier = Modifier.widthIn(max = 240.dp).padding(horizontal = 12.dp, vertical = 8.dp)
-                            .testTag("storage-picker-current-crumb").semantics { contentDescription = "Current folder: ${crumb.path}" },
+                        Text(copy.crumbLabel(crumb), modifier = Modifier.widthIn(max = 240.dp).padding(horizontal = 12.dp, vertical = 8.dp)
+                            .testTag("storage-picker-current-crumb").semantics { contentDescription = copy.get(R.string.bkx_picker_fmt_current_folder_path, crumb.path) },
                             maxLines = 1, overflow = TextOverflow.Ellipsis,
                             style = MaterialTheme.typography.labelLarge)
                     } else {
                         TextButton(onClick = { onNavigate(crumb.path) }, modifier = Modifier.widthIn(min = 48.dp, max = 240.dp).sizeIn(minHeight = 48.dp)
-                            .testTag("storage-picker-crumb-$index").semantics { contentDescription = "Open ${crumb.path}" }) {
-                            Text(crumb.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            .testTag("storage-picker-crumb-$index").semantics { contentDescription = copy.get(R.string.bkx_picker_fmt_open_path, crumb.path) }) {
+                            Text(copy.crumbLabel(crumb), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
@@ -231,9 +239,10 @@ private fun StorageBreadcrumbStrip(
 
 @Composable
 internal fun StorageFavoriteToggle(action: StorageFavoriteAction, onToggle: () -> Unit) {
+    val copy = storageText()
     IconButton(onClick = onToggle, enabled = action.enabled,
-        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).testTag("storage-current-favorite").semantics { selected = action.pinned; stateDescription = if (action.pinned) "Favorite" else "Not a favorite" }) {
+        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).testTag("storage-current-favorite").semantics { selected = action.pinned; stateDescription = if (action.pinned) copy.get(R.string.bkx_picker_favorite_ea713ec) else copy.get(R.string.bkx_picker_not_a_favorite_aa73e3e) }) {
         Icon(painterResource(if (action.pinned) R.drawable.ic_storage_star_filled else R.drawable.ic_storage_star),
-            contentDescription = action.label)
+            contentDescription = copy.fixed(action.label))
     }
 }

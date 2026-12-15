@@ -24,6 +24,11 @@ internal data class StorageLocationItem(
     val enabled: Boolean,
     val current: Boolean,
     val details: List<String>,
+    val access: StorageAccessPresentation? = null,
+    val freeBytes: Long? = null,
+    val fileLimitRelevant: Boolean = false,
+    val maxFileBytes: Long? = null,
+    val rootFallbackLabel: Boolean = false,
 )
 
 /** Pure presentation projection of the existing operation-specific catalog. Never creates an
@@ -76,9 +81,11 @@ internal object StoragePickerLocationPolicy {
             val observed = state.storageCatalog.singleOrNull { it.endpoint == endpoint }
             val fresh = !state.catalogRefreshing && !(endpoint is StorageEndpoint.RemovableVolume && state.volumeVerificationPending)
             val report = observed?.capabilities?.takeIf { fresh && choice.enabled }
+            val access = StorageAccessPolicy.catalog(state, choice)
+            val fileLimitRelevant = choice.destination && endpoint is StorageEndpoint.RemovableVolume && choice.enabled
             val details = buildList {
                 if (kind == null) add(choice.path)
-                StorageAccessPolicy.catalog(state, choice)?.let { access -> add(access.summary) }
+                access?.let { add(it.summary) }
                 choice.unavailableReason?.let { add(it) }
                 report?.freeBytes?.let { bytes ->
                     val units = listOf("B", "KiB", "MiB", "GiB", "TiB")
@@ -88,11 +95,12 @@ internal object StoragePickerLocationPolicy {
                     val amount = if (index == 0) "$bytes B" else String.format(java.util.Locale.ROOT, "%.1f %s", value, units[index])
                     add("Observed free space: $amount")
                 }
-                if (choice.destination && endpoint is StorageEndpoint.RemovableVolume && choice.enabled) {
+                if (fileLimitRelevant) {
                     add(report?.maxFileBytes?.let { "Maximum file: $it bytes" } ?: "File size limit unknown")
                 }
             }
-            StorageLocationItem(choice, section, observed?.label ?: choice.label, kind, enabled(choice), choice == current, details)
+            StorageLocationItem(choice, section, observed?.label ?: choice.label, kind, enabled(choice), choice == current, details,
+                access, report?.freeBytes, fileLimitRelevant, report?.maxFileBytes, observed?.rootFallbackLabel == true)
         }
     }
 }

@@ -146,6 +146,7 @@ data class StorageCatalogEntry(
     val label: String,
     val capabilities: StorageCapabilityReport,
     val persistedGrant: PersistedGrantObservation? = null,
+    val rootFallbackLabel: Boolean = false,
 ) {
     init {
         require(label.isNotBlank())

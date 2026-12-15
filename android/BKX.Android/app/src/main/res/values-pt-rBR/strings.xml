@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">BKX</string>
+    <string name="tasker_plugin_name">Automação BKX</string>
+    <string name="tasker_event_plugin_name">Evento BKX</string>
+    <string name="tasker_state_plugin_name">Estado BKX</string>
+    <string name="tasker_event_type">Evento</string>
+    <string name="tasker_state_type">Estado</string>
+    <string name="tasker_filter_operation">Filtro de operação</string>
+    <string name="tasker_filter_remote">Filtro de armazenamento</string>
+    <string name="tasker_filter_remote_name">Nome do remoto rclone</string>
+    <string name="tasker_filter_request_id">Padrão do ID da solicitação</string>
+    <string name="tasker_filter_error_code">Filtro do código de erro</string>
+    <string name="tasker_filter_job_id">ID da tarefa salva</string>
+    <string name="tasker_filter_repository_id">ID do repositório</string>
+    <string name="tasker_filter_snapshot_id">ID do snapshot</string>
+    <string name="tasker_progress_cadence">Frequência de progresso</string>
+</resources>

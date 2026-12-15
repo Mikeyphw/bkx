@@ -1,5 +1,7 @@
 package com.mikeyphw.bkx.android.feature.home
 
+import com.mikeyphw.bkx.android.R
+
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -52,6 +54,7 @@ internal fun StoragePickerLayout(
     canConfirmBatch: Boolean = false,
     onConfirmBatch: () -> Unit = {},
 ) {
+    val copy = storageText()
     Surface(modifier = modifier.fillMaxSize().testTag("storage-picker-screen"), color = MaterialTheme.colorScheme.surface) {
         BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
             val viewportHeightDp = maxHeight.value
@@ -67,11 +70,11 @@ internal fun StoragePickerLayout(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(title, modifier = Modifier.weight(1f).semantics { heading() },
+                    Text(copy.fixed(title), modifier = Modifier.weight(1f).semantics { heading() },
                         style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     if (viewport != StoragePickerViewport.Expanded) {
                         TextButton(onClick = onToggleLocations, modifier = Modifier.heightIn(min = 48.dp).testTag("storage-picker-switch-pane")) {
-                            Text(if (viewport == StoragePickerViewport.Locations) "Browse" else "Locations")
+                            Text(if (viewport == StoragePickerViewport.Locations) copy.get(R.string.bkx_picker_browse_3227aa9) else copy.get(R.string.bkx_picker_locations_95c6117))
                         }
                     }
                 }
@@ -95,23 +98,23 @@ internal fun StoragePickerLayout(
                             Text(currentFolderLabel, style = MaterialTheme.typography.labelMedium,
                                 maxLines = 2, overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.fillMaxWidth().testTag("storage-picker-confirmation-path")
-                                    .semantics { contentDescription = "Selected folder: $currentFolderLabel" })
+                                    .semantics { contentDescription = copy.get(R.string.bkx_picker_fmt_folder_path_selected, currentFolderLabel) })
                         }
                         val cancel: @Composable (Modifier) -> Unit = { actionModifier ->
                             TextButton(onClick = onCancel, modifier = actionModifier.heightIn(min = 48.dp).testTag("storage-picker-cancel")) {
-                                Text(if (batchMode) "Exit selection" else "Cancel")
+                                Text(if (batchMode) copy.get(R.string.bkx_picker_exit_selection_22206bc) else copy.get(R.string.bkx_picker_cancel_19766ed))
                             }
                         }
                         val confirm: @Composable (Modifier) -> Unit = { actionModifier ->
                             if (viewport.showsBrowser && batchMode) {
                                 Button(onClick = onConfirmBatch, enabled = canConfirmBatch,
                                     modifier = actionModifier.heightIn(min = 48.dp).testTag("storage-picker-confirm-batch")) {
-                                    Text("Add $batchCount sources")
+                                    Text(copy.quantity(R.plurals.bkx_picker_plural_add_sources, batchCount))
                                 }
                             } else if (viewport.showsFolderAction(allowFolderSelection)) {
                                 Button(onClick = onUseFolder, enabled = canUseFolder,
                                     modifier = actionModifier.heightIn(min = 48.dp).testTag("storage-picker-confirm-folder")) {
-                                    Text(folderActionLabel)
+                                    Text(copy.fixed(folderActionLabel))
                                 }
                             }
                         }

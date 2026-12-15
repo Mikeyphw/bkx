@@ -160,7 +160,7 @@ class AndroidStorageAccessManager(
                 restrictedWriteReason = writeReason,
                 observation = observation,
                 rootFallbackAvailable = fallback,
-            )))
+            ), rootFallbackLabel = fallback))
         }
         // URI grants are owned by Android; a grant is not proof of provider reachability.
         runCatching { appContext.contentResolver.persistedUriPermissions }.getOrDefault(emptyList()).forEach { grant ->

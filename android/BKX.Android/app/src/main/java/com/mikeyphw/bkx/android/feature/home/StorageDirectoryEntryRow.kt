@@ -1,5 +1,13 @@
 package com.mikeyphw.bkx.android.feature.home
 
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.draw.scale
+
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.selection.toggleable
@@ -53,28 +61,33 @@ internal fun StorageDirectoryEntryRow(
     showMetadata: Boolean = true,
     thumbnailLoader: StorageThumbnailLoader? = null,
 ) {
+    val copy = storageText()
     val row = StorageDirectoryRowPolicy.resolve(entry, state)
     val togglesFile = batchMode && row.action == StorageEntryAction.Choose
     val folderCheckbox = batchMode && row.action == StorageEntryAction.Navigate
     val enabled = if (togglesFile) batchEligible else row.action != StorageEntryAction.None &&
         (row.action != StorageEntryAction.Choose || selectionEnabled)
-    val actionLabel = if (togglesFile) { if (checked) "Remove from selection" else "Select file" } else when (row.action) {
-        StorageEntryAction.Navigate -> "Open folder"
-        StorageEntryAction.Choose -> StorageSelectionUiPolicy.fileAction(state.target)
+    val actionLabel = if (togglesFile) { if (checked) copy.get(R.string.bkx_picker_remove_from_selection_b9180d6) else copy.get(R.string.bkx_picker_select_file_5928602) } else when (row.action) {
+        StorageEntryAction.Navigate -> copy.get(R.string.bkx_picker_open_folder_6a90840)
+        StorageEntryAction.Choose -> copy.fixed(StorageSelectionUiPolicy.fileAction(state.target))
         StorageEntryAction.None -> null
     }
     val textColor = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
     val iconColor = if (enabled && row.glyph == StorageEntryGlyph.Folder) MaterialTheme.colorScheme.primary else textColor
     val details = buildList {
+        if (!enabled && row.unavailable == null) add(copy.get(R.string.bkx_picker_fmt_entry_unavailable))
         if (showMetadata) {
-            add(row.kindLabel)
-            row.sizeBytes?.let { add(formatBytes(it)) }
-            row.modifiedAtEpochMillis?.let { add(formatTime(it)) }
+            add(copy.fixed(row.kindLabel))
+            row.sizeBytes?.let { add(copy.bytes(it)) }
+            row.modifiedAtEpochMillis?.let { add(copy.time(it)) }
         }
-        row.unavailable?.let { add(it) } // Never hide access or freshness warnings.
+        row.unavailable?.let { add(copy.fixed(it)) } // Never hide access or freshness warnings.
     }.joinToString(" · ")
     val interaction = Modifier.testTag("storage-entry:${entry.path}")
-        .semantics { contentDescription = "${row.kindLabel}: ${entry.path}" }
+        .semantics {
+            contentDescription = copy.get(R.string.bkx_picker_fmt_entry_description, copy.fixed(row.kindLabel), entry.path)
+            if (!enabled) stateDescription = row.unavailable?.let(copy::fixed) ?: copy.get(R.string.bkx_picker_fmt_entry_unavailable)
+        }
         .then(if (togglesFile) Modifier.toggleable(value = checked, enabled = enabled, role = Role.Checkbox,
             onValueChange = { onToggle() }) else Modifier.clickable(enabled = enabled, role = Role.Button, onClickLabel = actionLabel) {
             when (row.action) {
@@ -91,16 +104,16 @@ internal fun StorageDirectoryEntryRow(
     }
     val title: @Composable () -> Unit = {
         Text(entry.name.ifBlank { entry.path }, style = MaterialTheme.typography.bodyLarge, color = textColor,
-            maxLines = 2, overflow = TextOverflow.Ellipsis)
+            maxLines = StoragePickerAccessibilityPolicy.nameLines(LocalDensity.current.fontScale), overflow = TextOverflow.Ellipsis)
         if (details.isNotEmpty()) Text(details, style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis)
-        if (!batchMode && selectionEnabled && row.action == StorageEntryAction.Choose) Text(StorageSelectionUiPolicy.fileAction(state.target),
+            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = StoragePickerAccessibilityPolicy.detailLines(LocalDensity.current.fontScale), overflow = TextOverflow.Ellipsis)
+        if (!batchMode && selectionEnabled && row.action == StorageEntryAction.Choose) Text(copy.fixed(StorageSelectionUiPolicy.fileAction(state.target)),
             color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
     }
     val folderToggle: @Composable () -> Unit = {
         Checkbox(checked = checked, onCheckedChange = { onToggle() }, enabled = batchEligible,
-            modifier = Modifier.testTag("storage-folder-check:${entry.path}").semantics {
-                contentDescription = if (checked) "Remove folder ${entry.name} from selection" else "Select folder ${entry.name}"
+            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).testTag("storage-folder-check:${entry.path}").semantics {
+                contentDescription = copy.get(if (checked) R.string.bkx_picker_fmt_remove_folder_name else R.string.bkx_picker_fmt_select_folder_name, entry.name.ifBlank { entry.path })
             })
     }
     val preview: @Composable () -> Unit = {
@@ -130,7 +143,7 @@ internal fun StorageDirectoryEntryRow(
                     if (togglesFile) Checkbox(checked = checked, onCheckedChange = null, enabled = enabled)
                     else if (row.action == StorageEntryAction.Navigate && !folderCheckbox)
                         Icon(painterResource(R.drawable.ic_storage_chevron), contentDescription = null,
-                            modifier = Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            modifier = Modifier.size(20.dp).scale(scaleX = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -1f else 1f, scaleY = 1f), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 if (folderCheckbox) folderToggle()
             }
@@ -146,7 +159,7 @@ internal fun StorageDirectoryEntryRow(
             }
             if (folderCheckbox) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 folderToggle()
-                Text("Select folder", style = MaterialTheme.typography.labelSmall)
+                Text(copy.get(R.string.bkx_picker_select_folder_2ed6bf9), modifier = Modifier.weight(1f).padding(end = 8.dp).clearAndSetSemantics {}, style = MaterialTheme.typography.labelSmall)
             }
         }
     }

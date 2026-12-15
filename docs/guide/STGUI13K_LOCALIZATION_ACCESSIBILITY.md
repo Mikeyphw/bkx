@@ -1,0 +1,15 @@
+# STGUI13K — Storage picker localization and accessibility
+
+## Scope and acceptance audit
+
+The roadmap identifies localization and remaining accessibility improvements. No additional locale list is specified; this implementation selects English (default) and Brazilian Portuguese. Scope is the shared storage picker, not a claim that all app screens or arbitrary transport diagnostics are translated. Presentation must not change route identities, storage permissions, selection admission, or operation dispatch.
+
+| Requirement | Implementation and integration | Positive and negative evidence | Disposition |
+|---|---|---|---|
+| Localized picker copy | `StorageText`, paired `bkx_storage_picker.xml`, localized resource entries for existing app resource files; picker layout, navigation, row, view, library, diagnostics, selection and recovery presentations | Resource keys/types, plural forms and format arguments checked in both locales, all picker resource references resolved; Android resource test added | Static contract verified; Android resource compilation and runtime locale switching pending |
+| Counts and metadata | Android plurals; locale number/date/byte formatter; exact file limit and raw path retained | Locale formatting and exact limit tests, structured catalog/access projections | JVM policy verified; device display pending |
+| Stable names and access truth | Typed catalog fallback marker, localized catalog details and internal-root crumb marker; names, paths, raw diagnostics and provider identities unchanged; no change to source selection events | Identically named folder and fallback-label negative tests; existing route, basket, recovery and history tests | JVM policy verified; actual Android catalog integration pending |
+| Scalable directory layout | Adaptive font-aware grid widths, increased name/detail line budgets, full path in semantics; independent folder toggle with minimum 48 dp target | Font scale and invalid scale tests; 200% RTL Compose test added | Policy verified; actual layout, focus and touch behavior pending |
+| Accessible interaction | Localized labels, disabled-state explanations, selected and expanded state, polite live regions, RTL directional icon mirroring, decorative separators hidden; separate folder navigation and selection | Existing behavior regressions; new RTL selection instrumentation test added | Source candidate implemented; TalkBack, hardware keyboard, contrast and physical-device verification pending |
+
+The targeted JVM harness exercises actual Kotlin policy/model sources with JUnit and annotation-only shims. It does not compile Compose/Android framework code. The XML contract validates static resources, not AAPT resource processing. No hosted or device result is claimed for this candidate. Unknown OS/provider/transport diagnostics remain raw, and opaque user labels are not translated. No known failing host case is deferred; Android integration and full acceptance remain unverified. STGUI14 should exercise the cumulative integration, with actual Android qualification required before a claim of completion. No publication is requested.

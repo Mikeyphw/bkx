@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="bkx_truth_engine_checking">O BKX ainda não terminou de verificar se o motor está pronto.</string>
+    <string name="bkx_truth_engine_verified">Motor verificado</string>
+    <string name="bkx_truth_engine_root_verified">Motor verificado com root</string>
+    <string name="bkx_truth_drive_verified">Google Drive verificado</string>
+    <string name="bkx_gate_backend_unverified">A prontidão do motor do BKX ainda não foi verificada.</string>
+    <string name="bkx_gate_operation_busy">Outra operação do BKX está ativa. Aguarde a conclusão ou cancele-a antes de iniciar esta ação.</string>
+    <string name="bkx_a11y_status_changed">Estado alterado</string>
+    <string name="bkx_a11y_progress_updated">Progresso atualizado</string>
+</resources>

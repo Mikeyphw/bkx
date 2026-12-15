@@ -16,6 +16,7 @@ internal data class StorageAccessPresentation(
     val route: String,
     val status: StorageAccessStatus,
     val detail: String,
+    val detailParts: List<String> = listOf(detail),
 ) {
     val summary: String get() = "$route · ${status.label}"
     val lines: List<String> get() = listOf(summary, detail)
@@ -51,7 +52,7 @@ internal object StorageAccessPolicy {
             target.editor -> StorageAccessStatus.RetentionRequired to "Requires retained read permission."
             else -> StorageAccessStatus.RetentionPossible to "Reusable only if Android grants and BKX retains permission."
         }
-        return StorageAccessPresentation(providerRoute(target, kind), status, "$permission ${providerDetail(target, kind)}")
+        return StorageAccessPresentation(providerRoute(target, kind), status, "$permission ${providerDetail(target, kind)}", listOf(permission, providerDetail(target, kind)))
     }
 
     private fun provider(target: FilesystemSelectionTarget, kind: PickerProviderKind, report: StorageCatalogEntry?,
@@ -72,7 +73,9 @@ internal object StorageAccessPolicy {
             StorageAccessStatus.NotVerified -> "No unambiguous retained grant observation. Access must be checked."
             else -> "Permission was observed, not successful provider access. ${providerDetail(target, kind)}"
         }
-        return StorageAccessPresentation(providerRoute(target, kind), status, detail)
+        return StorageAccessPresentation(providerRoute(target, kind), status, detail,
+            if (status in setOf(StorageAccessStatus.RetainedRead, StorageAccessStatus.RetainedReadWrite))
+                listOf("Permission was observed, not successful provider access.", providerDetail(target, kind)) else listOf(detail))
     }
 
     private fun pathRoute(endpoint: StorageEndpoint): String = when (endpoint.route) {
@@ -104,7 +107,8 @@ internal object StorageAccessPolicy {
         }
         val routeDetail = if (endpoint.route == StorageRoute.Native && status in setOf(StorageAccessStatus.NotVerified, StorageAccessStatus.ObservedListing))
             "$detail Root fallback may be used if configured." else detail
-        return StorageAccessPresentation(pathRoute(endpoint), status, routeDetail)
+        return StorageAccessPresentation(pathRoute(endpoint), status, routeDetail,
+            if (routeDetail == detail) listOf(detail) else listOf(detail, "Root fallback may be used if configured."))
     }
 
     fun catalog(state: FilesystemBrowserUiState, choice: StoragePickerChoice): StorageAccessPresentation? {

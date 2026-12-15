@@ -34,7 +34,9 @@ object StorageSelectionBehaviorCases {
             s.copy(entries = listOf(a, a, b)), s.copy(folderOnlyOverride = true))) {
             check(runCatching { NativeBackupBatchPolicy.apply(bad, draft, batch(a,b)) }.isFailure)
         }
-        for (bad in listOf(folder, link, a.copy(path = "$root/sub/a.txt"))) {
+        check(NativeBackupBatchPolicy.eligible(s, draft, folder))
+        check(NativeBackupBatchPolicy.apply(s, draft, batch(a, folder)).filesystemSources == listOf(a.path, folder.path))
+        for (bad in listOf(link, a.copy(path = "$root/sub/a.txt"))) {
             check(!NativeBackupBatchPolicy.eligible(s, draft, bad))
             check(runCatching { NativeBackupBatchPolicy.apply(s, draft, batch(a,bad)) }.isFailure)
         }

@@ -27,16 +27,17 @@ object NativeBackupBatchPolicy {
 
     private fun alreadyAdded(draft: BackupPlanDraft, path: String): Boolean =
         draft.sources.any { source -> source.filesystemPath?.let {
-            NativeSelectionBasket.identity(AndroidPathPolicy.canonicalize(it)) == NativeSelectionBasket.identity(path)
+            NativeSelectionBasket.overlaps(AndroidPathPolicy.canonicalize(it), path)
         } == true || source.identity == "path:$path" }
 
     fun remaining(draft: BackupPlanDraft): Int = (MAX_BACKUP_SOURCES -
         draft.sources.count { it.kind == BackupSourceKind.Filesystem }).coerceIn(0, MAX_BACKUP_SOURCES)
 
     fun eligible(state: FilesystemBrowserUiState, draft: BackupPlanDraft, entry: FilesystemBrowserEntry): Boolean =
-        available(state) && entry.kind == FilesystemEntryKind.File && validPath(state, entry.path) &&
+        available(state) && entry.selectable && validPath(state, entry.path) &&
             AndroidPathPolicy.canonicalize(entry.path).substringBeforeLast('/', "").ifEmpty { "/" } == AndroidPathPolicy.canonicalize(state.currentPath) &&
-            state.uniqueEntry(entry.path) == entry && state.canSelect(entry.path, false) &&
+            state.uniqueEntry(entry.path) == entry &&
+            (entry.kind == FilesystemEntryKind.Directory || state.canSelect(entry.path, false)) &&
             !alreadyAdded(draft, entry.path)
 
     /** Validate the basket envelope and every independent path before dispatching stat requests.
@@ -47,10 +48,10 @@ object NativeBackupBatchPolicy {
             state.target == FilesystemSelectionTarget.BackupSource && !state.folderOnly && state.listingCurrent &&
             !state.volumeVerificationPending && !state.basketVerificationPending) { "Selection is no longer current. Reopen the folder and review the basket." }
         require(draft.sources.all { it.kind == BackupSourceKind.Filesystem }) { "Remove the incompatible source before adding files." }
-        require(batch.entries.isNotEmpty() && batch.entries.size <= remaining(draft)) { "Choose no more than ${remaining(draft)} additional files." }
-        require(batch.entries.map { NativeSelectionBasket.identity(it.path) }.distinct().size == batch.entries.size) { "A file appears more than once in the basket." }
-        require(batch.entries.all { it.kind == FilesystemEntryKind.File && validPath(state, it.path) && !alreadyAdded(draft, it.path) }) {
-            "A selected file is unavailable, unsupported or already added. Review the basket."
+        require(batch.entries.isNotEmpty() && batch.entries.size <= remaining(draft)) { "Choose no more than ${remaining(draft)} additional sources." }
+        NativeSelectionBasket.requireDisjoint(batch.entries) { it.path }
+        require(batch.entries.all { it.selectable && validPath(state, it.path) && !alreadyAdded(draft, it.path) }) {
+            "A selected source is unavailable, unsupported or overlaps an existing source. Review the basket."
         }
         return batch.entries.toList()
     }
@@ -60,9 +61,9 @@ object NativeBackupBatchPolicy {
         observations: List<FilesystemBrowserEntry>): BackupPlanDraft {
         val expected = prepareBasket(state, draft, batch)
         require(observations.size == expected.size && expected.zip(observations).all { (selected, actual) ->
-            NativeSelectionBasket.matchesObservation(selected.path, selected.sizeBytes, selected.modifiedAtEpochMillis,
-                actual.path, actual.kind == FilesystemEntryKind.File, actual.sizeBytes, actual.modifiedAtEpochMillis)
-        }) { "A selected file changed or could not be verified. Remove it and select it again." }
+            actual.selectable && NativeSelectionBasket.matchesEntryObservation(selected.path, selected.sizeBytes, selected.modifiedAtEpochMillis,
+                selected.kind == FilesystemEntryKind.Directory, actual.path, actual.kind == FilesystemEntryKind.Directory, actual.sizeBytes, actual.modifiedAtEpochMillis)
+        }) { "A selected source changed or could not be verified. Remove it and select it again." }
         return draft.addSources(expected.map { BackupSourceSelection("path:${it.path}", it.path.substringAfterLast('/').ifBlank { it.path }, it.path) })
     }
 
@@ -71,8 +72,9 @@ object NativeBackupBatchPolicy {
         require(batch.requestId == state.requestId && batch.directory == state.currentPath && batch.showHidden == state.showHidden && available(state)) {
             "Selection is no longer current. Select the files again."
         }
-        require(batch.entries.isNotEmpty() && batch.entries.size <= remaining(draft)) { "Choose no more than ${remaining(draft)} additional files." }
+        require(batch.entries.isNotEmpty() && batch.entries.size <= remaining(draft)) { "Choose no more than ${remaining(draft)} additional sources." }
         require(batch.entries.all { eligible(state, draft, it) }) { "A selected file is no longer available or was already added." }
+        NativeSelectionBasket.requireDisjoint(batch.entries) { it.path }
         val items = batch.entries.map { BackupSourceSelection("path:${it.path}", it.path.substringAfterLast('/').ifBlank { it.path }, it.path) }
         return draft.addSources(items)
     }

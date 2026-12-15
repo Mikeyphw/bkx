@@ -1878,7 +1878,7 @@ class BkxAppViewModel(
         val policy = com.mikeyphw.bkx.android.core.files.NativeBackupBatchPolicy
         val draft = current.backupPlanning.draft
         val selected = runCatching { policy.prepareBasket(current.filesystemBrowser, draft, batch) }.getOrElse { error ->
-            _state.update { it.copy(filesystemBrowser = it.filesystemBrowser.copy(basketValidationError = error.message ?: "Invalid file selection.")) }
+            _state.update { it.copy(filesystemBrowser = it.filesystemBrowser.copy(basketValidationError = error.message ?: "Invalid source selection.")) }
             return
         }
         val generation = filesystemListingSequence.get()
@@ -1899,12 +1899,14 @@ class BkxAppViewModel(
                     if (!active()) return@launch
                     val result = (outcome as? OperationOutcome.Completed)?.result
                     val artifact = result?.artifacts?.singleOrNull()
-                    require(result != null && result.requestId == request.requestId && result.status == BridgeResultStatus.Success && artifact != null && artifact.label == "file" && artifact.path == entry.path) {
+                    val expectedDirectory = entry.kind == FilesystemEntryKind.Directory
+                    val expectedLabel = if (expectedDirectory) "directory" else "file"
+                    require(result != null && result.requestId == request.requestId && result.status == BridgeResultStatus.Success && artifact != null && artifact.label == expectedLabel && artifact.path == entry.path) {
                         "Could not verify ${entry.name}. Remove it or select it again."
                     }
                     val verified = requireNotNull(artifact)
-                    require(com.mikeyphw.bkx.android.core.files.NativeSelectionBasket.matchesObservation(entry.path, entry.sizeBytes, entry.modifiedAtEpochMillis,
-                        verified.path, verified.label == "file", verified.sizeBytes, verified.modifiedAtEpochMillis)) { "${entry.name} changed. Remove it and select it again." }
+                    require(com.mikeyphw.bkx.android.core.files.NativeSelectionBasket.matchesEntryObservation(entry.path, entry.sizeBytes, entry.modifiedAtEpochMillis,
+                        expectedDirectory, verified.path, verified.label == "directory", verified.sizeBytes, verified.modifiedAtEpochMillis)) { "${entry.name} changed. Remove it and select it again." }
                     observations += entry.copy(path = verified.path, sizeBytes = verified.sizeBytes, modifiedAtEpochMillis = verified.modifiedAtEpochMillis)
                 }
                 if (!active()) return@launch
@@ -1916,7 +1918,7 @@ class BkxAppViewModel(
                 _state.update { it.copy(filesystemBrowser = FilesystemBrowserUiState()) }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) {
-                if (active()) _state.update { it.copy(filesystemBrowser = it.filesystemBrowser.copy(basketValidationError = error.message ?: "Unable to verify the selected files.")) }
+                if (active()) _state.update { it.copy(filesystemBrowser = it.filesystemBrowser.copy(basketValidationError = error.message ?: "Unable to verify the selected sources.")) }
             } finally {
                 if (storageRequestActive(batch.requestId) && generation == filesystemListingSequence.get()) {
                     filesystemBasketValidationJob = null

@@ -68,4 +68,21 @@ class StorageSelectionInstrumentationTest {
                 events.filterIsInstance<BkxHomeEvent.SelectNativeBackupBatch>())
         }
     }
+    @Test fun folderCheckboxSelectsWithoutNavigatingAndBulkInvertsShownRows() {
+        val folder = FilesystemBrowserEntry("$root/sub", "sub", FilesystemEntryKind.Directory)
+        val model = state().copy(entries = listOf(folder,a,b))
+        val events = mutableListOf<BkxHomeEvent>()
+        composeRule.setContent { MaterialTheme { FilesystemBrowserDialog(model, { events.add(it) }, backupDraft = BackupPlanDraft()) } }
+        composeRule.onNodeWithTag("storage-batch-start").performClick()
+        composeRule.onNodeWithTag("storage-picker-directory-list").performScrollToIndex(2)
+        composeRule.onNodeWithTag("storage-folder-check:${folder.path}", useUnmergedTree = true).performClick().assertIsOn()
+        composeRule.runOnIdle { assertEquals(emptyList<BkxHomeEvent.NavigateFilesystem>(), events.filterIsInstance<BkxHomeEvent.NavigateFilesystem>()) }
+        composeRule.onNodeWithTag("storage-picker-directory-list").performScrollToIndex(0)
+        composeRule.onNodeWithTag("storage-batch-invert-visible").performClick()
+        composeRule.onNodeWithTag("storage-picker-confirm-batch").performClick()
+        composeRule.runOnIdle {
+            assertEquals(listOf(BkxHomeEvent.SelectNativeBackupBatch(NativeBackupBatch("selection-test", root, true, listOf(a,b)))),
+                events.filterIsInstance<BkxHomeEvent.SelectNativeBackupBatch>())
+        }
+    }
 }

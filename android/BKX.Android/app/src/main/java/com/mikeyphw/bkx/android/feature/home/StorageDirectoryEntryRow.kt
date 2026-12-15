@@ -42,6 +42,7 @@ internal fun StorageDirectoryEntryRow(
 ) {
     val row = StorageDirectoryRowPolicy.resolve(entry, state)
     val togglesFile = batchMode && row.action == StorageEntryAction.Choose
+    val folderCheckbox = batchMode && row.action == StorageEntryAction.Navigate
     val enabled = if (togglesFile) batchEligible else row.action != StorageEntryAction.None
     val actionLabel = if (togglesFile) { if (checked) "Remove from selection" else "Select file" } else when (row.action) {
         StorageEntryAction.Navigate -> "Open folder"
@@ -82,6 +83,11 @@ internal fun StorageDirectoryEntryRow(
             }
             if (togglesFile) {
                 Checkbox(checked = checked, onCheckedChange = null, enabled = enabled)
+            } else if (folderCheckbox) {
+                Checkbox(checked = checked, onCheckedChange = { onToggle() }, enabled = batchEligible,
+                    modifier = Modifier.testTag("storage-folder-check:${entry.path}").semantics {
+                        contentDescription = if (checked) "Remove folder ${entry.name} from selection" else "Select folder ${entry.name}"
+                    })
             } else when (row.action) {
                 StorageEntryAction.Navigate -> Icon(painterResource(R.drawable.ic_storage_chevron), contentDescription = null,
                     modifier = Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)

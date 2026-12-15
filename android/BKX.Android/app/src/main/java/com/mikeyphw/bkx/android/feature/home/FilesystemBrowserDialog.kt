@@ -173,7 +173,8 @@ fun FilesystemBrowserDialog(
     var batchMode by remember(state.requestId, target) { mutableStateOf(false) }
     var batchEntries by remember(state.requestId, target) { mutableStateOf<List<FilesystemBrowserEntry>>(emptyList()) }
     var showBasket by remember(state.requestId, target) { mutableStateOf(false) }
-    fun clearBatch() { batchMode = false; batchEntries = emptyList(); showBasket = false }
+    var bulkSelectionError by remember(state.requestId, target) { mutableStateOf<String?>(null) }
+    fun clearBatch() { batchMode = false; batchEntries = emptyList(); showBasket = false; bulkSelectionError = null }
     val providerIdle = !providerBusy && pendingTree == null && pendingDocument == null
     val providerAvailable = providerIdle && !batchMode && !state.basketVerificationPending
     val navigation = StoragePickerNavigationPolicy.resolve(state)
@@ -257,6 +258,18 @@ fun FilesystemBrowserDialog(
     }
     val selectedKeys = remember(batchEntries) { batchEntries.mapTo(mutableSetOf()) { NativeSelectionBasket.identity(it.path) } }
     val batchRemaining = backupDraft?.let(NativeBackupBatchPolicy::remaining) ?: 0
+    fun updateBasket(candidate: () -> List<FilesystemBrowserEntry>) {
+        if (!batchActive || state.basketVerificationPending) return
+        try {
+            batchEntries = NativeSelectionBasket.requireDisjoint(candidate()) { it.path }
+            bulkSelectionError = null
+        } catch (error: IllegalArgumentException) {
+            bulkSelectionError = error.message ?: "Selection cannot be added."
+        }
+    }
+    fun bulkSelect(invert: Boolean) = updateBasket {
+        NativeSelectionBasket.bulk(batchEntries, directoryView.entries.filter { it in eligibleBatchEntries }, batchRemaining, invert) { it.path }
+    }
     val canConfirmBatch = batchActive && resultsAvailable && providerIdle && !state.basketVerificationPending && backupDraft != null &&
         runCatching { NativeBackupBatchPolicy.prepareBasket(state, backupDraft, NativeBackupBatch(state.requestId, state.currentPath, state.showHidden, batchEntries)) }.isSuccess
 
@@ -477,14 +490,20 @@ fun FilesystemBrowserDialog(
                             Text("${batchEntries.size} selected · ${(batchRemaining - batchEntries.size).coerceAtLeast(0)} remaining", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
                             TextButton(onClick = { showBasket = true }, enabled = !state.basketVerificationPending, modifier = Modifier.testTag("storage-basket-review")) { Text("Review") }
                         }
-                        Text("Browse other folders to add files. Your basket stays selected. Exit selection to use the Android picker or choose a folder.", style = MaterialTheme.typography.bodySmall)
+                        Text("Select files or folder checkboxes. Tap a folder name to open it. A selected folder is one backup source.", style = MaterialTheme.typography.bodySmall)
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            TextButton(onClick = { bulkSelect(false) }, enabled = canBatch && eligibleBatchEntries.isNotEmpty(), modifier = Modifier.weight(1f).testTag("storage-batch-select-visible")) { Text("Select visible") }
+                            TextButton(onClick = { bulkSelect(true) }, enabled = canBatch && eligibleBatchEntries.isNotEmpty(), modifier = Modifier.weight(1f).testTag("storage-batch-invert-visible")) { Text("Invert visible") }
+                        }
+                        Text(if (directoryView.more) "Bulk actions affect eligible loaded results only; more pages are available." else "Bulk actions affect eligible displayed results only; other folders stay selected.", style = MaterialTheme.typography.bodySmall)
+                        bulkSelectionError?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.testTag("storage-batch-bulk-error")) }
                         if (state.basketVerificationPending) {
                             androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())
-                            Text("Verifying selected files…", modifier = Modifier.testTag("storage-basket-verifying"))
+                            Text("Verifying selected sources…", modifier = Modifier.testTag("storage-basket-verifying"))
                         }
                         state.basketValidationError?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.testTag("storage-basket-error")) }
                     } else if (canBatch && eligibleBatchEntries.isNotEmpty()) {
-                        TextButton(onClick = { batchMode = true }, modifier = Modifier.testTag("storage-batch-start")) { Text("Select multiple files") }
+                        TextButton(onClick = { batchMode = true }, modifier = Modifier.testTag("storage-batch-start")) { Text("Select files and folders") }
                     }
                     storageLibraryError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     if (pendingRepair != null) {
@@ -569,7 +588,7 @@ fun FilesystemBrowserDialog(
                         checked = NativeSelectionBasket.identity(entry.path) in selectedKeys,
                         onToggle = {
                             if (batchActive && !state.basketVerificationPending && (entry in eligibleBatchEntries || NativeSelectionBasket.identity(entry.path) in selectedKeys)) {
-                                batchEntries = NativeSelectionBasket.toggle(batchEntries, entry, batchRemaining) { it.path }
+                                updateBasket { NativeSelectionBasket.toggle(batchEntries, entry, batchRemaining) { it.path } }
                             }
                         })
                 }
@@ -616,18 +635,18 @@ fun FilesystemBrowserDialog(
     }
     if (showBasket && batchActive) AlertDialog(
         onDismissRequest = { showBasket = false },
-        title = { Text("Selected files (${batchEntries.size})") },
+        title = { Text("Selected sources (${batchEntries.size})") },
         text = {
             Column {
-                if (batchEntries.isEmpty()) Text("No files selected.")
+                if (batchEntries.isEmpty()) Text("No sources selected.")
                 LazyColumn(Modifier.fillMaxWidth().heightIn(max = 360.dp).testTag("storage-basket-list")) {
                     items(batchEntries, key = { NativeSelectionBasket.identity(it.path) }) { selected ->
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Column(Modifier.weight(1f)) {
                                 Text(selected.name, style = MaterialTheme.typography.bodyMedium)
-                                Text(selected.path, style = MaterialTheme.typography.bodySmall)
+                                Text("${if (selected.kind == com.mikeyphw.bkx.android.core.files.FilesystemEntryKind.Directory) "Folder" else "File"} · ${selected.path}", style = MaterialTheme.typography.bodySmall)
                             }
-                            TextButton(onClick = { batchEntries = NativeSelectionBasket.remove(batchEntries, selected) { it.path } },
+                            TextButton(onClick = { updateBasket { NativeSelectionBasket.remove(batchEntries, selected) { it.path } } }, enabled = !state.basketVerificationPending,
                                 modifier = Modifier.testTag("storage-basket-remove:${selected.path}")) { Text("Remove") }
                         }
                     }
@@ -635,7 +654,7 @@ fun FilesystemBrowserDialog(
             }
         },
         confirmButton = { TextButton(onClick = { showBasket = false }) { Text("Done") } },
-        dismissButton = { TextButton(onClick = { batchEntries = emptyList() }, enabled = batchEntries.isNotEmpty()) { Text("Clear all") } },
+        dismissButton = { TextButton(onClick = { updateBasket { emptyList() } }, enabled = batchEntries.isNotEmpty() && !state.basketVerificationPending) { Text("Clear all") } },
     )
     if (showViewOptions) StorageDirectoryViewDialog(viewOptions, onDismiss = { showViewOptions = false }, onApply = { next ->
         scanPaused = false

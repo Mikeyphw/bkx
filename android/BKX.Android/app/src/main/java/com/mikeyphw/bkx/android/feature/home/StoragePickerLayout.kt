@@ -106,7 +106,7 @@ internal fun StoragePickerLayout(
                             if (viewport.showsBrowser && batchMode) {
                                 Button(onClick = onConfirmBatch, enabled = canConfirmBatch,
                                     modifier = actionModifier.heightIn(min = 48.dp).testTag("storage-picker-confirm-batch")) {
-                                    Text("Add $batchCount files")
+                                    Text("Add $batchCount sources")
                                 }
                             } else if (viewport.showsFolderAction(allowFolderSelection)) {
                                 Button(onClick = onUseFolder, enabled = canUseFolder,

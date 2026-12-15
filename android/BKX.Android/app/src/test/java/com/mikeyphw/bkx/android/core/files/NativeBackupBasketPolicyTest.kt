@@ -29,4 +29,18 @@ class NativeBackupBasketPolicyTest {
             check(runCatching { NativeBackupBatchPolicy.prepareBasket(state, draft, batch.copy(entries = listOf(a.copy(path = path)))) }.isFailure)
         }
     }
+    @Test fun verifiesFolderAndFileAndRejectsOverlaps() {
+        val dir = FilesystemBrowserEntry("$folder/photos", "photos", FilesystemEntryKind.Directory, 4096, 10)
+        val child = a.copy(path = "${dir.path}/child")
+        val listing = state.copy(entries = listOf(a, dir))
+        val draft = BackupPlanDraft()
+        check(NativeBackupBatchPolicy.eligible(listing, draft, dir))
+        val chosen = batch.copy(entries = listOf(dir, b))
+        val actual = listOf(dir.copy(sizeBytes = 8192), b)
+        val next = NativeBackupBatchPolicy.applyVerifiedBasket(listing, draft, chosen, actual)
+        check(next.filesystemSources == listOf(dir.path, b.path))
+        check(runCatching { NativeBackupBatchPolicy.applyVerifiedBasket(listing, draft, chosen, listOf(dir.copy(kind = FilesystemEntryKind.File), b)) }.isFailure)
+        check(runCatching { NativeBackupBatchPolicy.prepareBasket(listing, draft, batch.copy(entries = listOf(dir, child))) }.isFailure)
+        check(runCatching { NativeBackupBatchPolicy.prepareBasket(listing, next, batch.copy(entries = listOf(child))) }.isFailure)
+    }
 }

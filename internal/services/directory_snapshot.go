@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"bkx/internal/berror"
+	"bkx/internal/dirpage"
 	"bkx/internal/dirsnapshot"
 	"bkx/internal/fsutil"
 	"bkx/internal/listcancel"
@@ -51,11 +52,11 @@ func nativeSnapshotBinding(path string) (string, error) {
 	return fmt.Sprintf("%d:%d:%d:%d:%d", st.Dev, st.Ino, st.Uid, st.Gid, info.Mode()), nil
 }
 
-func (d *Dispatcher) filesystemSnapshotList(ctx OperationContext, location string, hidden bool, limit, offset int, id string, remote bool) (Result, error) {
+func (d *Dispatcher) filesystemSnapshotList(ctx OperationContext, location string, hidden bool, limit, offset int, id string, remote bool, pageRequest dirpage.Request) (Result, error) {
 	if err := checkCancelled(ctx, "listing directory snapshot"); err != nil {
 		return Result{}, err
 	}
-	key := dirsnapshot.Key{ID: id, Owner: ctx.Owner, Path: location, Hidden: hidden, Limit: limit}
+	key := dirsnapshot.Key{ID: id, Owner: ctx.Owner, Path: location, RequestedPath: pageRequest.Path, Hidden: hidden, Limit: limit, RequestedLimit: limit}
 	if !remote && key.Limit > 1000 {
 		key.Limit = 1000
 	}
@@ -162,7 +163,19 @@ func (d *Dispatcher) filesystemSnapshotList(ctx OperationContext, location strin
 		suffix = " More entries are available."
 	}
 	if remote {
-		return success(fmt.Sprintf("Listed %d of %d remote entries.%s", len(page), total, suffix), nil, page), nil
+		return directoryListResult(pageRequest, location, "remote", key.Limit, total, offset+len(page) < total, fmt.Sprintf("Listed %d of %d remote entries.%s", len(page), total, suffix), page)
 	}
-	return success(fmt.Sprintf("Listed %d of %d entries in %s.%s", len(page), total, location, suffix), nil, page), nil
+	return directoryListResult(pageRequest, location, "native", key.Limit, total, offset+len(page) < total, fmt.Sprintf("Listed %d of %d entries in %s.%s", len(page), total, location, suffix), page)
+}
+
+// Keep legacy summaries unchanged and emit structured metadata only after a
+// successful producer has supplied its actual counts and effective page limit.
+func directoryListResult(request dirpage.Request, resolved, route string, limit, total int, more bool, summary string, artifacts []Artifact) (Result, error) {
+	page, err := request.Build(resolved, route, limit, len(artifacts), total, more)
+	if err != nil {
+		return Result{}, berror.Validation(err.Error(), nil)
+	}
+	result := success(summary, nil, artifacts)
+	result.DirectoryPage = page
+	return result, nil
 }

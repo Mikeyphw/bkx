@@ -20,6 +20,7 @@ import (
 	"bkx/internal/backupengine"
 	"bkx/internal/backupops"
 	"bkx/internal/berror"
+	"bkx/internal/dirpage"
 	"bkx/internal/executioncontrol"
 	"bkx/internal/fsutil"
 	"bkx/internal/jobstore"
@@ -59,11 +60,12 @@ type ResultMetrics struct {
 	BytesTotal *int64 `json:"bytes_total,omitempty"`
 }
 type Result struct {
-	Status    string         `json:"status"`
-	Summary   string         `json:"summary"`
-	Errors    []Issue        `json:"errors"`
-	Artifacts []Artifact     `json:"artifacts"`
-	Metrics   *ResultMetrics `json:"metrics,omitempty"`
+	Status        string         `json:"status"`
+	Summary       string         `json:"summary"`
+	Errors        []Issue        `json:"errors"`
+	Artifacts     []Artifact     `json:"artifacts"`
+	Metrics       *ResultMetrics `json:"metrics,omitempty"`
+	DirectoryPage *dirpage.Page  `json:"directory_page,omitempty"`
 }
 type Progress struct {
 	RunID      string   `json:"run_id,omitempty"`
@@ -1247,14 +1249,19 @@ func (d *Dispatcher) filesystemList(ctx OperationContext, p map[string]any) (Res
 	if err != nil {
 		return Result{}, err
 	}
+	structured, err := boolDefault(p, dirpage.Field, false)
+	if err != nil {
+		return Result{}, err
+	}
+	pageRequest := dirpage.Request{Path: location, SnapshotID: snapshot, MountIdentity: optionalString(p[privilegedMountBinding]), Hidden: hidden, Limit: limit, Offset: offset, Enabled: structured}
 	if rcloneops.IsLocation(location) {
 		if _, ok := p[privilegedMountBinding]; ok {
 			return Result{}, berror.Validation("Privileged mount binding cannot be used for a remote", nil)
 		}
 		if snapshot != "" {
-			return d.filesystemSnapshotList(ctx, location, hidden, limit, offset, snapshot, true)
+			return d.filesystemSnapshotList(ctx, location, hidden, limit, offset, snapshot, true, pageRequest)
 		}
-		return d.rcloneFilesystemList(ctx, location, hidden, limit, offset)
+		return d.rcloneFilesystemList(ctx, location, hidden, limit, offset, pageRequest)
 	}
 	requested := location
 	location, err = validation.RequireSafeLocalReadPath(location)
@@ -1262,8 +1269,10 @@ func (d *Dispatcher) filesystemList(ctx OperationContext, p map[string]any) (Res
 		return Result{}, err
 	}
 	var r fsutil.ListResult
+	route := "native"
 	identity := optionalString(p[privilegedMountBinding])
 	if privilegedMediaPath(requested) || privilegedMediaPath(location) || identity != "" {
+		route = "privileged"
 		if snapshot != "" {
 			return Result{}, berror.Validation("Privileged browsing does not support cached snapshots", nil)
 		}
@@ -1292,7 +1301,7 @@ func (d *Dispatcher) filesystemList(ctx OperationContext, p map[string]any) (Res
 		}
 	} else {
 		if snapshot != "" {
-			return d.filesystemSnapshotList(ctx, location, hidden, limit, offset, snapshot, false)
+			return d.filesystemSnapshotList(ctx, location, hidden, limit, offset, snapshot, false, pageRequest)
 		}
 		r, err = fsutil.ListWithCheck(location, hidden, limit, offset, func() error { return checkCancelled(ctx, "listing filesystem") })
 	}
@@ -1311,10 +1320,10 @@ func (d *Dispatcher) filesystemList(ctx OperationContext, p map[string]any) (Res
 	if r.More {
 		suffix = " More entries are available."
 	}
-	return success(fmt.Sprintf("Listed %d of %d entries in %s.%s", len(r.Entries), r.TotalCount, r.Path, suffix), nil, arts), nil
+	return directoryListResult(pageRequest, r.Path, route, r.Limit, r.TotalCount, r.More, fmt.Sprintf("Listed %d of %d entries in %s.%s", len(r.Entries), r.TotalCount, r.Path, suffix), arts)
 }
 
-func (d *Dispatcher) rcloneFilesystemList(ctx OperationContext, location string, showHidden bool, limit, offset int) (Result, error) {
+func (d *Dispatcher) rcloneFilesystemList(ctx OperationContext, location string, showHidden bool, limit, offset int, pageRequest dirpage.Request) (Result, error) {
 	runtime, err := rcloneops.RuntimeFromEnvironment()
 	if err != nil {
 		return Result{}, berror.External("rclone remote browser is unavailable", map[string]any{"dependency": "rclone", "reason": err.Error()})
@@ -1376,7 +1385,7 @@ func (d *Dispatcher) rcloneFilesystemList(ctx OperationContext, location string,
 	if end < len(filtered) {
 		suffix = " More entries are available."
 	}
-	return success(fmt.Sprintf("Listed %d of %d remote entries.%s", len(page), len(filtered), suffix), nil, arts), nil
+	return directoryListResult(pageRequest, location, "remote", limit, len(filtered), end < len(filtered), fmt.Sprintf("Listed %d of %d remote entries.%s", len(page), len(filtered), suffix), arts)
 }
 
 func (d *Dispatcher) filesystemMkdir(ctx OperationContext, p map[string]any) (Result, error) {

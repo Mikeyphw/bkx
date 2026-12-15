@@ -24,8 +24,9 @@ var (
 // Identity is not an authorization grant: callers must revalidate the route.
 type Key struct {
 	ID, Owner, Path, Identity string
+	RequestedPath             string
 	Hidden                    bool
-	Limit                     int
+	Limit, RequestedLimit     int
 }
 type Item[T any] struct {
 	Identity string

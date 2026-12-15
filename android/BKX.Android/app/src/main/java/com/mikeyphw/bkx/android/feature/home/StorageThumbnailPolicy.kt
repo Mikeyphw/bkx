@@ -31,13 +31,15 @@ internal object StorageThumbnailPolicy {
             AndroidPathPolicy.storageEndpoint(entry.path) !is StorageEndpoint.NativePath ||
             RemovableVolumePolicy.isObservedVolumePath(entry.path) ||
             RemovableVolumePolicy.observedSelection(entry.path, state.storageCatalog) != null ||
-            !StoragePathIdentity.nativeChildOf(entry.path, state.currentPath) ||
+            !StoragePathIdentity.listedNativeChild(entry.path, state) ||
             entry.path.substringAfterLast('.').lowercase(Locale.ROOT) !in extensions) return null
         val path = StoragePathIdentity.key(entry.path)
         if (!path.startsWith("$SHARED_ROOT/")) return null
         val size = entry.sizeBytes?.takeIf { it in 1..MAX_INPUT_BYTES } ?: return null
         val modified = entry.modifiedAtEpochMillis?.takeIf { it >= 0 } ?: return null
-        return StorageThumbnailKey(path, size, modified)
+        // Comparison identity is not an I/O path. The loader revalidates the raw
+        // path's actual primary root before opening the descriptor.
+        return StorageThumbnailKey(entry.path, size, modified)
     }
 
     fun sampleSize(width: Int, height: Int, mime: String?): Int? {

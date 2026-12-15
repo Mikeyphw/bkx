@@ -72,4 +72,22 @@ class BridgeJsonTest {
         assertEquals(request, BridgeJson.json.decodeFromString<BridgeRequestEnvelope>(requestJson))
         assertEquals("cancel", BridgeJson.json.decodeFromString<BridgeCancelEnvelope>(cancelJson).action)
     }
+
+    @Test
+    fun structuredDirectoryPageDecodesWithoutSummaryParsing() {
+        val result = BridgeJson.parseFinalResult(
+            """{"protocol_version":1,"request_id":"list-1","status":"success","summary":"arbitrary display text","directory_page":{"version":1,"requested_path":"/sdcard/link","resolved_path":"/storage/emulated/0/a. More entries are available","route":"native","snapshot_id":"snap","mount_identity":"","show_hidden":true,"requested_limit":500,"effective_limit":500,"offset":0,"returned":0,"total":0,"has_more":false}}""",
+            expectedRequestId = "list-1",
+        )
+        val page = requireNotNull(result.directoryPage)
+        assertEquals("/storage/emulated/0/a. More entries are available", page.resolvedPath)
+        assertEquals(false, page.hasMore)
+        assertEquals(0, page.total)
+        assertEquals(null, BridgeJson.parseFinalResult("""{"protocol_version":1,"request_id":"legacy","status":"success"}""").directoryPage)
+    }
+
+    @Test(expected = BridgeProtocolException::class)
+    fun malformedStructuredMetadataCannotFallBackToLegacySummary() {
+        BridgeJson.parseFinalResult("""{"protocol_version":1,"request_id":"list-1","status":"success","summary":"Listed 0 of 0 remote entries.","directory_page":{"version":1,"total":0}}""")
+    }
 }

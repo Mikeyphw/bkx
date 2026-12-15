@@ -35,7 +35,7 @@ object NativeBackupBatchPolicy {
 
     fun eligible(state: FilesystemBrowserUiState, draft: BackupPlanDraft, entry: FilesystemBrowserEntry): Boolean =
         available(state) && entry.selectable && validPath(state, entry.path) &&
-            StoragePathIdentity.nativeChildOf(entry.path, state.currentPath) &&
+            StoragePathIdentity.listedNativeChild(entry.path, state) &&
             state.uniqueEntry(entry.path) == entry &&
             (entry.kind == FilesystemEntryKind.Directory || state.canSelect(entry.path, false)) &&
             !alreadyAdded(draft, entry.path)

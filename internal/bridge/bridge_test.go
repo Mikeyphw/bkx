@@ -339,3 +339,30 @@ func TestBR22FinalResultEnvelopeRequiresFailureEvidence(t *testing.T) {
 		t.Fatalf("failure result lost request identity: %#v", result)
 	}
 }
+
+func TestDirectoryPageOptInSurvivesBridgeSerialization(t *testing.T) {
+	root := t.TempDir()
+	rt := NewAndroid(nil)
+	for _, enabled := range []bool{false, true} {
+		rt = NewAndroid(nil)
+		r := rt.Execute(requestJSON(t, "list-metadata", "filesystem.list", map[string]any{"path": root, "limit": 500, "directory_page_metadata": enabled}))
+		if r.Status != "success" {
+			t.Fatal(r)
+		}
+		raw, e := json.Marshal(r)
+		if e != nil {
+			t.Fatal(e)
+		}
+		var fields map[string]json.RawMessage
+		if e = json.Unmarshal(raw, &fields); e != nil {
+			t.Fatal(e)
+		}
+		_, exists := fields["directory_page"]
+		if exists != enabled {
+			t.Fatal(string(raw))
+		}
+		if enabled && (r.DirectoryPage == nil || r.DirectoryPage.Total != 0 || r.DirectoryPage.HasMore || r.DirectoryPage.RequestedPath != root) {
+			t.Fatal(r.DirectoryPage)
+		}
+	}
+}

@@ -89,3 +89,56 @@ func TestDirectorySnapshotRejectsNonAndroidOwner(t *testing.T) {
 		t.Fatal("non-Android snapshot admitted")
 	}
 }
+
+// Real native dispatcher listing through a symlink whose target contains the
+// old continuation suffix. The metadata must remain unambiguous on both pages.
+func TestStructuredDirectoryPageThroughUnknownAlias(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "actual. More entries are available")
+	if err := os.Mkdir(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(root, "link")
+	if err := os.Symlink(target, alias); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a", "b", "c"} {
+		if err := os.WriteFile(filepath.Join(target, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d := New(nil)
+	ctx := OperationContext{Owner: "android"}
+	p := map[string]any{"path": alias, "limit": 2, "offset": 0, directorySnapshotField: "00000000-0000-4000-8000-000000000005", "directory_page_metadata": true}
+	first, e := d.filesystemList(ctx, p)
+	if e != nil || first.DirectoryPage == nil {
+		t.Fatal(first, e)
+	}
+	m := first.DirectoryPage
+	if m.RequestedPath != alias || m.ResolvedPath != target || !m.HasMore || m.Returned != 2 || m.Total != 3 || m.SnapshotID != p[directorySnapshotField] {
+		t.Fatal(m)
+	}
+	p["offset"] = 2
+	second, e := d.filesystemList(ctx, p)
+	if e != nil || second.DirectoryPage == nil || second.DirectoryPage.HasMore || second.DirectoryPage.Returned != 1 || second.DirectoryPage.Offset != 2 {
+		t.Fatal(second, e)
+	}
+	p["path"] = target
+	if _, e = d.filesystemList(ctx, p); e == nil {
+		t.Fatal("changed original request alias accepted")
+	}
+	// Legacy callers get the original envelope, including empty lists.
+	delete(p, directorySnapshotField)
+	delete(p, "directory_page_metadata")
+	p["offset"] = 0
+	legacy, e := d.filesystemList(ctx, p)
+	if e != nil || legacy.DirectoryPage != nil {
+		t.Fatal(legacy, e)
+	}
+	p["directory_page_metadata"] = true
+	p["path"] = t.TempDir()
+	empty, e := d.filesystemList(ctx, p)
+	if e != nil || empty.DirectoryPage == nil || empty.DirectoryPage.Total != 0 || empty.DirectoryPage.HasMore {
+		t.Fatal(empty, e)
+	}
+}

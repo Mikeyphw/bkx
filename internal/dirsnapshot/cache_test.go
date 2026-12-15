@@ -50,7 +50,7 @@ func TestBindingsExpiryAndNoSilentRecapture(t *testing.T) {
 		t.Fatal(e)
 	}
 	never := func() ([]Item[int], error) { t.Fatal("unexpected recapture"); return nil, nil }
-	for _, mut := range []func(*Key){func(k *Key) { k.Path = "/different" }, func(k *Key) { k.Hidden = false }, func(k *Key) { k.Identity = "different" }, func(k *Key) { k.Owner = "other" }, func(k *Key) { k.Limit = 250 }, func(k *Key) { k.ID = "different" }} {
+	for _, mut := range []func(*Key){func(k *Key) { k.Path = "/different" }, func(k *Key) { k.Hidden = false }, func(k *Key) { k.Identity = "different" }, func(k *Key) { k.Owner = "other" }, func(k *Key) { k.Limit = 250 }, func(k *Key) { k.RequestedLimit = 1500 }, func(k *Key) { k.RequestedPath = "/another-alias" }, func(k *Key) { k.ID = "different" }} {
 		x := k
 		mut(&x)
 		if _, _, e := c.Page(x, 500, now, never); !errors.Is(e, ErrExpired) {

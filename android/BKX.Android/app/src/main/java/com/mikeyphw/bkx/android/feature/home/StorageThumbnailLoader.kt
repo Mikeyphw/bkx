@@ -1,5 +1,6 @@
 package com.mikeyphw.bkx.android.feature.home
 
+import com.mikeyphw.bkx.android.core.files.StoragePathIdentity
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.ParcelFileDescriptor
@@ -41,8 +42,13 @@ internal class StorageThumbnailLoader {
         // Reject symlink indirection within shared storage. Check the opened descriptor's real
         // target before decoding, not just the original path (which may have been replaced).
         val root = StorageThumbnailPolicy.SHARED_ROOT
-        if (!key.path.startsWith("$root/")) return null
-        val expected = File(root).canonicalPath + key.path.removePrefix(root)
+        val observedRoot = StoragePathIdentity.primaryRoots.firstOrNull { key.path.startsWith("$it/") } ?: return null
+        val canonicalRoot = File(root).canonicalPath
+        // An alias can refer to a different Android user or namespace. Do not
+        // open the primary-user path instead of the listed one, and never
+        // treat a comparison alias as proof of the underlying storage route.
+        if (File(observedRoot).canonicalPath != canonicalRoot) return null
+        val expected = canonicalRoot + key.path.removePrefix(observedRoot)
         if (File(key.path).canonicalPath != expected) return null
         val fd = Os.open(key.path, OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or
             OsConstants.O_NONBLOCK or OsConstants.O_CLOEXEC, 0)

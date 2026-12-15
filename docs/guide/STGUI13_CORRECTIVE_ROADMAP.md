@@ -17,3 +17,6 @@ The preceding A–K changes are a cumulative candidate, not complete product acc
 | STGUI15A–E (critical) | Device native/removable, SAF/privileged, real remote, lifecycle/process death/recovery, TalkBack/keyboard/RTL/contrast/large-font acceptance. |
 
 Atomic filesystem-wide snapshots, instantaneous cancellation of arbitrary kernel calls, guaranteed future source accessibility and automatic recovery of objects without trustworthy identities are not promises. Missing hosted or physical execution evidence must be distinguished from implemented code, and no known contradiction of an applicable functional criterion may be classified as complete.
+
+
+STGUI13L-HF01 incorporates the structured continuation protocol and requested-path/requested-limit snapshot binding in advance of M. Remaining M work includes privileged snapshots, descriptor-bound enumeration, scalable indexing, cache concurrency, cancellation responsiveness and their real integration tests. The new protocol is an opt-in additive response; old engines cannot safely disambiguate all legacy summaries. Android and full Go dispatcher/bridge qualification are still required.

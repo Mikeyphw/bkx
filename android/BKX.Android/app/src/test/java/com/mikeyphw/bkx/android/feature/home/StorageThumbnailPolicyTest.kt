@@ -15,7 +15,7 @@ class StorageThumbnailPolicyTest {
         check(StorageThumbnailPolicy.candidate(image, state()) == expected)
         for (alias in listOf("/sdcard/Pictures", "/storage/self/primary/Pictures")) {
             val aliased = image.copy(path = "$alias/photo.JPG")
-            check(StorageThumbnailPolicy.candidate(aliased, state(aliased, alias)) == expected)
+            check(StorageThumbnailPolicy.candidate(aliased, state(aliased, alias)) == expected.copy(path = aliased.path))
         }
     }
     @Test fun staleAmbiguousAndUnverifiedListingsNeverPreview() {

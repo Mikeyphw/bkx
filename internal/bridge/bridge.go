@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"bkx/internal/berror"
+	"bkx/internal/dirpage"
 	"bkx/internal/rcloneops"
 	"bkx/internal/runstore"
 	"bkx/internal/services"
@@ -96,6 +97,7 @@ type Result struct {
 	Artifacts       []services.Artifact `json:"artifacts"`
 	Metrics         *Metrics            `json:"metrics,omitempty"`
 	Errors          []ErrorDocument     `json:"errors"`
+	DirectoryPage   *dirpage.Page       `json:"directory_page,omitempty"`
 }
 
 type Progress struct {
@@ -578,6 +580,7 @@ func fromService(requestID string, core services.Result) Result {
 		Artifacts:       arts,
 		Metrics:         metrics,
 		Errors:          errorsOut,
+		DirectoryPage:   core.DirectoryPage,
 	}
 }
 

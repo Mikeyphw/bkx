@@ -29,6 +29,16 @@ object StoragePathIdentity {
             same(path.substringBeforeLast('/').ifEmpty { "/" }, parent)
     }
 
+    /** A structured listing gives the actual enumerated directory. Use that
+     * observation for child membership, never to rewrite a selected path or
+     * equate arbitrary symlinks in other requests. Legacy listings retain the
+     * existing primary-user comparison convention. */
+    fun listedNativeChild(path: String, state: FilesystemBrowserUiState): Boolean {
+        val resolved = state.listingResolvedPath ?: return nativeChildOf(path, state.currentPath)
+        return nativeShape(path) && nativeShape(resolved) && path != "/" &&
+            path.substringBeforeLast('/').ifEmpty { "/" } == resolved
+    }
+
     fun sameReference(first: StorageLocationRef?, second: StorageLocationRef?): Boolean =
         first != null && second != null && first.kind == second.kind &&
             (if (first.kind == StorageLocationKind.Local) same(first.identity, second.identity) else first.identity == second.identity)

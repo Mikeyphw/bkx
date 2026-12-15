@@ -189,22 +189,55 @@ object StoragePickerPolicy {
 /** Page requests are bound to the exact published listing, not just a pathname. */
 data class FilesystemPageRequest(val requestId: String, val path: String, val showHidden: Boolean, val revision: Long, val offset: Int)
 
-/** The engine's existing filesystem.list summary is a count-bearing protocol: both native and
- * Rclone report "Listed N of T ...". Reject drift, malformed counts and ambiguous identities.
- * Snapshot-backed native and remote pages still require the same count and identity checks. */
+/** Validate opt-in structured results independently of presentation copy. Older runtimes
+ * retain a conservative legacy reader; never downgrade an established structured listing. */
 object FilesystemPaginationPolicy {
     const val PAGE_SIZE = 500
     private val countPrefix = Regex("^Listed ([0-9]+) of ([0-9]+) (entries in |remote entries\\.)")
-    data class Page(val total: Int, val nextOffset: Int?)
+    data class Page(val total: Int, val nextOffset: Int?, val resolvedPath: String? = null)
+
+    /** No display-summary parsing or inference about symbolic-link equivalence. */
+    fun readPage(offset: Int, received: Int, summary: String, previousTotal: Int?, requestedPath: String,
+        showHidden: Boolean, snapshotId: String?, mountIdentity: String?, previousResolvedPath: String?,
+        metadata: StructuredDirectoryPage?): Page? {
+        if (metadata == null) {
+            if (previousResolvedPath != null) return null // no protocol downgrade mid-generation
+            return page(offset, received, summary, previousTotal, requestedPath)
+        }
+        // Mixing a legacy first page with a structured continuation would leave the
+        // actual enumerated directory of the first page unbound. Require a refresh.
+        if (offset > 0 && previousResolvedPath == null) return null
+        val route = when {
+            mountIdentity != null -> "privileged"
+            requestedPath.startsWith("rclone://", ignoreCase = true) -> "remote"
+            else -> "native"
+        }
+        if (metadata.version != 1 || metadata.requestedPath != requestedPath || metadata.route != route ||
+            metadata.showHidden != showHidden || metadata.snapshotId != snapshotId.orEmpty() ||
+            metadata.mountIdentity != mountIdentity.orEmpty() || metadata.requestedLimit != PAGE_SIZE ||
+            metadata.effectiveLimit != PAGE_SIZE || metadata.offset != offset || metadata.returned != received ||
+            (previousResolvedPath != null && metadata.resolvedPath != previousResolvedPath)) return null
+        if (route == "native") {
+            if (!metadata.resolvedPath.startsWith('/') || metadata.resolvedPath.any { it == '\u0000' }) return null
+        } else if (metadata.resolvedPath != requestedPath) return null
+        val end = checkedEnd(offset, received, metadata.total, previousTotal) ?: return null
+        if (metadata.hasMore != (end < metadata.total)) return null
+        return Page(metadata.total, end.takeIf { it < metadata.total }, metadata.resolvedPath)
+    }
+
+    private fun checkedEnd(offset: Int, received: Int, total: Int, previousTotal: Int?): Int? {
+        if (offset < 0 || offset % PAGE_SIZE != 0 || received !in 0..PAGE_SIZE ||
+            (offset > 0 && previousTotal == null) || total < 0 || offset > total || (offset > 0 && offset == total) ||
+            (previousTotal != null && previousTotal != total) || received != minOf(PAGE_SIZE, total - offset)) return null
+        return offset + received
+    }
 
     fun page(offset: Int, received: Int, summary: String, previousTotal: Int?, requestedPath: String? = null): Page? {
-        if (offset < 0 || offset % PAGE_SIZE != 0 || received !in 0..PAGE_SIZE || (offset > 0 && previousTotal == null)) return null
         val counts = countPrefix.find(summary) ?: return null
         val reported = counts.groupValues[1].toIntOrNull() ?: return null
         val total = counts.groupValues[2].toIntOrNull() ?: return null
-        if (reported != received || offset > total || (offset > 0 && offset == total) ||
-            (previousTotal != null && previousTotal != total) || received != minOf(PAGE_SIZE, total - offset)) return null
-        val end = offset + received // <= total by the above checks
+        if (reported != received) return null
+        val end = checkedEnd(offset, received, total, previousTotal) ?: return null
         val remote = counts.groupValues[3] == "remote entries."
         if (requestedPath != null && remote != requestedPath.startsWith("rclone://", ignoreCase = true)) return null
         val marker = " More entries are available."
@@ -216,6 +249,10 @@ object FilesystemPaginationPolicy {
             StoragePathIdentity.same(rawTail.dropLast(1), requestedPath.trimEnd('/').ifEmpty { "/" })
         val hasMore = rawTail.endsWith(marker) && !literalDirectory
         if ((end < total) != hasMore) return null
+        // An unknown symlink target ending in the marker is ambiguous on older
+        // engines, including an intermediate page with no real continuation.
+        if (!remote && hasMore && requestedPath != null &&
+            !StoragePathIdentity.same(rawTail.removeSuffix(marker).dropLast(1), requestedPath.trimEnd('/').ifEmpty { "/" })) return null
         val tail = if (hasMore) rawTail.removeSuffix(marker) else rawTail
         if (remote) {
             if (tail.isNotEmpty()) return null
@@ -255,6 +292,7 @@ data class FilesystemBrowserUiState(
     val listingRevision: Long = 0L,
     val listingTotal: Int? = null,
     val listingSnapshotId: String? = null,
+    val listingResolvedPath: String? = null,
     val basketVerificationPending: Boolean = false,
     val basketValidationError: String? = null,
     val navigationHistory: StorageNavigationHistory = StorageNavigationHistory(),

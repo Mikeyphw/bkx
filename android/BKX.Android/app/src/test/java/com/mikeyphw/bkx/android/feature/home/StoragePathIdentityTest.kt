@@ -116,4 +116,56 @@ class StoragePathIdentityTest {
         check(FilesystemPaginationPolicy.page(0, 500, "Listed 500 of 500 remote entries.", null, root) == null)
         check(FilesystemPaginationPolicy.page(0, 500, "Listed 500 of 500 entries in $root.", null, "rclone://remote/") == null)
     }
+
+    @Test fun structuredPaginationDoesNotInterpretDirectoryNamesOrSummary() {
+        val requested = "/sdcard/link"
+        val resolved = "/storage/emulated/0/actual. More entries are available"
+        val metadata = StructuredDirectoryPage(1, requested, resolved, "native", "snapshot", "", true,
+            500, 500, 0, 500, 501, true)
+        fun read(value: StructuredDirectoryPage, prior: Int? = null, priorPath: String? = null) =
+            FilesystemPaginationPolicy.readPage(value.offset, value.returned, "arbitrary translated display text", prior,
+                requested, true, "snapshot", null, priorPath, value)
+        check(read(metadata)?.nextOffset == 500)
+        check(read(metadata)?.resolvedPath == resolved)
+        check(read(metadata.copy(offset = 500, returned = 1, hasMore = false), 501, resolved)?.nextOffset == null)
+        check(read(metadata.copy(total = 500, hasMore = false))?.total == 500)
+        check(read(metadata.copy(total = 0, returned = 0, hasMore = false))?.total == 0)
+        for (bad in listOf(metadata.copy(version = 2), metadata.copy(requestedPath = "/other"), metadata.copy(resolvedPath = "relative"),
+            metadata.copy(route = "remote"), metadata.copy(snapshotId = "other"), metadata.copy(mountIdentity = "other"),
+            metadata.copy(showHidden = false), metadata.copy(requestedLimit = 1000), metadata.copy(effectiveLimit = 1000),
+            metadata.copy(total = 500), metadata.copy(returned = 499), metadata.copy(hasMore = false))) check(read(bad) == null)
+        val next = metadata.copy(offset = 500, returned = 1, hasMore = false)
+        check(read(next.copy(resolvedPath = "/new-target"), 501, resolved) == null)
+        check(read(next, 501, null) == null)
+        check(FilesystemPaginationPolicy.readPage(500, 1, "Listed 1 of 501 entries in $resolved.", 501,
+            requested, true, "snapshot", null, resolved, null) == null)
+        check(FilesystemPaginationPolicy.readPage(0, 500, "Listed 500 of 501 entries in $resolved.", null,
+            requested, true, "snapshot", null, null, null) == null)
+    }
+
+    @Test fun structuredRemoteAndPrivilegedPagesRetainExactRouteBinding() {
+        val remote = "rclone://remote/folder"
+        val meta = StructuredDirectoryPage(1, remote, remote, "remote", "snap", "", false, 500, 500, 0, 0, 0, false)
+        check(FilesystemPaginationPolicy.readPage(0, 0, "", null, remote, false, "snap", null, null, meta)?.total == 0)
+        check(FilesystemPaginationPolicy.readPage(0, 0, "", null, remote, false, "snap", null, null, meta.copy(resolvedPath = remote + "/other")) == null)
+        val privileged = "/mnt/media_rw/ABCD/folder"
+        val mount = meta.copy(requestedPath = privileged, resolvedPath = privileged, route = "privileged", snapshotId = "", mountIdentity = "identity")
+        check(FilesystemPaginationPolicy.readPage(0, 0, "", null, privileged, false, null, "identity", null, mount)?.total == 0)
+        check(FilesystemPaginationPolicy.readPage(0, 0, "", null, privileged, false, null, "other", null, mount) == null)
+    }
+
+    @Test fun structuredListingUsesObservedParentWithoutInventingAliasAuthority() {
+        val otherUser = "/storage/emulated/10/Pictures"
+        val browser = state().copy(listingResolvedPath = otherUser)
+        check(!NativeBackupBatchPolicy.eligible(browser, BackupPlanDraft(), photo))
+        check(StorageThumbnailPolicy.candidate(photo, browser) == null)
+        val canonical = state().copy(listingResolvedPath = root)
+        check(NativeBackupBatchPolicy.eligible(canonical, BackupPlanDraft(), photo))
+        check(StorageThumbnailPolicy.candidate(photo, canonical)?.path == photo.path)
+        val unknownAlias = state("/storage/emulated/0/link").copy(listingResolvedPath = root)
+        check(NativeBackupBatchPolicy.eligible(unknownAlias, BackupPlanDraft(), photo))
+        check(StorageThumbnailPolicy.candidate(photo, unknownAlias)?.path == photo.path)
+        // A resolved directory is a listing observation, not a global alias key.
+        check(!StoragePathIdentity.same(unknownAlias.currentPath, root))
+    }
 }

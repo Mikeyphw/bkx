@@ -1,5 +1,6 @@
 package com.mikeyphw.bkx.android.core.bridge
 
+import com.mikeyphw.bkx.android.core.files.StructuredDirectoryPage
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
@@ -28,6 +29,7 @@ data class BridgeResultEnvelope(
     val errors: List<BridgeError> = emptyList(),
     val artifacts: List<BridgeArtifact> = emptyList(),
     val metrics: BridgeMetrics? = null,
+    @SerialName("directory_page") val directoryPage: StructuredDirectoryPage? = null,
 ) {
     init {
         BridgeJson.requireSupported(protocolVersion)

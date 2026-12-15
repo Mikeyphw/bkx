@@ -1843,6 +1843,7 @@ class BkxAppViewModel(
         val sequence = invalidateFilesystemListing()
         val oldEntries = if (offset == 0) emptyList() else browser.entries
         val previousTotal = browser.listingTotal.takeIf { offset != 0 }
+        val previousResolvedPath = browser.listingResolvedPath.takeIf { offset != 0 }
         // A snapshot is scoped to this directory generation, not to individual requests.
         val snapshotId = if (privilegedIdentity != null) null else if (offset == 0)
             java.util.UUID.randomUUID().toString() else browser.listingSnapshotId
@@ -1852,7 +1853,7 @@ class BkxAppViewModel(
             return
         }
         _state.update { current -> current.copy(filesystemBrowser = current.filesystemBrowser.copy(currentPath = path, entries = oldEntries, loading = true, error = null, listedPath = null, nextOffset = null,
-            volumeVerificationPending = false, listingTotal = previousTotal, listingSnapshotId = snapshotId)) }
+            volumeVerificationPending = false, listingTotal = previousTotal, listingSnapshotId = snapshotId, listingResolvedPath = previousResolvedPath)) }
         val listingReadinessGeneration = readinessSequence.get()
         val requestEntityId = filesystemEntityId(path, browser.showHidden)
         val request = BridgeRequestEnvelope(
@@ -1863,6 +1864,7 @@ class BkxAppViewModel(
                 put("show_hidden", browser.showHidden)
                 put("limit", FilesystemPaginationPolicy.PAGE_SIZE)
                 put("offset", offset)
+                put("directory_page_metadata", true)
                 if (snapshotId != null) put("directory_snapshot_id", snapshotId)
                 if (privilegedIdentity != null) put(RemovableVolumePolicy.PRIVILEGED_IDENTITY_FIELD, privilegedIdentity)
             },
@@ -1884,7 +1886,8 @@ class BkxAppViewModel(
                 !acceptActiveBinding(result.requestId, BkxBoundEntityKind.FilesystemPath, requestEntityId, currentFilesystemEntityId())) return@executeRequest
             filesystemListingBindingId = null
             if (result.status == BridgeResultStatus.Success) {
-                val page = FilesystemPaginationPolicy.page(offset, result.artifacts.size, result.summary, previousTotal, path)
+                val page = FilesystemPaginationPolicy.readPage(offset, result.artifacts.size, result.summary, previousTotal, path,
+                    browser.showHidden, snapshotId, privilegedIdentity, previousResolvedPath, result.directoryPage)
                 if (page == null) {
                     failed("The directory listing changed or pagination was inconsistent. Reopen the folder to search again.")
                     return@executeRequest
@@ -1935,7 +1938,7 @@ class BkxAppViewModel(
                     }
                     _state.update { current -> current.copy(filesystemBrowser = current.filesystemBrowser.copy(
                         entries = entries, loading = false, error = null, listedPath = path,
-                        nextOffset = page.nextOffset, listingRevision = sequence, listingTotal = page.total,
+                        nextOffset = page.nextOffset, listingRevision = sequence, listingTotal = page.total, listingResolvedPath = page.resolvedPath,
                         navigationHistory = nextHistory)) }
                     val latest = _state.value.filesystemBrowser
                     if (offset == 0 && (!RemovableVolumePolicy.isObservedVolumePath(path) || !latest.catalogRefreshing)) {

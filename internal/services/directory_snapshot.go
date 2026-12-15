@@ -7,6 +7,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"bkx/internal/berror"
 	"bkx/internal/dirpage"
@@ -220,6 +221,16 @@ func (d *Dispatcher) filesystemSnapshotList(ctx OperationContext, location strin
 // Keep legacy summaries unchanged and emit structured metadata only after a
 // successful producer has supplied its actual counts and effective page limit.
 func directoryListResult(request dirpage.Request, resolved, route string, limit, total int, more bool, summary string, artifacts []Artifact) (Result, error) {
+	// JSON encoders replace malformed UTF-8 with U+FFFD. On fixed native and
+	// privileged pages, reject identities before that irreversible conversion.
+	if !utf8.ValidString(request.Path) || !utf8.ValidString(resolved) {
+		return Result{}, berror.Validation("Directory path contains invalid Unicode", nil)
+	}
+	for _, entry := range artifacts {
+		if !utf8.ValidString(entry.Path) {
+			return Result{}, berror.Validation("Directory entry contains invalid Unicode", nil)
+		}
+	}
 	page, err := request.Build(resolved, route, limit, len(artifacts), total, more)
 	if err != nil {
 		return Result{}, berror.Validation(err.Error(), nil)

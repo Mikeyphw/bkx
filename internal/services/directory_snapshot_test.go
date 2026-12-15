@@ -277,3 +277,24 @@ func TestRemoteDirectoryUnknownMetadataAndInvalidUnicode(t *testing.T) {
 		t.Fatal("invalid Unicode accepted by fixed listing")
 	}
 }
+
+// POSIX filenames can contain non-UTF-8 bytes. Do not publish the replacement
+// character as a different, potentially selectable filename on legacy pages.
+func TestNativeDirectoryInvalidUnicodeNeverPublished(t *testing.T) {
+	root := t.TempDir()
+	if e := os.WriteFile(filepath.Join(root, "invalid-\xff"), nil, 0600); e != nil {
+		t.Skipf("filesystem does not permit raw invalid UTF-8: %v", e)
+	}
+	d := New(nil)
+	defer d.CloseDirectorySnapshots()
+	ctx := OperationContext{Owner: "android"}
+	p := map[string]any{"path": root, "limit": 64, "offset": 0, "directory_page_metadata": true}
+	if _, e := d.filesystemList(ctx, p); e == nil {
+		t.Fatal("invalid native identity accepted by fixed page")
+	}
+	p[directorySnapshotField] = "00000000-0000-4000-8000-000000000096"
+	p["directory_adaptive_pages"] = true
+	if _, e := d.filesystemList(ctx, p); e == nil {
+		t.Fatal("invalid native identity accepted by adaptive page")
+	}
+}

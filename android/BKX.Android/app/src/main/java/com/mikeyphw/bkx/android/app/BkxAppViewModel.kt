@@ -471,10 +471,13 @@ class BkxAppViewModel(
     private val filesystemListingSequence = AtomicLong(0L)
     private var filesystemPresentationJob: Job? = null
     private var filesystemListingBindingId: String? = null
+    private var filesystemAuthorizationCancel: (() -> Unit)? = null
     private var filesystemBasketValidationJob: Job? = null
 
     // Called by the same ViewModel event paths that invalidate listing generations.
     private fun invalidateFilesystemListing(): Long {
+        filesystemAuthorizationCancel?.invoke()
+        filesystemAuthorizationCancel = null
         filesystemBasketValidationJob?.cancel()
         filesystemBasketValidationJob = null
         if (_state.value.filesystemBrowser.basketVerificationPending || _state.value.filesystemBrowser.basketValidationError != null) {
@@ -1370,7 +1373,9 @@ class BkxAppViewModel(
             if (beforeDispatch()) executePreparedRequest(request, recordInHistory, feedbackDestination, deliverFailureResults, onFailure, publication, beforeDispatch, onResult)
         }
         if (requestUsesManagedGoogleDrive(request) && googleDriveAuthorizationManager != null) {
-            authorizeGoogleDriveForOperation { authorized ->
+            val listing = request.operation == "filesystem.list"
+            val cancelAuthorization = authorizeGoogleDriveForOperation(beforeDispatch, showConnecting = !listing) { authorized ->
+                if (!beforeDispatch()) return@authorizeGoogleDriveForOperation
                 if (authorized) {
                     dispatch()
                 } else {
@@ -1383,6 +1388,9 @@ class BkxAppViewModel(
                         ),
                     )
                 }
+            }
+            if (listing) {
+                if (beforeDispatch()) filesystemAuthorizationCancel = cancelAuthorization else cancelAuthorization()
             }
             return
         }
@@ -2492,10 +2500,15 @@ class BkxAppViewModel(
         }
     }
 
-    private fun authorizeGoogleDriveForOperation(onReady: (Boolean) -> Unit) {
-        val manager = googleDriveAuthorizationManager ?: run { onReady(true); return }
-        _state.update { current -> current.copy(googleDrive = current.googleDrive.copy(status = GoogleDriveConnectionStatus.Connecting, pendingConsent = null, message = "Refreshing Google Drive access…")) }
-        manager.authorize { outcome ->
+    private fun authorizeGoogleDriveForOperation(stillActive: () -> Boolean, showConnecting: Boolean,
+        onReady: (Boolean) -> Unit): () -> Unit {
+        val manager = googleDriveAuthorizationManager ?: run { if (stillActive()) onReady(true); return {} }
+        if (!stillActive()) return {}
+        if (showConnecting) _state.update { current -> current.copy(googleDrive = current.googleDrive.copy(status = GoogleDriveConnectionStatus.Connecting, pendingConsent = null, message = "Refreshing Google Drive access…")) }
+        return manager.authorize(showConnecting = showConnecting) { outcome ->
+            // An obsolete listing must not launch consent, mutate its draft or
+            // dispatch work. Other waiters still receive the shared auth result.
+            if (!stillActive()) return@authorize
             when (outcome) {
                 GoogleDriveAuthorizationOutcome.Connected -> {
                     applyGoogleDriveOutcome(outcome, allowConsent = false)

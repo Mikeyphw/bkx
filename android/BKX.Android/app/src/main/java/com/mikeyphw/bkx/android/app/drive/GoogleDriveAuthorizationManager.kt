@@ -27,9 +27,9 @@ class GoogleDriveAuthorizationManager(
 
     fun hasManagedConfiguration(): Boolean = managedRemoteReadiness() == GoogleDriveRemoteReadiness.Ready
 
-    fun authorize(callback: (GoogleDriveAuthorizationOutcome) -> Unit) {
-        taskerConditionPublisher?.driveConnecting()
-        coordinator.authorize { outcome -> deliver(outcome, callback) }
+    fun authorize(showConnecting: Boolean = true, callback: (GoogleDriveAuthorizationOutcome) -> Unit): () -> Unit {
+        if (showConnecting) taskerConditionPublisher?.driveConnecting()
+        return coordinator.authorize { outcome -> deliver(outcome, callback) }
     }
 
     fun completeAuthorization(data: Intent?, callback: (GoogleDriveAuthorizationOutcome) -> Unit) {

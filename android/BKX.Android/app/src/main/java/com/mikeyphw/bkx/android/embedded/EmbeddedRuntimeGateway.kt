@@ -4,6 +4,7 @@ package com.mikeyphw.bkx.android.embedded
 interface EmbeddedRuntimeGateway {
     suspend fun readinessJson(): String
     suspend fun executeJson(requestJson: String): String
+    suspend fun executeCancellableJson(requestJson: String, superseded: () -> Boolean): String = executeJson(requestJson)
     suspend fun progressJson(requestId: String): String
     suspend fun cancelJson(requestId: String): String
 }

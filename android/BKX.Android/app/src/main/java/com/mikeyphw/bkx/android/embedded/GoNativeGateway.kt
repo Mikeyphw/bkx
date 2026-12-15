@@ -61,6 +61,7 @@ class GoNativeGateway(
     private val sequence = AtomicLong()
     private val pending = ConcurrentHashMap<String, PendingCommand>()
     private val providerTransfers = ConcurrentHashMap<String, CancellationSignal>()
+    private val requestBindings = RuntimeRequestBindings()
 
     @Volatile private var process: Process? = null
     @Volatile private var writer: BufferedWriter? = null
@@ -72,36 +73,54 @@ class GoNativeGateway(
 
     override suspend fun readinessJson(): String = request("readiness")
 
-    override suspend fun executeJson(requestJson: String): String {
+    override suspend fun executeJson(requestJson: String): String = executeCancellableJson(requestJson) { false }
+
+    override suspend fun executeCancellableJson(requestJson: String, superseded: () -> Boolean): String {
         val envelope = BridgeJson.json.decodeFromString<BridgeRequestEnvelope>(requestJson)
-        val refs = providerDocumentRefs(envelope.operation, envelope.payload)
-        if (refs.isEmpty()) return request("execute", requestJson = requestJson, timeoutMillis = EXECUTE_TIMEOUT_MS)
-        check(stateNamespace == LOCAL_STATE_NAMESPACE && providerStaging != null) { "Provider descriptors require the app-owned engine." }
-        val session = withContext(Dispatchers.IO) { ensureSession() }
-        val signal = CancellationSignal()
-        check(providerTransfers.putIfAbsent(envelope.requestId, signal) == null) { "Provider request already in progress." }
+        val entry = requestBindings.register(envelope.requestId)
+        fun stopped() = entry.cancelled || superseded()
+        fun cancelledResult() = BridgeJson.json.encodeToString(BridgeResultEnvelope(envelope.protocolVersion, envelope.requestId, BridgeResultStatus.Cancelled, "Operation cancelled before runtime dispatch."))
         try {
-            for (ref in refs) {
+            if (stopped()) return cancelledResult()
+            val session = withContext(Dispatchers.IO) { ensureSession() }
+            val refs = providerDocumentRefs(envelope.operation, envelope.payload)
+            if (refs.isEmpty()) {
+                if (!requestBindings.bind(entry, session.id, superseded)) return cancelledResult()
+                // A bound request must be dispatched to consume any cancellation
+                // recorded before its native execute command arrives.
+                return request("execute", requestJson = requestJson, timeoutMillis = EXECUTE_TIMEOUT_MS, requiredSession = session.id)
+            }
+            check(stateNamespace == LOCAL_STATE_NAMESPACE && providerStaging != null) { "Provider descriptors require the app-owned engine." }
+            val signal = CancellationSignal()
+            check(providerTransfers.putIfAbsent(envelope.requestId, signal) == null) { "Provider request already in progress." }
+            try {
+                for (ref in refs) {
+                    if (stopped()) return cancelledResult()
+                    signal.throwIfCanceled()
+                    val selected = providerStaging.lookupStreamingDocument(ref.id)
+                    check(selected != null && selected.ref == ref) { "Provider selection expired. Pick the document again." }
+                    val offerRequest = buildJsonObject { put("operation", envelope.operation); put("ref", ref.payload()) }.toString()
+                    val raw = request("provider.offer", envelope.requestId, offerRequest, requiredSession = session.id, invalidateOnFailure = false)
+                    val json = BridgeJson.json.parseToJsonElement(raw).jsonObject
+                    val offer = ProviderDescriptorOffer(json.getValue("socket_name").jsonPrimitive.content, json.getValue("nonce").jsonPrimitive.content)
+                    if (stopped()) return cancelledResult()
+                    val result = sendProvider(selected.uri, offer, ref.size, signal)
+                    check(result is AndroidProviderDescriptorSender.Result.Transferred && result.size == ref.size) { "Provider no longer exposes the selected seekable document. Stage or pick it again." }
+                }
                 signal.throwIfCanceled()
-                val selected = providerStaging.lookupStreamingDocument(ref.id)
-                check(selected != null && selected.ref == ref) { "Provider selection expired. Pick the document again." }
-                val offerRequest = buildJsonObject { put("operation", envelope.operation); put("ref", ref.payload()) }.toString()
-                val raw = request("provider.offer", envelope.requestId, offerRequest, requiredSession = session.id, invalidateOnFailure = false)
-                val json = BridgeJson.json.parseToJsonElement(raw).jsonObject
-                val offer = ProviderDescriptorOffer(json.getValue("socket_name").jsonPrimitive.content, json.getValue("nonce").jsonPrimitive.content)
-                val result = sendProvider(selected.uri, offer, ref.size, signal)
-                check(result is AndroidProviderDescriptorSender.Result.Transferred && result.size == ref.size) { "Provider no longer exposes the selected seekable document. Stage or pick it again." }
+                if (!requestBindings.bind(entry, session.id, superseded)) return cancelledResult()
+                return request("execute", requestJson = requestJson, timeoutMillis = EXECUTE_TIMEOUT_MS, requiredSession = session.id)
+            } catch (error: Exception) {
+                if (error is CancellationException || (!signal.isCanceled && !stopped())) throw error
+                return cancelledResult()
+            } finally {
+                providerTransfers.remove(envelope.requestId, signal)
+                withContext(NonCancellable) {
+                    runCatching { request("provider.release", envelope.requestId, requiredSession = session.id, invalidateOnFailure = false) }
+                }
             }
-            signal.throwIfCanceled()
-            return request("execute", requestJson = requestJson, timeoutMillis = EXECUTE_TIMEOUT_MS, requiredSession = session.id)
-        } catch (error: Exception) {
-            if (error is CancellationException || !signal.isCanceled) throw error
-            return BridgeJson.json.encodeToString(BridgeResultEnvelope(envelope.protocolVersion, envelope.requestId, BridgeResultStatus.Cancelled, "Provider operation cancelled."))
         } finally {
-            providerTransfers.remove(envelope.requestId, signal)
-            withContext(NonCancellable) {
-                runCatching { request("provider.release", envelope.requestId, requiredSession = session.id, invalidateOnFailure = false) }
-            }
+            requestBindings.finish(entry)
         }
     }
 
@@ -118,12 +137,23 @@ class GoNativeGateway(
             }
         }
 
-    override suspend fun progressJson(requestId: String): String =
-        request("progress", requestId = requestId, timeoutMillis = PROGRESS_TIMEOUT_MS, invalidateOnFailure = false)
+    override suspend fun progressJson(requestId: String): String {
+        val bound = requestBindings.activeSession(requestId) ?: return "null"
+        return request("progress", requestId = requestId, timeoutMillis = PROGRESS_TIMEOUT_MS, invalidateOnFailure = false, requiredSession = bound)
+    }
 
     override suspend fun cancelJson(requestId: String): String {
+        com.mikeyphw.bkx.android.core.bridge.BridgeRequestIdPolicy.requireValid(requestId)
+        val cancellation = requestBindings.cancel(requestId)
         withContext(Dispatchers.IO) { providerTransfers[requestId]?.cancel() }
-        return request("cancel", requestId = requestId, timeoutMillis = CANCEL_TIMEOUT_MS, invalidateOnFailure = false)
+        if (cancellation is RuntimeRequestBindings.Cancellation.Bound) {
+            // Never start a replacement process to deliver a cancellation for an old one.
+            return request("cancel", requestId = requestId, timeoutMillis = CANCEL_TIMEOUT_MS, invalidateOnFailure = false, requiredSession = cancellation.session)
+        }
+        val accepted = cancellation != RuntimeRequestBindings.Cancellation.Capacity
+        return BridgeJson.json.encodeToString(BridgeResultEnvelope(BridgeJson.SUPPORTED_PROTOCOL_VERSION, requestId,
+            if (accepted) BridgeResultStatus.Success else BridgeResultStatus.Failure,
+            if (accepted) "Cancellation recorded or request already finished." else "Early cancellation capacity exhausted; request not acknowledged."))
     }
 
     private suspend fun request(
@@ -136,7 +166,7 @@ class GoNativeGateway(
     ): String = withContext(Dispatchers.IO) {
         check(isAvailable()) { "Generated BKX Go runtime is unavailable for this ABI." }
         val session = if (requiredSession == null) ensureSession() else synchronized(stateLock) {
-            check(sessionId == requiredSession && process?.let(::isAlive) == true && writer != null) { "Provider runtime session ended; select again." }
+            check(sessionId == requiredSession && process?.let(::isAlive) == true && writer != null) { "Bound runtime session ended; do not replay the request." }
             SessionHandle(requiredSession, requireNotNull(writer))
         }
         val commandId = "android-${sequence.incrementAndGet()}"

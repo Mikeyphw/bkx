@@ -315,22 +315,48 @@ func listPrivilegedMedia(ctx OperationContext, path string, m mountRecord, rows 
 // The caller owns the verified descriptor for the entire capture. maxRaw
 // counts hidden, inaccessible and excluded mount entries too.
 func readPrivilegedDirectory(ctx OperationContext, f *os.File, path string, m mountRecord, rows []mountRecord, hidden bool, maxRaw int) ([]fsutil.Entry, error) {
+	entries := []fsutil.Entry{}
+	if err := streamPrivilegedDirectory(ctx, f, path, m, rows, hidden, maxRaw, func(entry fsutil.Entry) error { entries = append(entries, entry); return nil }); err != nil {
+		return nil, err
+	}
+
+	if err := listcancel.StableSort(entries, func(a, b fsutil.Entry) bool {
+		if (a.Kind == "directory") != (b.Kind == "directory") {
+			return a.Kind == "directory"
+		}
+		x, y := strings.ToLower(a.Name), strings.ToLower(b.Name)
+		if x != y {
+			return x < y
+		}
+		return a.Name < b.Name
+	}, func() error { return checkCancelled(ctx, "sorting privileged directory") }); err != nil {
+		return nil, err
+	}
+
+	if err := checkCancelled(ctx, "publishing privileged listing"); err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
+// streamPrivilegedDirectory retains the same descriptor and nested-mount checks
+// without accumulating a complete in-memory listing.
+func streamPrivilegedDirectory(ctx OperationContext, f *os.File, path string, m mountRecord, rows []mountRecord, hidden bool, maxRaw int, emit func(fsutil.Entry) error) error {
 	var err error
 	raw := 0
-	entries := []fsutil.Entry{}
 	for {
 		if err = checkCancelled(ctx, "listing privileged mount"); err != nil {
-			return nil, err
+			return err
 		}
 		names, readErr := f.Readdirnames(256)
 		if maxRaw > 0 && len(names) > maxRaw-raw {
-			return nil, berror.Validation("Directory exceeds snapshot capacity; choose a smaller folder", nil)
+			return berror.Validation("Directory exceeds snapshot capacity; choose a smaller folder", nil)
 		}
 		raw += len(names)
 		for i, name := range names {
 			if i%32 == 0 {
 				if err = checkCancelled(ctx, "listing privileged mount"); err != nil {
-					return nil, err
+					return err
 				}
 			}
 			if !hidden && strings.HasPrefix(name, ".") {
@@ -348,7 +374,10 @@ func readPrivilegedDirectory(ctx OperationContext, f *os.File, path string, m mo
 			if checkMountDescriptor(fd, m) == nil {
 				entry, e := descriptorEntry(item, child)
 				if e == nil && (entry.Kind == "file" || entry.Kind == "directory") {
-					entries = append(entries, entry)
+					if e = emit(entry); e != nil {
+						item.Close()
+						return e
+					}
 				}
 			}
 			item.Close()
@@ -357,27 +386,12 @@ func readPrivilegedDirectory(ctx OperationContext, f *os.File, path string, m mo
 			break
 		}
 		if readErr != nil {
-			return nil, readErr
+			return readErr
 		}
 	}
-	if err := listcancel.StableSort(entries, func(a, b fsutil.Entry) bool {
-		if (a.Kind == "directory") != (b.Kind == "directory") {
-			return a.Kind == "directory"
-		}
-		x, y := strings.ToLower(a.Name), strings.ToLower(b.Name)
-		if x != y {
-			return x < y
-		}
-		return a.Name < b.Name
-	}, func() error { return checkCancelled(ctx, "sorting privileged directory") }); err != nil {
-		return nil, err
-	}
-
-	if err = checkCancelled(ctx, "publishing privileged listing"); err != nil {
-		return nil, err
-	}
-	return entries, nil
+	return checkCancelled(ctx, "publishing privileged listing")
 }
+
 func verifyPrivilegedPath(path, identity string, write bool) (mountRecord, []mountRecord, error) {
 	namespace, rows, err := readPrivilegedMountTable()
 	if err != nil {

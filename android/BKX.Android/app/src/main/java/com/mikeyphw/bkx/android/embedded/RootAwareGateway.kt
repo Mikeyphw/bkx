@@ -35,8 +35,9 @@ class RootAwareGateway internal constructor(
         localGateway, object : EmbeddedRuntimeGateway {
             override suspend fun readinessJson() = rootClient.readinessJson()
             override suspend fun executeJson(requestJson: String) = rootClient.executeJson(requestJson)
-            override suspend fun progressJson(requestId: String) = rootClient.progressJson(requestId)
-            override suspend fun cancelJson(requestId: String) = rootClient.cancelJson(requestId)
+            override suspend fun executeCancellableJson(requestJson: String, superseded: () -> Boolean) = rootClient.executeCancellableJson(requestJson, superseded)
+            override suspend fun progressJson(requestId: String) = rootClient.progressCancellableJson(requestId)
+            override suspend fun cancelJson(requestId: String) = rootClient.cancelCancellableJson(requestId)
         }, rootClient::rootAvailable, modeProvider,
     )
 
@@ -58,14 +59,16 @@ class RootAwareGateway internal constructor(
 
     override suspend fun executeJson(requestJson: String): String = executeWithStorageReview(requestJson) { }
 
+    override suspend fun executeCancellableJson(requestJson: String, superseded: () -> Boolean): String = executeWithStorageReview(requestJson, superseded) { }
+
     /** Revalidate app-owned grants and the UUID observation after the native mount probe. */
-    internal suspend fun executeWithStorageReview(requestJson: String, review: suspend () -> Unit): String {
+    internal suspend fun executeWithStorageReview(requestJson: String, superseded: () -> Boolean = { false }, review: suspend () -> Unit): String {
         val request = BridgeJson.json.decodeFromString<BridgeRequestEnvelope>(requestJson)
         val id = request.requestId
         require(BINDING !in request.payload && request.operation != PROBE) { "Route preflight fields are reserved for the gateway." }
         val session = synchronized(lock) {
             check(id !in sessions && id !in finished) { "Request identity has already been used." }
-            RootRouteSession().also {
+            RootRouteSession(superseded).also {
                 if (pendingCancel.remove(id)) it.cancel()
                 sessions[id] = it
             }
@@ -80,7 +83,10 @@ class RootAwareGateway internal constructor(
             val privilegedPicker = request.operation == "storage.privileged_mounts" ||
                 (request.operation in setOf("filesystem.list", "filesystem.stat") && "privileged_mount_identity" in request.payload)
             if (mode == RootAccessMode.Required || privilegedPicker) {
-                if (mode == RootAccessMode.Disabled || safOnly || !rootAvailable()) return denied(id, safOnly)
+                if (mode == RootAccessMode.Disabled || safOnly) return denied(id, safOnly)
+                val available = rootAvailable()
+                if (session.isCancelled()) return cancelled(id)
+                if (!available) return denied(id, safOnly)
                 route = RootExecutionRoute.Root
             }
             if (request.operation in STORAGE_OPERATIONS) {
@@ -107,7 +113,7 @@ class RootAwareGateway internal constructor(
             if (!session.beginExecution(route, id)) return cancelled(id)
             val bound = if (binding == null) request else request.copy(payload = JsonObject(request.payload + (BINDING to JsonPrimitive(binding))))
             // Once dispatched, return its result or propagate its failure; never retry as root.
-            return gateway(route).executeJson(BridgeJson.encodeRequest(bound))
+            return gateway(route).executeCancellableJson(BridgeJson.encodeRequest(bound), session::isCancelled)
         } finally {
             synchronized(lock) {
                 sessions.remove(id)
@@ -122,7 +128,8 @@ class RootAwareGateway internal constructor(
         val probe = BridgeRequestEnvelope(requestId = id, operation = PROBE, payload = JsonObject(mapOf(
             "operation" to JsonPrimitive(request.operation), "payload" to request.payload,
         )))
-        val raw = gateway(route).executeJson(BridgeJson.encodeRequest(probe))
+        val raw = try { gateway(route).executeCancellableJson(BridgeJson.encodeRequest(probe), session::isCancelled) }
+        finally { session.finishProbe(id) }
         if (session.isCancelled()) return null
         return BridgeJson.parseFinalResult(raw, id)
     }
@@ -147,12 +154,15 @@ class RootAwareGateway internal constructor(
         BridgeRequestIdPolicy.requireValid(requestId)
         val target = synchronized(lock) {
             val session = sessions[requestId]
-            if (session == null && requestId !in finished) remember(pendingCancel, requestId)
+            if (session == null && requestId !in finished && requestId !in pendingCancel) {
+                if (pendingCancel.size >= 128) return failure(requestId, "validation", "Early cancellation capacity exhausted; request not acknowledged.")
+                pendingCancel.add(requestId)
+            }
             session?.cancel()
         }
         if (target != null) {
             val result = BridgeJson.parseFinalResult(gateway(target.route).cancelJson(target.id), target.id)
-            if (target.executing) return resultFor(result, requestId)
+            if (target.executing || result.status != BridgeResultStatus.Success) return resultFor(result, requestId)
         }
         return BridgeJson.json.encodeToString(BridgeResultEnvelope(1, requestId, BridgeResultStatus.Success, "Cancellation recorded before dispatch or request already finished."))
     }

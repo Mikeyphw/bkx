@@ -103,6 +103,9 @@ type Dispatcher struct {
 	directorySnapshots directorySnapshotCache
 }
 
+// CloseDirectorySnapshots releases anonymous index descriptors at session shutdown.
+func (d *Dispatcher) CloseDirectorySnapshots() { d.directorySnapshots.Close() }
+
 func New(store *runstore.Store) *Dispatcher {
 	home, _ := os.UserHomeDir()
 	return NewWithStores(

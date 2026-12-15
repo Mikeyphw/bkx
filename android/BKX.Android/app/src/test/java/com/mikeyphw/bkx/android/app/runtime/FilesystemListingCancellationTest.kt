@@ -29,6 +29,13 @@ class FilesystemListingCancellationTest {
         request.finish()
         assertFalse(request.supersede())
     }
+    @Test fun dispatchTokenRemainsSupersededDuringBackendReadiness() {
+        val request = FilesystemListingCancellation()
+        assertTrue(request.beginDispatch())
+        assertFalse(request.isSuperseded())
+        assertTrue(request.supersede())
+        assertTrue(request.isSuperseded())
+    }
     @Test fun dispatchAndSupersessionRaceHasExactlyOneSafeOutcome() {
         repeat(100) {
             val request = FilesystemListingCancellation()

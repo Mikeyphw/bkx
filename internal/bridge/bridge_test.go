@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -364,5 +365,44 @@ func TestDirectoryPageOptInSurvivesBridgeSerialization(t *testing.T) {
 		if enabled && (r.DirectoryPage == nil || r.DirectoryPage.Total != 0 || r.DirectoryPage.HasMore || r.DirectoryPage.RequestedPath != root) {
 			t.Fatal(r.DirectoryPage)
 		}
+	}
+}
+
+func TestEarlyCancellationCapacityPreservesRegisteredAndPendingRequests(t *testing.T) {
+	rt := NewAndroid(nil)
+	for i := 0; i < 512; i++ {
+		if result := rt.Cancel(fmt.Sprintf("early-%d", i)); result.Status != "success" {
+			t.Fatal(i, result)
+		}
+	}
+	if result := rt.Cancel("overflow"); result.Status != "failure" {
+		t.Fatal(result)
+	}
+	if !rt.registerRequest("active-listing") {
+		t.Fatal("register")
+	}
+	if result := rt.Cancel("active-listing"); result.Status != "success" || !rt.isCancelled("active-listing") {
+		t.Fatal(result)
+	}
+	if !rt.isCancelled("early-0") {
+		t.Fatal("earlier cancellation evicted")
+	}
+	if result := rt.Execute(requestJSON(t, "early-0", "storage.locations", map[string]any{})); result.Status != "cancelled" {
+		t.Fatal(result)
+	}
+	rt.finish("active-listing", cancelled("active-listing", "done"))
+	if result := rt.Cancel("active-listing"); result.Status != "success" || rt.isCancelled("active-listing") {
+		t.Fatal("late cancellation became pending", result)
+	}
+}
+func TestQueueRefusalUsesTerminalEnvelopeAndConsumesEarlyCancellation(t *testing.T) {
+	rt := NewAndroid(nil)
+	raw := requestJSON(t, "queued-refusal", "storage.locations", map[string]any{})
+	if result := rt.RefuseQueuedExecution(raw); result.Status != "failure" || result.RequestID != "queued-refusal" {
+		t.Fatal(result)
+	}
+	rt.Cancel("queued-cancel")
+	if result := rt.RefuseQueuedExecution(requestJSON(t, "queued-cancel", "storage.locations", map[string]any{})); result.Status != "cancelled" || rt.isCancelled("queued-cancel") {
+		t.Fatal(result)
 	}
 }

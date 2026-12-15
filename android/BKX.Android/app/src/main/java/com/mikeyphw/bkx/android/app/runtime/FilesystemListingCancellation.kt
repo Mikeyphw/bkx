@@ -18,5 +18,7 @@ internal class FilesystemListingCancellation {
         State.Superseded, State.Finished -> false
     }
 
+    @Synchronized fun isSuperseded(): Boolean = state == State.Superseded
+
     @Synchronized fun finish() { state = State.Finished }
 }

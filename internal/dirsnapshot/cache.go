@@ -15,9 +15,10 @@ const (
 )
 
 var (
-	ErrExpired   = errors.New("directory snapshot expired or changed; refresh the folder")
-	ErrCapacity  = errors.New("directory exceeds snapshot capacity; choose a smaller folder")
-	ErrDuplicate = errors.New("directory snapshot contains duplicate entry identities")
+	ErrExpired      = errors.New("directory snapshot expired or changed; refresh the folder")
+	ErrCapacity     = errors.New("directory exceeds snapshot capacity; choose a smaller folder")
+	ErrDuplicate    = errors.New("directory snapshot contains duplicate entry identities")
+	ErrPageCapacity = errors.New("directory page exceeds transport capacity; request a smaller page")
 )
 
 // Key is bound to one browse generation, route and current storage identity.

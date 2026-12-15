@@ -4,6 +4,7 @@ import com.mikeyphw.bkx.android.core.backend.BackendReadiness
 import com.mikeyphw.bkx.android.core.bridge.BridgeRequestEnvelope
 import com.mikeyphw.bkx.android.core.bridge.BridgeRequestFiles
 import java.nio.file.Files
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -139,6 +140,45 @@ class EmbeddedBkxBackendTest {
         assertTrue(submission.accepted)
         assertEquals("req-cancel", gateway.cancelledRequestId)
         assertTrue(cancelFile.readText().contains("\"action\":\"cancel\""))
+    }
+
+    @Test
+    fun cancellationBeforeGatewayRegistrationSuppressesDispatchWithoutTouchingOtherWork() = runTest {
+        val gateway = FakeGateway()
+        val backend = EmbeddedBkxBackend(gateway, StandardTestDispatcher(testScheduler))
+        val root = Files.createTempDirectory("bkx-listing-cancel").toFile()
+        val files = BridgeRequestFiles("listing-cancel", root.resolve("request.json").path,
+            root.resolve("result.json").path, root.resolve("progress.jsonl").path, root.resolve("cancel.json").path)
+        assertTrue(backend.cancelListing("listing-cancel", files.cancelFilePath).accepted)
+        val submission = backend.submitCancellableListing(BridgeRequestEnvelope(requestId = "listing-cancel", operation = "filesystem.list"), files) { true }
+        assertTrue(submission.accepted)
+        assertEquals(null, gateway.cancelledRequestId)
+        assertEquals(null, gateway.lastRequestJson)
+        assertEquals(com.mikeyphw.bkx.android.core.bridge.BridgeResultStatus.Cancelled, backend.readFinalResult(root.resolve("result.json").readText()).status)
+    }
+
+    @Test
+    fun supersessionDuringReadinessNeverDispatchesListing() = runTest {
+        val started = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val resume = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val actual = FakeGateway()
+        val gateway = object : EmbeddedRuntimeGateway by actual {
+            override suspend fun readinessJson(): String { started.complete(Unit); resume.await(); return actual.readinessJson() }
+        }
+        val backend = EmbeddedBkxBackend(gateway, StandardTestDispatcher(testScheduler))
+        val root = Files.createTempDirectory("bkx-readiness-cancel").toFile()
+        val files = BridgeRequestFiles("listing-wait", root.resolve("request.json").path,
+            root.resolve("result.json").path, root.resolve("progress.jsonl").path, root.resolve("cancel.json").path)
+        var superseded = false
+        val pending = async { backend.submitCancellableListing(BridgeRequestEnvelope(requestId = "listing-wait", operation = "filesystem.list"), files) { superseded } }
+        started.await()
+        superseded = true
+        assertTrue(backend.cancelListing("listing-wait", files.cancelFilePath).accepted)
+        resume.complete(Unit)
+        assertTrue(pending.await().accepted)
+        assertEquals(null, actual.cancelledRequestId)
+        assertEquals(null, actual.lastRequestJson)
+        assertEquals(com.mikeyphw.bkx.android.core.bridge.BridgeResultStatus.Cancelled, backend.readFinalResult(root.resolve("result.json").readText()).status)
     }
 
     private class FakeGateway(

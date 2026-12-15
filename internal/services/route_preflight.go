@@ -467,6 +467,9 @@ func probeRoutePath(ctx OperationContext, path string, p routePath) error {
 	}
 }
 func (d *Dispatcher) storageRoutePreflight(ctx OperationContext, p map[string]any) (Result, error) {
+	if err := checkCancelled(ctx, "preparing storage route preflight"); err != nil {
+		return Result{}, err
+	}
 	op, err := requiredString(p, "operation")
 	if err != nil {
 		return Result{}, err
@@ -484,8 +487,14 @@ func (d *Dispatcher) storageRoutePreflight(ctx OperationContext, p map[string]an
 	if _, ok := payload[routeBindingField]; ok {
 		return Result{}, berror.Validation("Reserved storage route binding", nil)
 	}
+	if err := checkCancelled(ctx, "resolving storage route requirements"); err != nil {
+		return Result{}, err
+	}
 	r, err := d.operationRouteRequirements(op, payload)
 	if err != nil {
+		return Result{}, err
+	}
+	if err := checkCancelled(ctx, "binding storage route"); err != nil {
 		return Result{}, err
 	}
 	binding, err := routeBinding(op, payload, r)
@@ -501,6 +510,9 @@ func (d *Dispatcher) storageRoutePreflight(ctx OperationContext, p map[string]an
 	// Check every policy before considering root: denial must not conceal an
 	// invalid URI or protected write target elsewhere in the request.
 	for _, p := range r.Paths {
+		if err := checkCancelled(ctx, "resolving storage route paths"); err != nil {
+			return Result{}, err
+		}
 		path, sensitive, err := routeLocalPath(p)
 		if err != nil {
 			return Result{}, err
@@ -511,6 +523,9 @@ func (d *Dispatcher) storageRoutePreflight(ctx OperationContext, p map[string]an
 	}
 	rootRequired := false
 	for _, p := range paths {
+		if err := checkCancelled(ctx, "probing storage route paths"); err != nil {
+			return Result{}, err
+		}
 		if p.sensitive && os.Geteuid() != 0 {
 			rootRequired = true
 			continue
@@ -555,6 +570,9 @@ func (d *Dispatcher) storageRoutePreflight(ctx OperationContext, p map[string]an
 			return Result{}, berror.WrapExternal("checking local storage access", "", "go-os", err)
 		}
 
+	}
+	if err := checkCancelled(ctx, "publishing storage route preflight"); err != nil {
+		return Result{}, err
 	}
 	decision := "local"
 	if rootRequired {

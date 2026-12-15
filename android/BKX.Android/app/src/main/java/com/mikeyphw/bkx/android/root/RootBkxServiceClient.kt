@@ -36,6 +36,8 @@ class RootBkxServiceClient(
     private val bindMutex = Mutex()
     private val executeMutex = Mutex()
     private val stateLock = Any()
+    private val routeLock = Any()
+    private val routeRequests = mutableMapOf<String, IBkxRootEngineService>()
 
     @Volatile
     private var remote: IBkxRootEngineService? = null
@@ -186,6 +188,39 @@ class RootBkxServiceClient(
 
     suspend fun executeJson(requestJson: String): String = executeMutex.withLock {
         call(EXECUTE_TIMEOUT_MS) { it.executeJson(requestJson) }
+    }
+
+    suspend fun executeCancellableJson(requestJson: String, superseded: () -> Boolean): String = executeMutex.withLock {
+        val request = com.mikeyphw.bkx.android.core.bridge.BridgeJson.json.decodeFromString(
+            com.mikeyphw.bkx.android.core.bridge.BridgeRequestEnvelope.serializer(), requestJson)
+        if (superseded()) return@withLock routeResult(request.requestId, com.mikeyphw.bkx.android.core.bridge.BridgeResultStatus.Cancelled)
+        call(EXECUTE_TIMEOUT_MS) { service ->
+            val committed = synchronized(routeLock) {
+                if (superseded()) false else { check(routeRequests.put(request.requestId, service) == null); true }
+            }
+            // Once committed, actually dispatch to this service even if the
+            // cancellation arrives first. Its early-cancel registry will consume it.
+            if (!committed) routeResult(request.requestId, com.mikeyphw.bkx.android.core.bridge.BridgeResultStatus.Cancelled)
+            else try { service.executeJson(requestJson) }
+            finally { synchronized(routeLock) { routeRequests.remove(request.requestId) } }
+        }
+    }
+
+    private fun routeResult(id: String, status: com.mikeyphw.bkx.android.core.bridge.BridgeResultStatus): String =
+        com.mikeyphw.bkx.android.core.bridge.BridgeJson.json.encodeToString(
+            com.mikeyphw.bkx.android.core.bridge.BridgeResultEnvelope.serializer(),
+            com.mikeyphw.bkx.android.core.bridge.BridgeResultEnvelope(1, id, status, "Privileged request cancellation recorded or dispatch suppressed."))
+
+    suspend fun cancelCancellableJson(requestId: String): String {
+        val service = synchronized(routeLock) { routeRequests[requestId] }
+            ?: return routeResult(requestId, com.mikeyphw.bkx.android.core.bridge.BridgeResultStatus.Success)
+        // Use the exact binder, never call() which may connect a replacement.
+        return withTimeout(CANCEL_TIMEOUT_MS) { withContext(Dispatchers.IO) { service.cancelJson(requestId) } }
+    }
+
+    suspend fun progressCancellableJson(requestId: String): String {
+        val service = synchronized(routeLock) { routeRequests[requestId] } ?: return "null"
+        return withTimeout(PROGRESS_TIMEOUT_MS) { withContext(Dispatchers.IO) { service.progressJson(requestId) } }
     }
 
     suspend fun progressJson(requestId: String): String = call(PROGRESS_TIMEOUT_MS) {

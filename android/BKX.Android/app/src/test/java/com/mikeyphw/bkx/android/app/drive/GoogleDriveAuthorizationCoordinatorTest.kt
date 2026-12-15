@@ -90,6 +90,36 @@ class GoogleDriveAuthorizationCoordinatorTest {
         assertEquals(0, store.tokenWrites)
     }
 
+    @Test
+    fun cancelledListingWaiterDoesNotCancelSharedBackupAuthorization() {
+        val client = FakeAuthorizationClient()
+        val store = FakeCredentialStore()
+        val coordinator = GoogleDriveAuthorizationCoordinator(client, store)
+        val listing = mutableListOf<GoogleDriveAuthorizationOutcome>()
+        val backup = mutableListOf<GoogleDriveAuthorizationOutcome>()
+        val cancel = coordinator.authorize(listing::add)
+        coordinator.authorize(backup::add)
+        cancel()
+        cancel()
+        client.completeAuthorize(GoogleDriveAuthorizationClientOutcome.Granted("shared-token"))
+        assertTrue(listing.isEmpty())
+        assertEquals(listOf(GoogleDriveAuthorizationOutcome.Connected), backup)
+        assertEquals(1, client.authorizeCalls)
+        assertEquals("shared-token", store.token)
+    }
+
+    @Test
+    fun cancelledWaiterDoesNotReceiveLateFailureOrDisconnectCallback() {
+        val client = FakeAuthorizationClient()
+        val coordinator = GoogleDriveAuthorizationCoordinator(client, FakeCredentialStore())
+        val listing = mutableListOf<GoogleDriveAuthorizationOutcome>()
+        val cancel = coordinator.authorize(listing::add)
+        cancel()
+        coordinator.revoke { }
+        client.completeAuthorize(GoogleDriveAuthorizationClientOutcome.Failed("late"))
+        assertTrue(listing.isEmpty())
+    }
+
     private class FakeAuthorizationClient : GoogleDriveAuthorizationClient {
         var authorizeCalls = 0
         private var authorizeCallback: ((GoogleDriveAuthorizationClientOutcome) -> Unit)? = null

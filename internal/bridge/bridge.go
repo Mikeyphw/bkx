@@ -129,6 +129,7 @@ type RuntimeAdapter struct {
 
 	mu        sync.Mutex
 	cancelled map[string]struct{}
+	active    map[string]struct{}
 	progress  map[string]Progress
 	seq       map[string]int64
 	order     []string
@@ -143,6 +144,7 @@ func NewAndroid(store *runstore.Store) *RuntimeAdapter {
 		services:  dispatcher,
 		runtime:   AndroidRuntime,
 		cancelled: map[string]struct{}{},
+		active:    map[string]struct{}{},
 		progress:  map[string]Progress{},
 		seq:       map[string]int64{},
 	}
@@ -263,16 +265,70 @@ func (r *RuntimeAdapter) Progress(requestID string) (*Progress, error) {
 	return &copy, nil
 }
 
+// Early cancellations are bounded without evicting a different pending
+// request. Registered operations can always receive their own cancellation.
+func (r *RuntimeAdapter) recordCancellation(id string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.cancelled[id]; ok {
+		return nil
+	}
+	if _, active := r.active[id]; !active {
+		if p, ok := r.progress[id]; ok && (p.Phase == "success" || p.Phase == "failure" || p.Phase == "cancelled") {
+			return nil
+		}
+		early := 0
+		for existing := range r.cancelled {
+			if _, active := r.active[existing]; !active {
+				early++
+			}
+		}
+		if early >= 512 {
+			return berror.Validation("Early cancellation capacity exhausted; request not acknowledged", nil)
+		}
+	}
+	r.cancelled[id] = struct{}{}
+	return nil
+}
+func (r *RuntimeAdapter) registerRequest(id string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, active := r.active[id]; active {
+		return false
+	}
+	r.active[id] = struct{}{}
+	return true
+}
 func (r *RuntimeAdapter) Cancel(requestID string) Result {
 	id, err := requireRequestID(requestID)
 	if err != nil {
 		return failure("unknown", err)
 	}
-	r.mu.Lock()
-	r.cancelled[id] = struct{}{}
-	r.mu.Unlock()
+	if err = r.recordCancellation(id); err != nil {
+		return failure(id, err)
+	}
 	return success(id, "Cancellation recorded for the embedded operation.", nil, nil)
 }
+
+// RefuseQueuedExecution returns a normal terminal envelope, not a transport
+// error that could cause Android to destroy the shared runtime. Nothing runs.
+func (r *RuntimeAdapter) RefuseQueuedExecution(raw string) Result {
+	request, err := parseRequest(raw)
+	if err != nil {
+		return failure("unknown", err)
+	}
+	if !r.registerRequest(request.RequestID) {
+		return failure(request.RequestID, berror.Validation("Request identity already active", nil))
+	}
+	result := failure(request.RequestID, berror.Validation("Embedded execution queue is full; retry the request", nil))
+	if r.isCancelled(request.RequestID) {
+		result = cancelled(request.RequestID, "Operation cancelled before queue admission.")
+	}
+	r.finish(request.RequestID, result)
+	return result
+}
+
+func (r *RuntimeAdapter) CloseDirectorySnapshots() { r.services.CloseDirectorySnapshots() }
 
 func (r *RuntimeAdapter) Execute(raw string) Result { return r.ExecuteWithProviders(raw, nil) }
 func (r *RuntimeAdapter) ExecuteWithProviders(raw string, registry *providerstream.Registry) Result {
@@ -286,6 +342,9 @@ func (r *RuntimeAdapter) ExecuteWithProviders(raw string, registry *providerstre
 		return result
 	}
 	requestID = request.RequestID
+	if !r.registerRequest(requestID) {
+		return failure(requestID, berror.Validation("Request identity already active", nil))
+	}
 	if registry != nil {
 		defer registry.Release(requestID)
 	}
@@ -356,6 +415,7 @@ func (r *RuntimeAdapter) finish(requestID string, result Result) {
 	r.emit(requestID, result.Status, result.Summary, final)
 	r.mu.Lock()
 	delete(r.cancelled, requestID)
+	delete(r.active, requestID)
 	r.trimLocked()
 	r.mu.Unlock()
 }
@@ -379,9 +439,9 @@ func (r *RuntimeAdapter) handleCancelOperation(request Request) Result {
 			target = validated
 		}
 	}
-	r.mu.Lock()
-	r.cancelled[target] = struct{}{}
-	r.mu.Unlock()
+	if err := r.recordCancellation(target); err != nil {
+		return failure(request.RequestID, err)
+	}
 	if err := r.services.RequestCancellation(target); err != nil {
 		return failure(request.RequestID, err)
 	}

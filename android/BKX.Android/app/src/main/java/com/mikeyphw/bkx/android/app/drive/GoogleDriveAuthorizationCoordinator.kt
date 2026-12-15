@@ -42,24 +42,33 @@ internal class GoogleDriveAuthorizationCoordinator(
     private val lock = Any()
     private var generation = 0L
     private var activeAuthorizationGeneration: Long? = null
-    private var waiters = mutableListOf<(GoogleDriveAuthorizationOutcome) -> Unit>()
+    private class Waiter(private val callback: (GoogleDriveAuthorizationOutcome) -> Unit) {
+        private val active = java.util.concurrent.atomic.AtomicBoolean(true)
+        fun cancel() { active.set(false) }
+        fun deliver(outcome: GoogleDriveAuthorizationOutcome) { if (active.compareAndSet(true, false)) callback(outcome) }
+    }
+    private var waiters = mutableListOf<Waiter>()
 
     fun readiness(): GoogleDriveRemoteReadiness = credentialStore.readiness()
 
-    fun authorize(callback: (GoogleDriveAuthorizationOutcome) -> Unit) {
+    /** Cancel only this waiter; the shared credential refresh may still serve other operations. */
+    fun authorize(callback: (GoogleDriveAuthorizationOutcome) -> Unit): () -> Unit {
+        val waiter = Waiter(callback)
+        val cancellation = { synchronized(lock) { waiter.cancel(); waiters.remove(waiter) }; Unit }
         val generationToLaunch: Long
         synchronized(lock) {
             val active = activeAuthorizationGeneration
             if (active != null) {
-                waiters += callback
-                return
+                waiters += waiter
+                return cancellation
             }
             generation += 1
             generationToLaunch = generation
             activeAuthorizationGeneration = generationToLaunch
-            waiters += callback
+            waiters += waiter
         }
         client.authorize { outcome -> finishAuthorization(generationToLaunch, outcome) }
+        return cancellation
     }
 
     fun completeAuthorization(data: Intent?, callback: (GoogleDriveAuthorizationOutcome) -> Unit) {
@@ -69,11 +78,11 @@ internal class GoogleDriveAuthorizationCoordinator(
             val stale = waiters.toList()
             waiters.clear()
             activeAuthorizationGeneration = nextGeneration
-            waiters += callback
+            waiters += Waiter(callback)
             nextGeneration to stale
         }
         staleCallbacks.forEach {
-            it(GoogleDriveAuthorizationOutcome.Failed("Google Drive authorization was superseded by a newer consent result."))
+            it.deliver(GoogleDriveAuthorizationOutcome.Failed("Google Drive authorization was superseded by a newer consent result."))
         }
         client.completeAuthorization(data) { outcome -> finishAuthorization(generationToLaunch, outcome) }
     }
@@ -87,7 +96,7 @@ internal class GoogleDriveAuthorizationCoordinator(
             stale to runCatching { credentialStore.disconnectLocal() }
         }
         staleCallbacks.forEach {
-            it(GoogleDriveAuthorizationOutcome.Failed("Google Drive authorization result was ignored because the connection was disconnected."))
+            it.deliver(GoogleDriveAuthorizationOutcome.Failed("Google Drive authorization result was ignored because the connection was disconnected."))
         }
         client.revoke { remoteResult ->
             callback(
@@ -115,7 +124,7 @@ internal class GoogleDriveAuthorizationCoordinator(
                 callbacks to outcome
             }
         } ?: return
-        delivery.first.forEach { it(delivery.second) }
+        delivery.first.forEach { it.deliver(delivery.second) }
     }
 
     private fun consume(clientOutcome: GoogleDriveAuthorizationClientOutcome): GoogleDriveAuthorizationOutcome = when (clientOutcome) {

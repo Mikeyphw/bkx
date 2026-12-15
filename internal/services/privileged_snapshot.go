@@ -12,6 +12,7 @@ import (
 	"bkx/internal/berror"
 	"bkx/internal/dirpage"
 	"bkx/internal/dirsnapshot"
+	"bkx/internal/fsutil"
 )
 
 // The verified mount identity includes its namespace. Bind every nested mount
@@ -63,38 +64,30 @@ func (d *Dispatcher) privilegedSnapshotList(ctx OperationContext, path, identity
 	if e != nil {
 		return Result{}, e
 	}
-	capture := func() ([]dirsnapshot.Item[Artifact], error) {
+	capture := func(emit dirsnapshot.Emit[Artifact]) error {
 		f, m, rows, value, e := openPrivilegedSnapshotDirectory(path, identity)
 		if e != nil {
-			return nil, e
+			return e
 		}
 		defer f.Close()
 		if value != key.Identity {
-			return nil, dirsnapshot.ErrExpired
+			return dirsnapshot.ErrExpired
 		}
-		entries, e := readPrivilegedDirectory(ctx, f, path, m, rows, hidden, dirsnapshot.MaxEntries)
-		if e != nil {
-			return nil, e
-		}
-		items := make([]dirsnapshot.Item[Artifact], 0, len(entries))
-		for i, entry := range entries {
-			if i%32 == 0 {
-				if e = check(); e != nil {
-					return nil, e
-				}
-			}
+		e = streamPrivilegedDirectory(ctx, f, path, m, rows, hidden, dirsnapshot.DiskMaxEntries, func(entry fsutil.Entry) error {
 			size, modified := entry.SizeBytes, entry.ModifiedAtEpochMillis
-			a := Artifact{Label: entry.Kind, Path: entry.Path, SizeBytes: &size, ModifiedAtEpochMillis: &modified}
-			items = append(items, dirsnapshot.Item[Artifact]{Identity: entry.Path, Value: a, Bytes: 256 + len(a.Path) + len(a.Label)})
+			return emit(entry.Path, dirsnapshot.Order{Directory: entry.Kind == "directory", Name: entry.Name}, Artifact{Label: entry.Kind, Path: entry.Path, SizeBytes: &size, ModifiedAtEpochMillis: &modified})
+		})
+		if e != nil {
+			return e
 		}
 		if after, e := binding(); e != nil || after != key.Identity {
-			return nil, dirsnapshot.ErrExpired
+			return dirsnapshot.ErrExpired
 		}
-		return items, nil
+		return nil
 	}
-	page, total, e := d.directorySnapshots.PageWithCheck(key, offset, time.Now(), check, capture)
+	page, total, e := d.directorySnapshots.Page(key, offset, time.Now(), check, capture)
 	if e != nil {
-		if errors.Is(e, dirsnapshot.ErrExpired) || errors.Is(e, dirsnapshot.ErrCapacity) || errors.Is(e, dirsnapshot.ErrDuplicate) {
+		if errors.Is(e, dirsnapshot.ErrExpired) || errors.Is(e, dirsnapshot.ErrCapacity) || errors.Is(e, dirsnapshot.ErrDuplicate) || errors.Is(e, dirsnapshot.ErrPageCapacity) {
 			return Result{}, berror.Validation(e.Error(), nil)
 		}
 		return Result{}, e

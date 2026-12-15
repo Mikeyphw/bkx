@@ -14,21 +14,21 @@ internal object RootFallbackPolicy {
 internal data class RouteTarget(val route: RootExecutionRoute, val id: String, val executing: Boolean)
 
 /** Progress/cancellation follow the active stage, even if settings change mid-request. */
-internal class RootRouteSession {
+internal class RootRouteSession(private val superseded: () -> Boolean = { false }) {
     private var cancelled = false
     private var target: RouteTarget? = null
     private var dispatched = false
 
     @Synchronized fun beginProbe(route: RootExecutionRoute, id: String): Boolean {
         check(!dispatched)
-        if (cancelled) return false
+        if (isCancelled()) return false
         target = RouteTarget(route, id, false)
         return true
     }
 
     @Synchronized fun beginExecution(route: RootExecutionRoute, id: String): Boolean {
         check(!dispatched) { "A storage request must never be dispatched twice." }
-        if (cancelled) return false
+        if (isCancelled()) return false
         dispatched = true
         target = RouteTarget(route, id, true)
         return true
@@ -39,5 +39,8 @@ internal class RootRouteSession {
         cancelled = true
         return target
     }
-    @Synchronized fun isCancelled(): Boolean = cancelled
+    @Synchronized fun finishProbe(id: String) {
+        if (target?.id == id && target?.executing == false) target = null
+    }
+    @Synchronized fun isCancelled(): Boolean = cancelled || superseded()
 }

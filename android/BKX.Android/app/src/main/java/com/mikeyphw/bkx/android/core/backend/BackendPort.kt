@@ -13,6 +13,12 @@ interface BackendPort {
         files: BridgeRequestFiles,
     ): BackendSubmission
 
+    /** The application-owned listing token remains authoritative across backend readiness. */
+    suspend fun submitCancellableListing(request: BridgeRequestEnvelope, files: BridgeRequestFiles,
+        superseded: () -> Boolean): BackendSubmission = submit(request, files)
+
+    suspend fun cancelListing(requestId: String, cancelFilePath: String): BackendSubmission = cancel(requestId, cancelFilePath)
+
     suspend fun progress(requestId: String): BridgeProgressEnvelope?
 
     suspend fun cancel(requestId: String, cancelFilePath: String): BackendSubmission

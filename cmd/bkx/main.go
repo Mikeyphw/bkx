@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"bkx/internal/bridge"
+	"bkx/internal/bridgework"
 	"bkx/internal/contracts"
 	"bkx/internal/executioncontrol"
 	"bkx/internal/providerstream"
@@ -108,6 +109,7 @@ const (
 	maxBridgeSessionCommandBytes = 4 * 1024 * 1024
 	maxBridgeSessionReplyBytes   = 4 * 1024 * 1024
 	maxBridgeSessionConcurrency  = 16
+	maxBridgeSessionQueue        = 16
 )
 
 // runConcurrentBridgeSession is the Android process transport. Execute runs in
@@ -120,8 +122,9 @@ func runConcurrentBridgeSession(rt *bridge.RuntimeAdapter) int {
 	buffer := make([]byte, 0, 64*1024)
 	scanner.Buffer(buffer, maxBridgeSessionCommandBytes)
 	var writeMu sync.Mutex
-	var wg sync.WaitGroup
-	semaphore := make(chan struct{}, maxBridgeSessionConcurrency)
+	pool := bridgework.New(maxBridgeSessionConcurrency, maxBridgeSessionQueue)
+	defer rt.CloseDirectorySnapshots()
+	defer pool.Close()
 
 	write := func(reply concurrentBridgeReply) bool {
 		var buf bytes.Buffer
@@ -155,11 +158,7 @@ func runConcurrentBridgeSession(rt *bridge.RuntimeAdapter) int {
 			write(concurrentBridgeReply{ID: "unknown", Value: map[string]any{"session_error": "missing command id"}})
 			continue
 		}
-		semaphore <- struct{}{}
-		wg.Add(1)
-		go func(command concurrentBridgeCommand) {
-			defer wg.Done()
-			defer func() { <-semaphore }()
+		work := func(command concurrentBridgeCommand) {
 			var value any
 			switch command.Entrypoint {
 			case "readiness":
@@ -198,12 +197,25 @@ func runConcurrentBridgeSession(rt *bridge.RuntimeAdapter) int {
 				value = map[string]any{"session_error": "unknown bridge session entrypoint"}
 			}
 			write(concurrentBridgeReply{ID: command.ID, Value: value})
-		}(command)
+		}
+		switch command.Entrypoint {
+		case "cancel", "progress", "readiness", "provider.release":
+			// Never wait for an execution slot to deliver a control command.
+			work(command)
+		default:
+			captured := command
+			if !pool.TrySubmit(func() { work(captured) }) {
+				var refusal any = map[string]any{"session_error": "bridge command capacity exhausted"}
+				if command.Entrypoint == "execute" {
+					refusal = rt.RefuseQueuedExecution(string(command.Request))
+				}
+				write(concurrentBridgeReply{ID: command.ID, Value: refusal})
+			}
+		}
 	}
 	if err := scanner.Err(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	wg.Wait()
 	return 0
 }

@@ -67,6 +67,13 @@ class SavedStorageGateway(
     override suspend fun readinessJson() = delegate.readinessJson()
     override suspend fun progressJson(requestId: String): String = delegate.progressJson(requestId)
 
+    override suspend fun executeCancellableJson(requestJson: String, superseded: () -> Boolean): String {
+        val request = BridgeJson.json.decodeFromString(BridgeRequestEnvelope.serializer(), requestJson)
+        // This entrypoint is used for read-only picker listings, never saved-job execution.
+        require(request.operation == "filesystem.list")
+        return delegate.executeCancellableJson(requestJson, superseded)
+    }
+
     override suspend fun executeJson(requestJson: String): String {
         val request = BridgeJson.json.decodeFromString(BridgeRequestEnvelope.serializer(), requestJson)
         require(SavedStoragePolicy.RESOLUTIONS !in request.payload) { "Saved storage resolution is reserved for the app owner." }

@@ -28,6 +28,9 @@ class EmbeddedBkxBackend(
     private val gateway: EmbeddedRuntimeGateway,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : BackendPort {
+    private val listingDispatchLock = Any()
+    private val committedListings = mutableSetOf<String>()
+
     override suspend fun checkReadiness(): BackendReadiness = withContext(ioDispatcher) {
         try {
             val document = BridgeJson.json.decodeFromString<EmbeddedReadinessDocument>(gateway.readinessJson())
@@ -53,34 +56,62 @@ class EmbeddedBkxBackend(
         }
     }
 
-    override suspend fun submit(
-        request: BridgeRequestEnvelope,
-        files: BridgeRequestFiles,
-    ): BackendSubmission = withContext(ioDispatcher) {
-        require(request.requestId == files.requestId) { "request id must match request file set" }
-        val readiness = checkReadiness()
-        if (readiness !is BackendReadiness.Ready) {
-            return@withContext BackendSubmission(request.requestId, accepted = false, readiness = readiness)
-        }
+    override suspend fun submit(request: BridgeRequestEnvelope, files: BridgeRequestFiles): BackendSubmission =
+        submitInternal(request, files, null)
 
+    override suspend fun submitCancellableListing(request: BridgeRequestEnvelope, files: BridgeRequestFiles,
+        superseded: () -> Boolean): BackendSubmission {
+        require(request.operation == "filesystem.list")
+        return submitInternal(request, files, superseded)
+    }
+
+    private suspend fun submitInternal(request: BridgeRequestEnvelope, files: BridgeRequestFiles,
+        superseded: (() -> Boolean)?): BackendSubmission = withContext(ioDispatcher) {
+        require(request.requestId == files.requestId) { "request id must match request file set" }
+        fun publishCancelled(readiness: BackendReadiness): BackendSubmission {
+            publish(files.requestFilePath, BridgeJson.encodeRequest(request))
+            val result = BridgeResultEnvelope(request.protocolVersion, request.requestId,
+                com.mikeyphw.bkx.android.core.bridge.BridgeResultStatus.Cancelled, "Directory listing superseded before backend execution.")
+            publish(files.resultFilePath, BridgeJson.json.encodeToString(BridgeResultEnvelope.serializer(), result))
+            return BackendSubmission(request.requestId, accepted = true, readiness = readiness)
+        }
         try {
+            if (superseded?.invoke() == true) return@withContext publishCancelled(BackendReadiness.Checking)
+            val readiness = checkReadiness()
+            if (superseded?.invoke() == true) return@withContext publishCancelled(readiness)
+            if (readiness !is BackendReadiness.Ready) return@withContext BackendSubmission(request.requestId, accepted = false, readiness = readiness)
             val requestJson = BridgeJson.encodeRequest(request)
-            // Publish the request descriptor before execution so long-running work has
-            // durable route evidence even if Android is recreated before final result.
             publish(files.requestFilePath, requestJson)
-            val resultJson = gateway.executeJson(requestJson)
-            // Parse before publishing so malformed runtime output can never become a final result.
+            // Commit to dispatch under the same lock used by cancelListing. If
+            // cancellation wins before this point, no gateway reservation is needed.
+            val resultJson = if (superseded == null) gateway.executeJson(requestJson) else {
+                val committed = synchronized(listingDispatchLock) {
+                    if (superseded()) false else committedListings.add(request.requestId)
+                }
+                if (!committed) return@withContext publishCancelled(readiness)
+                try { gateway.executeCancellableJson(requestJson, superseded) }
+                finally { synchronized(listingDispatchLock) { committedListings.remove(request.requestId) } }
+            }
             BridgeJson.parseFinalResult(resultJson, expectedRequestId = request.requestId)
             publish(files.resultFilePath, resultJson)
             BackendSubmission(request.requestId, accepted = true, readiness = readiness)
         } catch (exc: Exception) {
-            BackendSubmission(
-                requestId = request.requestId,
-                accepted = false,
-                readiness = BackendReadiness.ProbeFailed(
-                    "Embedded BKX execution failed before result publication: ${exc.message ?: exc::class.java.simpleName}",
-                ),
-            )
+            BackendSubmission(request.requestId, accepted = false, readiness = BackendReadiness.ProbeFailed(
+                "Embedded BKX execution failed before result publication: ${exc.message ?: exc::class.java.simpleName}"))
+        }
+    }
+
+    override suspend fun cancelListing(requestId: String, cancelFilePath: String): BackendSubmission = withContext(ioDispatcher) {
+        if (synchronized(listingDispatchLock) { requestId in committedListings }) {
+            return@withContext cancel(requestId, cancelFilePath)
+        }
+        // The caller's supersession token suppresses the queued submission;
+        // don't send unknown IDs to a shared or replacement runtime.
+        try {
+            publish(cancelFilePath, BridgeJson.encodeCancel(com.mikeyphw.bkx.android.core.bridge.BridgeCancelEnvelope(requestId = requestId)))
+            BackendSubmission(requestId, accepted = true, readiness = BackendReadiness.Checking)
+        } catch (exc: Exception) {
+            BackendSubmission(requestId, accepted = false, readiness = BackendReadiness.ProbeFailed("Could not record directory cancellation."))
         }
     }
 

@@ -153,7 +153,7 @@ class BkxOperationCoordinator(
         scope.launch {
             try {
                 val files = BridgeFileLayout.forRequest(requestBaseDirectoryPath, requestId)
-                val submission = backendPort.cancel(requestId, files.cancelFilePath)
+                val submission = backendPort.cancelListing(requestId, files.cancelFilePath)
                 if (!submission.accepted) android.util.Log.w("BKX", "Directory cancellation not acknowledged")
             } catch (error: kotlinx.coroutines.CancellationException) { throw error }
             catch (_: Exception) { android.util.Log.w("BKX", "Directory cancellation could not be sent") }
@@ -285,7 +285,10 @@ class BkxOperationCoordinator(
         var terminalNotification: Pair<ActiveOperation, OperationResultUiState>? = null
 
         return try {
-            val submission = if (slot.listingCancellation?.beginDispatch() == false) null else backendPort.submit(request, files)
+            val listing = slot.listingCancellation
+            val submission = if (listing == null) backendPort.submit(request, files)
+                else if (!listing.beginDispatch()) null
+                else backendPort.submitCancellableListing(request, files, listing::isSuperseded)
             slot.listingCancellation?.finish()
             if (submission != null && !submission.accepted) {
                 val failure = OperationFailureMapper.fromBackendReadiness(submission.readiness)

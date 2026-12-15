@@ -3,7 +3,6 @@ package rcloneops
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
@@ -61,6 +60,10 @@ func streamEntries(ctx context.Context, input io.Reader, emit func(Entry) error)
 		return e
 	}
 	count := 0
+	// Reuse the bounded frame across rows. Scan contiguous buffered chunks
+	// instead of performing a Reader and cancellation call for every byte.
+	// The pipe-close watcher still interrupts a blocked Peek on cancellation.
+	raw := make([]byte, 0, 1024)
 	if b != ']' {
 		for {
 			if b != '{' {
@@ -70,40 +73,60 @@ func streamEntries(ctx context.Context, input io.Reader, emit func(Entry) error)
 				return dirsnapshot.ErrCapacity
 			}
 			count++
-			raw := make([]byte, 1, 512)
-			raw[0] = b
+			raw = append(raw[:0], b)
 			depth := 1
 			quoted, escaped := false, false
 			for depth > 0 {
+				if e = ctx.Err(); e != nil {
+					return e
+				}
 				if len(raw) >= maxObject {
 					return dirsnapshot.ErrCapacity
 				}
-				b, e = next()
+				if _, e = r.Peek(1); e != nil {
+					return e
+				}
+				if limited.N == 0 {
+					return dirsnapshot.ErrCapacity
+				}
+				chunk, e := r.Peek(min(r.Buffered(), maxObject-len(raw)))
 				if e != nil {
 					return e
 				}
-				raw = append(raw, b)
-				if quoted {
-					if escaped {
-						escaped = false
-					} else if b == '\\' {
-						escaped = true
-					} else if b == '"' {
-						quoted = false
+				used := 0
+				for _, c := range chunk {
+					used++
+					if quoted {
+						if escaped {
+							escaped = false
+						} else if c == '\\' {
+							escaped = true
+						} else if c == '"' {
+							quoted = false
+						}
+						continue
 					}
-					continue
+					switch c {
+					case '"':
+						quoted = true
+					case '{', '[':
+						depth++
+					case '}', ']':
+						depth--
+					}
+					if depth == 0 {
+						break
+					}
 				}
-				switch b {
-				case '"':
-					quoted = true
-				case '{', '[':
-					depth++
-				case '}', ']':
-					depth--
+				raw = append(raw, chunk[:used]...)
+				if _, e = r.Discard(used); e != nil {
+					return e
 				}
 			}
 			var entry Entry
-			if e = json.Unmarshal(raw, &entry); e != nil {
+			// The framed object is already bounded; invoke its validating decoder
+			// directly to avoid a redundant outer JSON syntax scan.
+			if e = entry.UnmarshalJSON(raw); e != nil {
 				return fmt.Errorf("decode remote snapshot: %w", e)
 			}
 			if strings.TrimSpace(entry.Name) == "" || entry.Path != entry.Name || entry.Path == "." || entry.Path == ".." || strings.ContainsAny(entry.Path, "/\\\x00") {

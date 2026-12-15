@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -157,5 +158,14 @@ func TestStreamCancellationBeforeNextRowPublication(t *testing.T) {
 	err := streamEntries(ctx, strings.NewReader(rows), func(Entry) error { count++; cancel(); return nil })
 	if count != 1 || !errors.Is(err, context.Canceled) {
 		t.Fatal(count, err)
+	}
+}
+
+func TestStreamFramingAcrossReaderBoundaries(t *testing.T) {
+	body := `[{"Name":"a\"b}","Path":"a\"b}","Other":[{"x":"[\\]"}]},{"Name":"\ud801\udc00","Path":"\ud801\udc00"}]`
+	var rows []string
+	err := streamEntries(context.Background(), iotest.OneByteReader(strings.NewReader(body)), func(e Entry) error { rows = append(rows, e.Name); return nil })
+	if err != nil || len(rows) != 2 || rows[0] != `a"b}` || rows[1] != "𐐀" {
+		t.Fatal(rows, err)
 	}
 }

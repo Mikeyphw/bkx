@@ -1,0 +1,22 @@
+# Registration only: this default-branch file deliberately never builds or qualifies code.
+# Dispatch the corresponding real workflow at the exact qualification ref.
+name: BKX hosted instrumentation
+on:
+  workflow_dispatch:
+    inputs:
+      campaign:
+        description: Exact hosted test campaign (foundation first)
+        type: choice
+        options: [foundation, stgui13m]
+        default: foundation
+permissions:
+  contents: read
+jobs:
+  registration-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Refuse execution of registration placeholder
+        run: |
+          echo 'Registration only. Select the qualified candidate branch containing the real workflow.' >&2
+          exit 1

@@ -2,6 +2,8 @@
 """Host-only adversarial regressions. Fixtures are not Android build/device proof."""
 import importlib.util
 import os
+import shlex
+import textwrap
 from pathlib import Path
 import subprocess
 import tempfile
@@ -119,5 +121,51 @@ class NativeFoundationTests(unittest.TestCase):
         self.assertIn('info.Machine != emAarch64',verifier)
         self.assertNotIn('fs.String("abi"',verifier)
 
+
+    def test_gateway_abi_visible_without_exposing_runtime_internals(self):
+        gateway=(ROOT/'android/BKX.Android/app/src/main/java/com/mikeyphw/bkx/android/embedded/GoNativeGateway.kt').read_text()
+        companion=gateway.split('    companion object {',1)[1].split('\n    }',1)[0]
+        public=[line.strip() for line in companion.splitlines() if line.strip() and not line.strip().startswith('private ')]
+        self.assertEqual(public,['const val ABI = BuildConfig.BKX_RUNTIME_ABI'])
+
+    def test_gradle_retry_is_bounded_and_fails_closed(self):
+        workflow=(ROOT/'.github/workflows/bkx-instrumentation-foundation.yml').read_text()
+        self.assertIn('max-parallel: 1',workflow)
+        start=workflow.index('          # Retry only the observed transient Maven Central resolution failure.')
+        end=workflow.index('      - name:',start)
+        block=textwrap.dedent(workflow[start:end])
+        rate_limit="ArtifactResolveException: Could not HEAD 'https://repo.maven.apache.org/maven2/example.jar'. Received status code 429 from server: Too Many Requests"
+        for name, message, success_after, rc, attempts, expected, delays in (
+            ('immediate success','',1,1,1,0,[]),
+            ('recover',rate_limit,2,1,2,0,['45']),
+            ('exhausted',rate_limit,99,1,3,1,['45','90']),
+            ('compile','Kotlin compiler error',99,1,1,1,[]),
+            ('mixed',rate_limit+'\nKotlin compiler error',99,1,1,1,[]),
+            ('foreign repository',rate_limit.replace('repo.maven.apache.org','other.invalid'),99,1,1,1,[]),
+            ('nonresolution',rate_limit.replace('ArtifactResolveException','OtherException'),99,1,1,1,[]),
+            ('signal',rate_limit,99,137,1,137,[]),
+        ):
+            with self.subTest(name=name):
+                folder=self.root/name; (folder/'bkx-foundation').mkdir(parents=True)
+                setup=f"""set -euo pipefail
+export RUNNER_TEMP={shlex.quote(str(folder))}
+flags=(-PbkxInstrumentationAbi=x86_64)
+count=0
+gradle() {{
+  count=$(find "$RUNNER_TEMP/bkx-foundation" -name 'call-*' | wc -l)
+  count=$((count+1))
+  touch "$RUNNER_TEMP/bkx-foundation/call-$count"
+  if [[ "$count" -ge {success_after} ]]; then echo 'BUILD SUCCESSFUL'; return 0; fi
+  printf '%s\\n' {shlex.quote(message)}
+  return {rc}
+}}
+sleep() {{ echo "$1" >> "$RUNNER_TEMP/delays"; }}
+"""
+                result=subprocess.run(['bash','-c',setup+block],capture_output=True,text=True,timeout=10)
+                self.assertEqual(result.returncode,expected,result.stdout+result.stderr)
+                self.assertEqual(len(list((folder/'bkx-foundation').glob('build-attempt-*.log'))),attempts)
+                delay_file=folder/'delays'
+                self.assertEqual(delay_file.read_text().splitlines() if delay_file.exists() else [],delays)
+                self.assertEqual('BUILD SUCCESSFUL' in (folder/'bkx-foundation/build.log').read_text(),expected==0)
 
 if __name__ == '__main__': unittest.main(verbosity=2)

@@ -453,24 +453,24 @@ class GoNativeGateway(
     private fun runtimeFile(): File = File(appContext.applicationInfo.nativeLibraryDir, RUNTIME_LIBRARY)
     private fun rcloneRuntimeFile(): File = File(appContext.applicationInfo.nativeLibraryDir, RCLONE_RUNTIME_LIBRARY)
 
-    private companion object {
+    companion object {
         const val ABI = BuildConfig.BKX_RUNTIME_ABI
-        const val LOCAL_STATE_NAMESPACE = "go-local"
-        const val ROOT_STATE_NAMESPACE = "go-root"
-        val ALLOWED_STATE_NAMESPACES = setOf(LOCAL_STATE_NAMESPACE, ROOT_STATE_NAMESPACE)
-        const val RUNTIME_LIBRARY = "libbkxgo.so"
-        const val RCLONE_RUNTIME_LIBRARY = "libbkxrclone_exec.so"
-        const val DEFAULT_TIMEOUT_MS = 20_000L
-        const val PROGRESS_TIMEOUT_MS = 10_000L
-        const val CANCEL_TIMEOUT_MS = 20_000L
-        const val EXECUTE_TIMEOUT_MS = 6L * 60L * 60L * 1000L
-        const val SESSION_SHUTDOWN_GRACE_MS = 750L
-        const val SESSION_SHUTDOWN_FORCE_MS = 250L
-        const val LEGACY_PROCESS_POLL_MS = 25L
-        const val MAX_STDERR_LOG_BYTES = 512L * 1024L
-        const val MAX_STDERR_LINE_CHARS = 8 * 1024
-        const val MAX_STDERR_DIAGNOSTIC_CHARS = 4 * 1024
-        const val STDERR_DRAIN_GRACE_MS = 100L
+        private const val LOCAL_STATE_NAMESPACE = "go-local"
+        private const val ROOT_STATE_NAMESPACE = "go-root"
+        private val ALLOWED_STATE_NAMESPACES = setOf(LOCAL_STATE_NAMESPACE, ROOT_STATE_NAMESPACE)
+        private const val RUNTIME_LIBRARY = "libbkxgo.so"
+        private const val RCLONE_RUNTIME_LIBRARY = "libbkxrclone_exec.so"
+        private const val DEFAULT_TIMEOUT_MS = 20_000L
+        private const val PROGRESS_TIMEOUT_MS = 10_000L
+        private const val CANCEL_TIMEOUT_MS = 20_000L
+        private const val EXECUTE_TIMEOUT_MS = 6L * 60L * 60L * 1000L
+        private const val SESSION_SHUTDOWN_GRACE_MS = 750L
+        private const val SESSION_SHUTDOWN_FORCE_MS = 250L
+        private const val LEGACY_PROCESS_POLL_MS = 25L
+        private const val MAX_STDERR_LOG_BYTES = 512L * 1024L
+        private const val MAX_STDERR_LINE_CHARS = 8 * 1024
+        private const val MAX_STDERR_DIAGNOSTIC_CHARS = 4 * 1024
+        private const val STDERR_DRAIN_GRACE_MS = 100L
     }
 
     private data class SessionHandle(

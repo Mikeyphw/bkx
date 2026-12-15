@@ -19,6 +19,8 @@ jobs:
     timeout-minutes: 120
     strategy:
       fail-fast: false
+      # Avoid simultaneous cold Maven resolution from the two native lanes.
+      max-parallel: 1
       matrix:
         abi: ${{ fromJSON(inputs.hosted_x86_only && '["x86_64"]' || '["arm64-v8a","x86_64"]') }}
     env:
@@ -76,10 +78,29 @@ jobs:
           grep -Fx 'Gradle 9.7.1' "$RUNNER_TEMP/bkx-foundation/gradle-version.txt"
           flags=()
           if [[ "$ABI" == x86_64 ]]; then flags+=(-PbkxInstrumentationAbi=x86_64); fi
-          gradle -p android/BKX.Android --no-daemon --stacktrace "${flags[@]}" \
-            :app:assembleEmbeddedDebug :app:assembleEmbeddedDebugAndroidTest \
-            :app:assembleLiteDebug :app:assembleLiteDebugAndroidTest \
-            2>&1 | tee "$RUNNER_TEMP/bkx-foundation/build.log"
+          # Retry only the observed transient Maven Central resolution failure.
+          # Keep per-attempt logs; real compiler failures and exhaustion fail the job.
+          : > "$RUNNER_TEMP/bkx-foundation/build.log"
+          for attempt in 1 2 3; do
+            attempt_log="$RUNNER_TEMP/bkx-foundation/build-attempt-$attempt.log"
+            if gradle -p android/BKX.Android --no-daemon --stacktrace "${flags[@]}" \
+              :app:assembleEmbeddedDebug :app:assembleEmbeddedDebugAndroidTest \
+              :app:assembleLiteDebug :app:assembleLiteDebugAndroidTest \
+              2>&1 | tee "$attempt_log" | tee -a "$RUNNER_TEMP/bkx-foundation/build.log"; then
+              break
+            else
+              rc=$?
+            fi
+            if [[ "$attempt" == 3 || "$rc" != 1 ]] ||
+              ! grep -Eq "Could not (HEAD|GET) 'https://repo\.maven\.apache\.org/maven2/[^']+'.*Received status code 429" "$attempt_log" ||
+              ! grep -Fq 'ArtifactResolveException' "$attempt_log" ||
+              grep -Eq 'Kotlin compiler error|Compilation error\. See log|(^|[[:space:]])e: (file:|/)|(^|[[:space:]])error: ' "$attempt_log"; then
+              exit "$rc"
+            fi
+            delay=$((45 * attempt))
+            echo "Maven Central rate limit; retrying after ${delay}s (attempt $attempt of 3)" | tee -a "$RUNNER_TEMP/bkx-foundation/build.log"
+            sleep "$delay"
+          done
       - name: STGUI13M debug JVM and lint gates for both editions
         if: inputs.stgui13m_jvm && matrix.abi == 'x86_64'
         env:

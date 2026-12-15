@@ -104,7 +104,8 @@ class BkxOperationCoordinator(
         }
         val candidate = CompletableDeferred<OperationOutcome>()
         val fingerprint = requestFingerprint(request) + (publication?.uri?.let { "|provider:${it.length}:$it" } ?: "")
-        val slot = ExecutionSlot(fingerprint, candidate, publication)
+        val slot = ExecutionSlot(fingerprint, candidate, publication,
+            listingCancellation = if (request.operation == "filesystem.list" && !recordInHistory) FilesystemListingCancellation() else null)
         val existing = executions.putIfAbsent(request.requestId, slot)
         if (existing != null) {
             return if (existing.requestFingerprint == fingerprint) {
@@ -143,6 +144,20 @@ class BkxOperationCoordinator(
             candidate.complete(outcome)
         }
         return candidate.await()
+    }
+
+    /** Cancel only a superseded read-only listing, never its shared engine session. */
+    fun cancelFilesystemListing(requestId: String) {
+        val slot = executions[requestId] ?: return
+        if (slot.listingCancellation?.supersede() != true) return
+        scope.launch {
+            try {
+                val files = BridgeFileLayout.forRequest(requestBaseDirectoryPath, requestId)
+                val submission = backendPort.cancel(requestId, files.cancelFilePath)
+                if (!submission.accepted) android.util.Log.w("BKX", "Directory cancellation not acknowledged")
+            } catch (error: kotlinx.coroutines.CancellationException) { throw error }
+            catch (_: Exception) { android.util.Log.w("BKX", "Directory cancellation could not be sent") }
+        }
     }
 
     suspend fun cancel(
@@ -270,8 +285,9 @@ class BkxOperationCoordinator(
         var terminalNotification: Pair<ActiveOperation, OperationResultUiState>? = null
 
         return try {
-            val submission = backendPort.submit(request, files)
-            if (!submission.accepted) {
+            val submission = if (slot.listingCancellation?.beginDispatch() == false) null else backendPort.submit(request, files)
+            slot.listingCancellation?.finish()
+            if (submission != null && !submission.accepted) {
                 val failure = OperationFailureMapper.fromBackendReadiness(submission.readiness)
                 val failedState = mutateState { state -> progressTracker.fail(state, request.requestId, failure, System.currentTimeMillis()) }
                 failedState.activeFor(request.requestId)?.let { operation ->
@@ -280,8 +296,11 @@ class BkxOperationCoordinator(
                 } ?: taskerConditionPublisher?.operationFailed(request, null, failure)
                 OperationOutcome.Failed(failure)
             } else {
-                val rawResult = File(files.resultFilePath).readText()
-                val engineResult = backendPort.readFinalResult(rawResult)
+                val engineResult = if (submission == null) {
+                    BridgeResultEnvelope(request.protocolVersion, request.requestId, BridgeResultStatus.Cancelled, "Directory listing superseded before dispatch.")
+                } else {
+                    backendPort.readFinalResult(File(files.resultFilePath).readText())
+                }
                 check(engineResult.requestId == request.requestId) { "BKX result request id mismatch." }
                 val result = if (slot.publication != null) {
                     slot.publishing.set(true)
@@ -317,6 +336,7 @@ class BkxOperationCoordinator(
             OperationOutcome.Failed(failure)
         } finally {
             progressPoller.cancel()
+            slot.listingCancellation?.finish()
             if (manageForeground && OperationClassifier.requiresForeground(OperationClassifier.effectiveOperation(request.operation, request.payload))) {
                 val context = appContext
                 terminalNotification?.let { (operation, result) ->
@@ -507,6 +527,7 @@ class BkxOperationCoordinator(
         val requestFingerprint: String,
         val outcome: CompletableDeferred<OperationOutcome>,
         val publication: ProviderDestinationSelection? = null,
+        val listingCancellation: FilesystemListingCancellation? = null,
         val cancelled: AtomicBoolean = AtomicBoolean(false),
         val publishing: AtomicBoolean = AtomicBoolean(false),
         val outputReleased: AtomicBoolean = AtomicBoolean(false),

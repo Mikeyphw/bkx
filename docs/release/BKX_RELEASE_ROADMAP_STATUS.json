@@ -62,6 +62,10 @@
     },
     "REL-15": {
       "status": "PENDING_FUTURE_DEVICE_AND_RELEASE_QUALIFICATION"
+    },
+    "STGUI01": {
+      "status": "PRIVATE_SOURCE_IMPLEMENTED_ANDROID_ACCEPTANCE_PENDING",
+      "note": "Shared full-screen adaptive picker; independent browse and location/tool panes; existing storage policy preserved. Cumulative private WIP, no delivery or device acceptance."
     }
   },
   "external": {
@@ -201,6 +205,30 @@
     "legacy_life_release_route_required": false,
     "public_certificate_pin": "BKX_SIGNER_SHA256",
     "hosted_pair_verified": false,
+    "device_qualified": false,
+    "release_qualified": false
+  },
+  "stgui_phase": {
+    "status": "PRIVATE_WIP",
+    "implemented": [
+      "STGUI01",
+      "STGUI02",
+      "STGUI03"
+    ],
+    "remaining": [
+      "STGUI04",
+      "STGUI05",
+      "STGUI06",
+      "STGUI07",
+      "STGUI08",
+      "STGUI09",
+      "STGUI10",
+      "STGUI11",
+      "STGUI12",
+      "STGUI13",
+      "STGUI14",
+      "STGUI15"
+    ],
     "device_qualified": false,
     "release_qualified": false
   }

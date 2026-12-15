@@ -1,0 +1,9 @@
+# STGUI07 — Favorites, recent locations and navigation state
+
+Favorites and Recent are independent pages reachable from the location selector and the browser's More menu. The toolbar star indicates the current folder's persisted favorite membership; it does not predict whether a pin succeeds. A pin captures the expected durable reference and the ViewModel rechecks it before persistence. A removed favorite does not remove recent history, and clearing recent history requires confirmation and does not remove favorites, files or permissions.
+
+Saved rows open through the existing fresh-catalog/permission checks. Unavailable references stay visible and manageable; replacement remains explicit and uses the existing repair path. The recent timestamp is the recorded successful visit time, not a fresh filesystem or provider observation. No new grant or storage identity is synthesized.
+
+The request owns independent scroll states for each location page and a bounded in-memory directory scroll history (12 exact path/filter pairs). A directory scroll offset is a presentation hint only, restored against the currently available list and not used to choose an item. Removable mount paths are deliberately not cached because they can be reused by a different device. A new picker request discards the directory history; the cache is not persisted across process death. Current list state continues to use Compose's saveable lazy-list state. Existing storage library persistence and identity policies are unchanged.
+
+Qualification: host behavior tests exercise membership, stale and unsafe identities, independent recent/favorite operations, bounded scroll memory, and exact remote path/filter isolation. Compose instrumentation fixtures cover toolbar state and unavailable-row management. Hosted Android compilation, instrumentation execution, and physical-device visual/scroll acceptance remain separate gates.

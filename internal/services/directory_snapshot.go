@@ -1,0 +1,168 @@
+package services
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"syscall"
+	"time"
+
+	"bkx/internal/berror"
+	"bkx/internal/dirsnapshot"
+	"bkx/internal/fsutil"
+	"bkx/internal/listcancel"
+	"bkx/internal/rcloneops"
+)
+
+const directorySnapshotField = "directory_snapshot_id"
+
+type directorySnapshotCache struct{ dirsnapshot.Cache[Artifact] }
+
+func snapshotID(ctx OperationContext, p map[string]any) (string, error) {
+	raw, exists := p[directorySnapshotField]
+	if !exists {
+		return "", nil
+	}
+	id, ok := raw.(string)
+	if ctx.Owner != "android" || !ok || len(id) != 36 || strings.IndexFunc(id, func(r rune) bool { return !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f' || r == '-') }) >= 0 {
+		return "", berror.Validation("Invalid directory snapshot request", nil)
+	}
+	return id, nil
+}
+
+func nativeSnapshotBinding(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("not a directory")
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return "", fmt.Errorf("directory identity unavailable")
+	}
+	return fmt.Sprintf("%d:%d:%d:%d:%d", st.Dev, st.Ino, st.Uid, st.Gid, info.Mode()), nil
+}
+
+func (d *Dispatcher) filesystemSnapshotList(ctx OperationContext, location string, hidden bool, limit, offset int, id string, remote bool) (Result, error) {
+	if err := checkCancelled(ctx, "listing directory snapshot"); err != nil {
+		return Result{}, err
+	}
+	key := dirsnapshot.Key{ID: id, Owner: ctx.Owner, Path: location, Hidden: hidden, Limit: limit}
+	if !remote && key.Limit > 1000 {
+		key.Limit = 1000
+	}
+	var binding func() (string, error)
+	var runtime rcloneops.Runtime
+	if remote {
+		var err error
+		runtime, err = rcloneops.RuntimeFromEnvironment()
+		if err != nil {
+			return Result{}, berror.Validation("Remote browser is unavailable", nil)
+		}
+		binding = func() (string, error) { return runtime.SnapshotBinding(location) }
+	} else {
+		binding = func() (string, error) { return nativeSnapshotBinding(location) }
+	}
+	var err error
+	key.Identity, err = binding()
+	if err != nil {
+		return Result{}, berror.Validation("Directory access or identity changed; refresh the folder", nil)
+	}
+	capture := func() ([]dirsnapshot.Item[Artifact], error) {
+		if err := checkCancelled(ctx, "capturing directory snapshot"); err != nil {
+			return nil, err
+		}
+		items := make([]dirsnapshot.Item[Artifact], 0)
+		appendRow := func(a Artifact) {
+			items = append(items, dirsnapshot.Item[Artifact]{Identity: a.Path, Value: a, Bytes: 256 + len(a.Path) + len(a.Label)})
+		}
+		if remote {
+			commandCtx, cancel := listcancel.Context(ctx.Cancelled, 2*time.Minute)
+			defer cancel()
+			rows, e := runtime.ListSnapshot(commandCtx, location, dirsnapshot.MaxEntries)
+			if cancelled := checkCancelled(ctx, "listing remote snapshot"); cancelled != nil {
+				return nil, cancelled
+			}
+			if e != nil {
+				return nil, berror.WrapExternal("listing rclone remote snapshot", location, "rclone", e)
+			}
+			for i, entry := range rows {
+				if i%32 == 0 {
+					if err := checkCancelled(ctx, "capturing remote snapshot"); err != nil {
+						return nil, err
+					}
+				}
+				if !hidden && strings.HasPrefix(entry.Name, ".") {
+					continue
+				}
+				uri, e := rcloneops.JoinURI(location, entry.Path)
+				if e != nil {
+					return nil, berror.WrapExternal("normalizing rclone entry", location, "rclone", e)
+				}
+				kind := "file"
+				if entry.IsDir {
+					kind = "directory"
+				}
+				size := entry.Size
+				var modified *int64
+				if !entry.ModTime.IsZero() {
+					value := entry.ModTime.UnixMilli()
+					modified = &value
+				}
+				appendRow(Artifact{Label: kind, Path: uri, SizeBytes: &size, ModifiedAtEpochMillis: modified})
+			}
+		} else {
+			result, e := fsutil.SnapshotWithCheck(location, hidden, dirsnapshot.MaxEntries, func() error { return checkCancelled(ctx, "capturing directory snapshot") })
+			if e != nil {
+				return nil, e
+			}
+			for i, entry := range result.Entries {
+				if i%32 == 0 {
+					if err := checkCancelled(ctx, "capturing native snapshot"); err != nil {
+						return nil, err
+					}
+				}
+				size, modified := entry.SizeBytes, entry.ModifiedAtEpochMillis
+				appendRow(Artifact{Label: entry.Kind, Path: entry.Path, SizeBytes: &size, ModifiedAtEpochMillis: &modified})
+			}
+		}
+		if err := checkCancelled(ctx, "capturing directory snapshot"); err != nil {
+			return nil, err
+		}
+		if identity, e := binding(); e != nil || identity != key.Identity {
+			return nil, dirsnapshot.ErrExpired
+		}
+		return items, nil
+	}
+	page, total, err := d.directorySnapshots.PageWithCheck(key, offset, time.Now(), func() error { return checkCancelled(ctx, "waiting for directory snapshot") }, capture)
+	if err != nil {
+		if errors.Is(err, dirsnapshot.ErrExpired) || errors.Is(err, dirsnapshot.ErrCapacity) || errors.Is(err, dirsnapshot.ErrDuplicate) {
+			return Result{}, berror.Validation(err.Error(), nil)
+		}
+		return Result{}, err
+	}
+	if identity, e := binding(); e != nil || identity != key.Identity {
+		d.directorySnapshots.Invalidate(key)
+		return Result{}, berror.Validation("Directory access or identity changed; refresh the folder", nil)
+	}
+	if err := checkCancelled(ctx, "listing directory snapshot"); err != nil {
+		d.directorySnapshots.Invalidate(key)
+		return Result{}, err
+	}
+	suffix := ""
+	if offset+len(page) < total {
+		suffix = " More entries are available."
+	}
+	if remote {
+		return success(fmt.Sprintf("Listed %d of %d remote entries.%s", len(page), total, suffix), nil, page), nil
+	}
+	return success(fmt.Sprintf("Listed %d of %d entries in %s.%s", len(page), total, location, suffix), nil, page), nil
+}

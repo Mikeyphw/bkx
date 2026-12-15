@@ -1,0 +1,63 @@
+package com.mikeyphw.bkx.android.feature.home
+
+import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.unit.dp
+import com.mikeyphw.bkx.android.app.BkxHomeEvent
+import com.mikeyphw.bkx.android.core.files.*
+import org.junit.Assert.assertEquals
+import org.junit.Rule
+import org.junit.Test
+
+class StorageDirectoryRowInstrumentationTest {
+    @get:Rule val composeRule = createAndroidComposeRule<ComponentActivity>()
+    private val root = "/storage/emulated/0"
+    private val folder = FilesystemBrowserEntry("$root/Docs", "Docs", FilesystemEntryKind.Directory)
+    private val file = FilesystemBrowserEntry("$root/backup.tar.zst", "backup.tar.zst", FilesystemEntryKind.File, 1024)
+    private val link = FilesystemBrowserEntry("$root/link", "link", FilesystemEntryKind.Symlink)
+    private fun state() = FilesystemBrowserUiState(open = true, currentPath = root, listedPath = root,
+        target = FilesystemSelectionTarget.BackupSource, requestId = "stgui04-fixture", entries = listOf(folder, file, link))
+
+    @Test fun oneActionPerRowAndDisabledKinds() {
+        val model = mutableStateOf(state())
+        val opened = mutableListOf<String>()
+        val chosen = mutableListOf<String>()
+        composeRule.setContent { MaterialTheme { Column(Modifier.width(280.dp)) {
+            for (entry in model.value.entries) StorageDirectoryEntryRow(entry, model.value, { opened.add(it) }, { chosen.add(it) })
+        } } }
+        composeRule.onNodeWithTag("storage-entry:${folder.path}").assertIsDisplayed().assertIsEnabled().performClick()
+        composeRule.onNodeWithTag("storage-entry:${file.path}").assertIsDisplayed().assertIsEnabled().performClick()
+        composeRule.onNodeWithTag("storage-entry:${link.path}").assertIsNotEnabled()
+        composeRule.runOnIdle {
+            assertEquals(listOf(folder.path), opened)
+            assertEquals(listOf(file.path), chosen)
+            model.value = model.value.copy(target = FilesystemSelectionTarget.BackupDestination)
+        }
+        composeRule.onNodeWithTag("storage-entry:${file.path}").assertIsNotEnabled()
+        composeRule.runOnIdle { model.value = model.value.copy(volumeVerificationPending = true) }
+        composeRule.onNodeWithTag("storage-entry:${folder.path}").assertIsNotEnabled()
+    }
+
+    @Test fun sharedPickerEmitsExistingExactEvents() {
+        val events = mutableListOf<BkxHomeEvent>()
+        composeRule.setContent { MaterialTheme { FilesystemBrowserDialog(state(), { events.add(it) }) } }
+        composeRule.onNodeWithTag("storage-picker-directory-list").performScrollToIndex(2)
+        composeRule.onNodeWithTag("storage-entry:${folder.path}").performClick()
+        composeRule.onNodeWithTag("storage-entry:${file.path}").performClick()
+        composeRule.runOnIdle {
+            assertEquals(listOf(BkxHomeEvent.NavigateFilesystem(folder.path)), events.filterIsInstance<BkxHomeEvent.NavigateFilesystem>())
+            assertEquals(listOf(BkxHomeEvent.SelectFilesystemPath(file.path, false)), events.filterIsInstance<BkxHomeEvent.SelectFilesystemPath>())
+        }
+    }
+}

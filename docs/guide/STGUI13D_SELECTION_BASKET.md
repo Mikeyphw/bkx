@@ -1,0 +1,7 @@
+# STGUI13D — Cross-directory native file selection basket
+
+The backup source picker keeps a bounded ordered basket for the current picker request. Directory navigation, visibility changes, filters, search and pagination do not discard the basket. Folder rows still navigate. Review lists full source paths and supports removal and clear-all; explicit exit or picker closure discards it. Android provider selection is unavailable while basket mode is active to avoid silently replacing the selection.
+
+On Add, the ViewModel captures the picker ID, listing/readiness/catalog generations and draft. It checks the count, canonical native paths and duplicate aliases, then uses the existing owning-route `filesystem.stat` operation for each source. All successful observations must match exact paths, file kind and available captured size/mtime. A failed or changed source leaves the draft unchanged. Navigating, closing or changing the generation invalidates in-flight validation and prevents later publication. This checks current metadata, not inode identity or a guarantee of future access; the normal backup preflight remains authoritative.
+
+Native regular files only. Removable, privileged, remote, SAF and folder batch selection are not admitted by this overlay; existing single-source flows remain. Basket persistence across process death is deferred to STGUI13F. Full Android UI integration and physical-device qualification remain necessary.

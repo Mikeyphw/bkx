@@ -1,0 +1,9 @@
+# STGUI13B — Bounded directory snapshots
+
+Android creates a fresh opaque identifier for each initial native or rclone directory request. Continuations carry the same identifier and the existing offset and page size. The engine stores an immutable, directory-local listing, with deterministic ordering and metadata, scoped to the dispatcher and bound to the owner, canonical path, hidden-file setting, page size and current storage identity. Existing summary counts and Android pagination validation remain intact.
+
+A capture enumerates a directory once; the following pages slice the captured rows. Refreshing, navigating or toggling hidden files starts a fresh generation. The cache is in memory, expires after five minutes, holds at most four snapshots and has a combined estimated row-storage budget of 16 MiB. A capture is limited to 50,000 raw entries; remote output is also capped at 32 MiB. Oversized directories fail explicitly instead of returning an apparently complete truncated result. Evicted, expired, unknown or mismatched continuations require refresh. No silent recapture occurs at nonzero offsets.
+
+Native browsing verifies current directory access and identity on every page. Remote browsing revalidates the explicit rclone configuration and its digest, along with the executable binding; configuration changes require refresh. Privileged mount browsing retains its existing per-page mount and nested-mount validation and does not use this cache. Legacy requests without a snapshot identifier retain their previous behavior.
+
+A snapshot is an immutable enumeration result, not an atomic filesystem transaction. Entries may become stale or disappear; selections and subsequent operations retain their normal validation. Ordinary browsing still uses manual pagination; search and nondefault ordering continue to use STGUI13A automatic pagination. Engine-level cancellation remains STGUI13C. Device and full integration qualification remain pending.

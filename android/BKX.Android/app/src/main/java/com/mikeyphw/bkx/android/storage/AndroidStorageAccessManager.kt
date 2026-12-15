@@ -6,6 +6,7 @@ import com.mikeyphw.bkx.android.core.files.RemovableVolumePolicy
 import com.mikeyphw.bkx.android.core.files.VolumeMountState
 import com.mikeyphw.bkx.android.core.files.VolumeObservationSource
 import com.mikeyphw.bkx.android.core.files.StorageCapabilityDiscovery
+import com.mikeyphw.bkx.android.core.files.PersistedGrantObservation
 import com.mikeyphw.bkx.android.core.files.StorageCatalogEntry
 import com.mikeyphw.bkx.android.core.files.StorageEndpoint
 import com.mikeyphw.bkx.android.core.remotes.RcloneConfigSnapshot
@@ -172,7 +173,8 @@ class AndroidStorageAccessManager(
             val identifier = grant.uri.lastPathSegment.orEmpty().filterNot { it.isISOControl() }.take(100)
             val provider = grant.uri.authority.orEmpty().take(100)
             val label = listOf(kind, provider, identifier).filter { it.isNotBlank() }.joinToString(" · ")
-            add(StorageCatalogEntry(label, StorageCapabilityDiscovery.saf(endpoint, grant.isReadPermission, writeGrant = grant.isWritePermission)))
+            add(StorageCatalogEntry(label, StorageCapabilityDiscovery.saf(endpoint, grant.isReadPermission, writeGrant = grant.isWritePermission),
+                PersistedGrantObservation(grant.isReadPermission, grant.isWritePermission)))
         }
         rcloneSnapshot?.profiles.orEmpty().forEach { profile ->
             val endpoint = if (profile.managedByBkx) StorageEndpoint.Rclone(BKX_GOOGLE_DRIVE_ROOT_URI) else profile.storageEndpoint ?: return@forEach

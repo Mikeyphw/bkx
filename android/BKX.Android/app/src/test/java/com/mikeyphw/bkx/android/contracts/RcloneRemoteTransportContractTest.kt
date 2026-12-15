@@ -1,6 +1,8 @@
 package com.mikeyphw.bkx.android.contracts
 
 import java.io.File
+import com.mikeyphw.bkx.android.feature.home.StoragePickerLocationBehaviorCases
+import com.mikeyphw.bkx.android.feature.home.StoragePickerNavigationBehaviorCases
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -110,6 +112,7 @@ class RcloneRemoteTransportContractTest {
         val models = File(mainRoot, "core/transfer/TransferModels.kt").readText()
         val browserModels = File(mainRoot, "core/files/FilesystemBrowserModels.kt").readText()
         val browser = File(mainRoot, "feature/home/FilesystemBrowserDialog.kt").readText()
+        val viewModel = File(mainRoot, "app/BkxAppViewModel.kt").readText()
 
         assertTrue(more.contains("MoreRoute.Remotes -> RcloneRemotesScreen"))
         assertFalse(more.contains("private fun RcloneRemotesScreen"))
@@ -122,7 +125,18 @@ class RcloneRemoteTransportContractTest {
         assertTrue(models.contains("location.startsWith(\"rclone://\""))
         assertTrue(models.contains("requires explicit approval to delete destination-only files"))
         assertTrue(browserModels.contains("allowRemote"))
-        assertTrue(browser.contains("rclone://"))
+        // The shared picker delegates remote path handling to its navigation and location
+        // policies; assert the integration, not a URI literal in the former monolithic UI.
+        assertTrue(browser.contains("StoragePickerNavigationPolicy.resolve(state)"))
+        assertTrue(browser.contains("StoragePickerLocationPolicy.items(state, providerAvailable)"))
+        assertTrue(browser.contains("navigation = navigation"))
+        assertTrue(browser.contains("else navigate(choice.path)"))
+        assertTrue(browser.contains("onEvent(BkxHomeEvent.NavigateFilesystem(path))"))
+        assertTrue(viewModel.contains("is BkxHomeEvent.NavigateFilesystem -> loadFilesystem(event.path)"))
+        assertTrue(viewModel.contains("StoragePickerPolicy.acceptsPath(target, path, browser.boundary)"))
+        // Execute the real policy on raw remote URIs, managed boundaries and catalog choices.
+        StoragePickerNavigationBehaviorCases.remoteScopeAndRawIdentity()
+        StoragePickerLocationBehaviorCases.remoteAndDestinationLimits()
     }
 
     @Test

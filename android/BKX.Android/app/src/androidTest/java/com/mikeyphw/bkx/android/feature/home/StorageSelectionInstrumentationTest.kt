@@ -1,0 +1,71 @@
+package com.mikeyphw.bkx.android.feature.home
+
+import androidx.activity.ComponentActivity
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToIndex
+import com.mikeyphw.bkx.android.app.BkxHomeEvent
+import com.mikeyphw.bkx.android.core.backup.BackupPlanDraft
+import com.mikeyphw.bkx.android.core.files.*
+import org.junit.Assert.assertEquals
+import org.junit.Rule
+import org.junit.Test
+
+class StorageSelectionInstrumentationTest {
+    @get:Rule val composeRule = createAndroidComposeRule<ComponentActivity>()
+    private val root = "/storage/emulated/0/Download"
+    private val a = FilesystemBrowserEntry("$root/a.txt", "a.txt", FilesystemEntryKind.File)
+    private val b = FilesystemBrowserEntry("$root/b.txt", "b.txt", FilesystemEntryKind.File)
+    private fun state() = FilesystemBrowserUiState(open = true, target = FilesystemSelectionTarget.BackupSource,
+        requestId = "selection-test", currentPath = root, listedPath = root, entries = listOf(a,b))
+    @Test fun batchConfirmationIsExplicitAndRequestBound() {
+        val model = mutableStateOf(state())
+        val events = mutableListOf<BkxHomeEvent>()
+        composeRule.setContent { MaterialTheme { FilesystemBrowserDialog(model.value, { events.add(it) }, backupDraft = BackupPlanDraft()) } }
+        composeRule.onNodeWithTag("storage-batch-start").performClick()
+        composeRule.onNodeWithTag("storage-picker-confirm-batch").assertIsNotEnabled()
+        composeRule.onNodeWithTag("storage-picker-directory-list").performScrollToIndex(2)
+        composeRule.onNodeWithTag("storage-entry:${a.path}").performClick().assertIsOn()
+        composeRule.onNodeWithTag("storage-entry:${b.path}").performClick().assertIsOn()
+        composeRule.onNodeWithTag("storage-picker-confirm-batch").assertIsEnabled().performClick()
+        composeRule.runOnIdle {
+            assertEquals(listOf(BkxHomeEvent.SelectNativeBackupBatch(NativeBackupBatch("selection-test", root, true, listOf(a,b)))),
+                events.filterIsInstance<BkxHomeEvent.SelectNativeBackupBatch>())
+            assertEquals(emptyList<BkxHomeEvent.SelectFilesystemPath>(), events.filterIsInstance<BkxHomeEvent.SelectFilesystemPath>())
+        }
+    }
+    @Test fun basketSurvivesDirectoryNavigationAndCanRemoveOffscreenItems() {
+        val folder = FilesystemBrowserEntry("$root/sub", "sub", FilesystemEntryKind.Directory)
+        val child = FilesystemBrowserEntry("${folder.path}/child.txt", "child.txt", FilesystemEntryKind.File)
+        val model = mutableStateOf(state().copy(entries = listOf(folder,a,b)))
+        val events = mutableListOf<BkxHomeEvent>()
+        composeRule.setContent { MaterialTheme { FilesystemBrowserDialog(model.value, { event ->
+            events.add(event)
+            if (event is BkxHomeEvent.NavigateFilesystem && event.path == folder.path) {
+                model.value = state().copy(currentPath = folder.path, listedPath = folder.path, entries = listOf(child))
+            }
+        }, backupDraft = BackupPlanDraft()) } }
+        composeRule.onNodeWithTag("storage-batch-start").performClick()
+        composeRule.onNodeWithTag("storage-picker-directory-list").performScrollToIndex(2)
+        composeRule.onNodeWithTag("storage-entry:${a.path}").performClick().assertIsOn()
+        composeRule.onNodeWithTag("storage-entry:${folder.path}").performClick()
+        composeRule.onNodeWithTag("storage-picker-directory-list").performScrollToIndex(2)
+        composeRule.onNodeWithTag("storage-entry:${child.path}").performClick().assertIsOn()
+        composeRule.onNodeWithTag("storage-picker-directory-list").performScrollToIndex(0)
+        composeRule.onNodeWithTag("storage-basket-review").performClick()
+        composeRule.onNodeWithTag("storage-basket-remove:${a.path}").performClick()
+        composeRule.onNodeWithText("Done").performClick()
+        composeRule.onNodeWithTag("storage-picker-confirm-batch").performClick()
+        composeRule.runOnIdle {
+            assertEquals(listOf(BkxHomeEvent.SelectNativeBackupBatch(NativeBackupBatch("selection-test", folder.path, true, listOf(child)))),
+                events.filterIsInstance<BkxHomeEvent.SelectNativeBackupBatch>())
+        }
+    }
+}

@@ -1,0 +1,9 @@
+# STGUI04 — Compact directory and file rows
+
+The shared picker renders directory entries as single 56 dp minimum-height lazy rows, with theme-aware icons, subtle separators, wrapping/ellipsized labels, and one primary click action. Folder rows navigate; eligible file rows select. The previous nested Choose button is now a noninteractive label inside the same row. Screen readers receive the exact path, entry kind, action and disabled state. Visual icons are decorative and do not create additional focus stops.
+
+File icons use extensions as a presentation hint only. Actual entry kind and the existing operation-specific picker policies determine eligibility. Symbolic links, special entries and unreadable entries stay disabled. Stale listing identities, duplicate paths, missing volume identity and refresh/verification races cannot authorize row actions. Directory navigation remains permitted for readable, read-only volumes even in destination mode; actual folder selection remains independently governed by the existing destination policy.
+
+Size and modified time come exclusively from the current listing. Unknown or invalid values are omitted, directory sizes are not presented as file sizes, and stale/unavailable storage metadata is suppressed. There are no new filesystem requests or provider grants. Existing order, stable path keys, lazy composition, pagination, exact path strings and selection events are retained. Search/sort, multi-selection, favorite controls and broader asynchronous listing changes belong to later overlays.
+
+Host policy tests cover entry kinds, filename hints, zero and unknown metadata, stale/ambiguous listings, scoped remote locations and removable-volume state. Android instrumentation fixtures cover single-action dispatch and disabled states. Hosted compilation, actual Compose instrumentation and rendered-device checks are external gates; host policy tests do not establish them.

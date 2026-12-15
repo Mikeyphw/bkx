@@ -3,8 +3,10 @@ package rcloneops
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -21,6 +23,21 @@ type Entry struct {
 }
 
 func (r Runtime) List(ctx context.Context, location string) ([]Entry, error) {
+	return r.list(ctx, location, 0)
+}
+
+// ListSnapshot bounds the one-time remote capture independently of the page size.
+func (r Runtime) ListSnapshot(ctx context.Context, location string, maxEntries int) ([]Entry, error) {
+	if maxEntries < 1 || maxEntries > 100000 {
+		return nil, fmt.Errorf("invalid remote snapshot capacity")
+	}
+	return r.list(ctx, location, maxEntries)
+}
+
+func (r Runtime) list(ctx context.Context, location string, maxEntries int) ([]Entry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !IsLocation(location) {
 		return nil, fmt.Errorf("rclone list requires an rclone:// remote location")
 	}
@@ -32,15 +49,52 @@ func (r Runtime) List(ctx context.Context, location string) ([]Entry, error) {
 		return nil, err
 	}
 	args := append([]string{"lsjson", resolved, "--max-depth", "1", "--no-mimetype"}, r.baseArgs()...)
-	out, err := r.commandOutput(ctx, args)
+	var out []byte
+	if maxEntries > 0 {
+		out, err = r.snapshotOutput(ctx, args)
+	} else {
+		out, err = r.commandOutput(ctx, args)
+	}
 	if err != nil {
 		return nil, err
 	}
 	var entries []Entry
-	if err := json.Unmarshal(out, &entries); err != nil {
-		return nil, fmt.Errorf("decode rclone lsjson output: %w", err)
+	if maxEntries == 0 {
+		if err := json.Unmarshal(out, &entries); err != nil {
+			return nil, fmt.Errorf("decode rclone lsjson output: %w", err)
+		}
+	} else {
+		decoder := json.NewDecoder(bytes.NewReader(out))
+		token, e := decoder.Token()
+		if e != nil || token != json.Delim('[') {
+			return nil, fmt.Errorf("invalid remote snapshot array")
+		}
+		for decoder.More() {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if len(entries) >= maxEntries {
+				return nil, fmt.Errorf("remote directory exceeds snapshot capacity; choose a smaller folder")
+			}
+			var entry Entry
+			if e = decoder.Decode(&entry); e != nil {
+				return nil, fmt.Errorf("decode remote snapshot: %w", e)
+			}
+			entries = append(entries, entry)
+		}
+		if token, e = decoder.Token(); e != nil || token != json.Delim(']') {
+			return nil, fmt.Errorf("invalid remote snapshot end")
+		}
+		if _, e = decoder.Token(); e != io.EOF {
+			return nil, fmt.Errorf("unexpected trailing remote snapshot data")
+		}
 	}
 	for index := range entries {
+		if index%32 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		if strings.TrimSpace(entries[index].Name) == "" || strings.ContainsRune(entries[index].Path, '\x00') {
 			return nil, fmt.Errorf("rclone returned an invalid remote entry")
 		}
@@ -52,8 +106,19 @@ func (r Runtime) List(ctx context.Context, location string) ([]Entry, error) {
 		if entries[i].IsDir != entries[j].IsDir {
 			return entries[i].IsDir
 		}
-		return strings.ToLower(entries[i].Name) < strings.ToLower(entries[j].Name)
+		left, right := entries[i], entries[j]
+		x, y := strings.ToLower(left.Name), strings.ToLower(right.Name)
+		if x != y {
+			return x < y
+		}
+		if left.Name != right.Name {
+			return left.Name < right.Name
+		}
+		return left.Path < right.Path
 	})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return entries, nil
 }
 
@@ -96,9 +161,13 @@ func (r Runtime) Stat(ctx context.Context, value string) (Entry, error) {
 
 func (r Runtime) commandOutput(ctx context.Context, args []string) ([]byte, error) {
 	command := execCommandContext(ctx, r.Executable, args...)
+	command.WaitDelay = 2 * time.Second
 	var stderr bytes.Buffer
 	command.Stderr = &stderr
 	out, err := command.Output()
+	if cancelled := ctx.Err(); cancelled != nil {
+		return nil, cancelled
+	}
 	if err != nil {
 		diagnostic := r.sanitizeDiagnostic(stderr.String())
 		if diagnostic != "" {
@@ -107,4 +176,57 @@ func (r Runtime) commandOutput(ctx context.Context, args []string) ([]byte, erro
 		return nil, commandError("rclone", err)
 	}
 	return out, nil
+}
+
+// SnapshotBinding verifies configured-remote membership on every page. The digest
+// is in memory only and is never serialized or used as an authorization grant.
+func (r Runtime) SnapshotBinding(location string) (string, error) {
+	if r.Config == "" {
+		return "", fmt.Errorf("remote snapshot requires an explicit rclone configuration")
+	}
+	if err := r.requireConfigForRemote(location); err != nil {
+		return "", err
+	}
+	data, err := os.ReadFile(r.Config)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(r.Executable)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s:%s:%d:%d:%x", r.Executable, r.Config, info.Size(), info.ModTime().UnixNano(), sha256.Sum256(data)), nil
+}
+
+type snapshotBuffer struct {
+	buffer   bytes.Buffer
+	limit    int
+	overflow bool
+}
+
+func (b *snapshotBuffer) Write(p []byte) (int, error) {
+	if len(p) > b.limit-b.buffer.Len() {
+		b.overflow = true
+		return 0, fmt.Errorf("remote snapshot output exceeds capacity")
+	}
+	return b.buffer.Write(p)
+}
+func (r Runtime) snapshotOutput(ctx context.Context, args []string) ([]byte, error) {
+	command := execCommandContext(ctx, r.Executable, args...)
+	command.WaitDelay = 2 * time.Second
+	out := snapshotBuffer{limit: 32 << 20}
+	diagnostic := snapshotBuffer{limit: 64 << 10}
+	command.Stdout = &out
+	command.Stderr = &diagnostic
+	err := command.Run()
+	if cancelled := ctx.Err(); cancelled != nil {
+		return nil, cancelled
+	}
+	if out.overflow || diagnostic.overflow {
+		return nil, fmt.Errorf("remote snapshot output exceeds capacity; choose a smaller folder")
+	}
+	if err != nil {
+		return nil, commandError("rclone", err)
+	}
+	return out.buffer.Bytes(), nil
 }

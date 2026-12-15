@@ -178,7 +178,7 @@ private fun TransferEndpoints(
                 OutlinedButton(
                     onClick = { onEvent(BkxHomeEvent.OpenFilesystemBrowser(FilesystemSelectionTarget.TransferSource, source?.location ?: BkxStorageLocations.SHARED_STORAGE)) },
                     modifier = Modifier.weight(1f),
-                ) { Text("Browse device") }
+                ) { Text("Browse storage") }
                 OutlinedButton(onClick = openProvider, enabled = !state.providerImportInProgress, modifier = Modifier.weight(1f)) {
                     Text("Files & other apps")
                 }
@@ -231,7 +231,7 @@ private fun TransferEndpoints(
             OutlinedButton(
                 onClick = { onEvent(BkxHomeEvent.OpenFilesystemBrowser(FilesystemSelectionTarget.TransferDestination, destination?.location ?: BkxStorageLocations.SHARED_STORAGE)) },
                 modifier = Modifier.fillMaxWidth(),
-            ) { Text("Browse device") }
+            ) { Text("Browse storage") }
             TextButton(onClick = { onAdvancedDestination(!advancedDestination) }) {
                 Text(if (advancedDestination) "Hide manual path" else "Manual path · Advanced")
             }

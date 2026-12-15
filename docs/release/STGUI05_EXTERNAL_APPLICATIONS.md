@@ -1,0 +1,7 @@
+# STGUI05 — External application presentation
+
+The shared picker lists each discovered external application once by package identity, not by activity label. The application label and bounded 96 × 96 bitmap icon are retrieved on the existing discovery worker; unavailable metadata falls back to a generic label and folder icon. Identical labels receive a deterministic suffix. Package and component identifiers remain internal; no raw provider identifiers are added to the existing redacted diagnostics export.
+
+A single eligible action opens its exact discovered component directly. Multiple actions expand a single application row and require an explicit **Select files**, **Select folder**, or **Import files** choice. Availability is inherited from `ExternalPickerPolicy.choices`, including destination, editor, self and system-picker restrictions. The existing `AndroidExternalPicker.launchIntent` re-resolves the exact component before dispatch. The request-bound activity-result lifecycle, actual URI flags, transient import handling, staging and persistence rules are unchanged. App labels and icons do not establish access or trust. Discovery failure is distinct from an empty result and does not disable the Android picker.
+
+Host policy tests cover exact route conservation, deterministic grouping, operation boundaries, duplicate labels, unavailable metadata and transient-only semantics. Compose fixtures cover explicit route selection and the busy guard. Android build and instrumentation execution and physical-device qualification remain external gates.

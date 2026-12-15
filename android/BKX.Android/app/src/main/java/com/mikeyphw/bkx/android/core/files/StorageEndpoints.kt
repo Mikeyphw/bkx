@@ -137,9 +137,20 @@ class StorageCapabilityReport(
     fun all(): Map<StorageCapability, CapabilityAssessment> = StorageCapability.entries.associateWith(::get)
 }
 
+/** OS-owned persisted URI permission bits observed during catalog discovery. These are
+ * neither durable authorization nor proof that a provider can open or publish content. */
+data class PersistedGrantObservation(val read: Boolean, val write: Boolean)
+
 /** Label and point-in-time capability evidence, for a future picker or diagnostics. */
-data class StorageCatalogEntry(val label: String, val capabilities: StorageCapabilityReport) {
-    init { require(label.isNotBlank()) }
+data class StorageCatalogEntry(
+    val label: String,
+    val capabilities: StorageCapabilityReport,
+    val persistedGrant: PersistedGrantObservation? = null,
+) {
+    init {
+        require(label.isNotBlank())
+        require(persistedGrant == null || capabilities.endpoint.route == StorageRoute.Saf)
+    }
     val endpoint: StorageEndpoint get() = capabilities.endpoint
 }
 

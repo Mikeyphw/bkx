@@ -58,6 +58,38 @@ data class StoragePickerChoice(val label: String, val endpoint: StorageEndpoint,
 }
 
 object StoragePickerPolicy {
+    private const val sharedRoot = "/storage/emulated/0"
+
+    /** A navigation hint is not a grant. Keep opaque identities and private staging out of native browsing. */
+    fun initialBrowsePath(target: FilesystemSelectionTarget, hint: String, boundary: String?): String {
+        if (target == FilesystemSelectionTarget.RepositoryManagedDrive && boundary != BKX_GOOGLE_DRIVE_ROOT_URI) return ""
+        if (hint.startsWith("content:", ignoreCase = true) || hint.startsWith("bkx-volume:", ignoreCase = true) ||
+            SavedStoragePolicy.isPrivateTransientPath(hint)) return boundary.orEmpty()
+        return hint.takeIf { acceptsPath(target, it, boundary) }
+            ?: boundary?.takeIf { acceptsPath(target, it, boundary) }
+            ?: if (target.remoteOnly) "" else sharedRoot
+    }
+
+    /** Start at a containing folder without truncating an authority or crossing a storage root. */
+    fun savedSourceBrowseHint(target: FilesystemSelectionTarget, value: String): String {
+        val path = savedPaths(value).firstOrNull() ?: return sharedRoot
+        if (!acceptsPath(target, path) || SavedStoragePolicy.isPrivateTransientPath(path)) return path
+        val trimmed = path.trimEnd('/')
+        if (path.startsWith("rclone://", ignoreCase = true)) {
+            if (trimmed.indexOf('/', "rclone://".length) < 0) return path
+            return trimmed.substringBeforeLast('/').takeIf { acceptsPath(target, it) } ?: path
+        }
+        if (trimmed in listOf("", sharedRoot, "/sdcard", "/storage/self/primary") ||
+            RemovableVolumePolicy.publicRoot(trimmed) != null || RemovableVolumePolicy.privilegedRoot(trimmed) != null) return path
+        return trimmed.substringBeforeLast('/').ifBlank { "/" }.takeIf { acceptsPath(target, it) } ?: path
+    }
+
+    fun backupDestinationTarget(archive: Boolean): FilesystemSelectionTarget =
+        if (archive) FilesystemSelectionTarget.BackupArchiveDestination else FilesystemSelectionTarget.BackupDestination
+
+    fun allowsMultipleProviderDocuments(target: FilesystemSelectionTarget, kind: PickerProviderKind): Boolean =
+        target == FilesystemSelectionTarget.BackupSource && kind == PickerProviderKind.Document
+
     // Saved jobs already support a list of paths. A filename containing a comma must remain one item.
     fun savedPaths(value: String): List<String> = value.lineSequence().map { it.trim() }.filter { it.isNotBlank() }.distinct().toList()
     fun appendSavedSource(value: String, path: String, single: Boolean): String =
@@ -154,6 +186,39 @@ object StoragePickerPolicy {
     }
 }
 
+/** Page requests are bound to the exact published listing, not just a pathname. */
+data class FilesystemPageRequest(val requestId: String, val path: String, val showHidden: Boolean, val revision: Long, val offset: Int)
+
+/** The engine's existing filesystem.list summary is a count-bearing protocol: both native and
+ * Rclone report "Listed N of T ...". Reject drift, malformed counts and ambiguous identities.
+ * Snapshot-backed native and remote pages still require the same count and identity checks. */
+object FilesystemPaginationPolicy {
+    const val PAGE_SIZE = 500
+    private val countPrefix = Regex("^Listed ([0-9]+) of ([0-9]+) (?:entries in |remote entries\\.)")
+    data class Page(val total: Int, val nextOffset: Int?)
+
+    fun page(offset: Int, received: Int, summary: String, previousTotal: Int?): Page? {
+        if (offset < 0 || offset % PAGE_SIZE != 0 || received !in 0..PAGE_SIZE || (offset > 0 && previousTotal == null)) return null
+        val counts = countPrefix.find(summary) ?: return null
+        val reported = counts.groupValues[1].toIntOrNull() ?: return null
+        val total = counts.groupValues[2].toIntOrNull() ?: return null
+        if (reported != received || offset > total || (offset > 0 && offset == total) ||
+            (previousTotal != null && previousTotal != total) || received != minOf(PAGE_SIZE, total - offset)) return null
+        val end = offset + received // <= total by the above checks
+        if (end < total && !summary.endsWith(" More entries are available.")) return null
+        return Page(total, end.takeIf { it < total })
+    }
+
+    fun merge(previous: List<FilesystemBrowserEntry>, page: List<FilesystemBrowserEntry>, checkActive: () -> Unit = {}): List<FilesystemBrowserEntry>? {
+        val unique = LinkedHashMap<String, FilesystemBrowserEntry>()
+        for (group in listOf(previous, page)) for (entry in group) {
+            checkActive()
+            if (unique.putIfAbsent(entry.path, entry) != null) return null
+        }
+        return unique.values.toList()
+    }
+}
+
 data class FilesystemBrowserUiState(
     val open: Boolean = false,
     val target: FilesystemSelectionTarget? = null,
@@ -173,6 +238,11 @@ data class FilesystemBrowserUiState(
     val nextOffset: Int? = null,
     val catalogRefreshing: Boolean = false,
     val volumeVerificationPending: Boolean = false,
+    val listingRevision: Long = 0L,
+    val listingTotal: Int? = null,
+    val listingSnapshotId: String? = null,
+    val basketVerificationPending: Boolean = false,
+    val basketValidationError: String? = null,
 ) {
     val currentVolume: StorageCatalogEntry? get() = RemovableVolumePolicy.containingMount(currentPath, storageCatalog)
     val storageEndpoint: StorageEndpoint? get() = currentVolume?.endpoint?.takeIf {
@@ -186,16 +256,38 @@ data class FilesystemBrowserUiState(
     val isRemote: Boolean get() = currentPath.startsWith("rclone://", ignoreCase = true)
     val folderOnly: Boolean get() = folderOnlyOverride ?: target?.folderOnly ?: false
     val listingCurrent: Boolean get() = open && !loading && error == null && listedPath == currentPath
+    fun nextPageRequest(): FilesystemPageRequest? {
+        val offset = nextOffset ?: return null
+        val selectedTarget = target ?: return null
+        if (requestId.isBlank() || offset <= 0 || offset % FilesystemPaginationPolicy.PAGE_SIZE != 0 ||
+            listingTotal?.let { offset < it } != true || !listingCurrent || volumeVerificationPending ||
+            !StoragePickerPolicy.acceptsPath(selectedTarget, currentPath, boundary)) return null
+        if (RemovableVolumePolicy.isObservedVolumePath(currentPath)) {
+            val mount = RemovableVolumePolicy.observedSelection(currentPath, storageCatalog)
+            if (catalogRefreshing || !RemovableVolumePolicy.usable(mount, destination = false) ||
+                (RemovableVolumePolicy.isPrivilegedVolumePath(currentPath) && (mount?.endpoint as? StorageEndpoint.RemovableVolume)?.mountIdentity == null)) return null
+        }
+        return FilesystemPageRequest(requestId, currentPath, showHidden, listingRevision, offset)
+    }
     val choices: List<StoragePickerChoice> get() = target?.let { StoragePickerPolicy.catalogChoices(it, storageCatalog, boundary) }.orEmpty()
     val selectionIssue: String? get() = target?.let { StoragePickerPolicy.selectionIssue(it, currentPath, boundary, storageCatalog) }
     val canUseCurrentFolder: Boolean get() = listingCurrent && target?.allowCurrentFolder == true && selectionIssue == null && !volumeVerificationPending &&
         (!RemovableVolumePolicy.isObservedVolumePath(currentPath) || !catalogRefreshing)
+
+    // A listing is immutable for its lifetime. Index once, reject ambiguous paths rather than
+    // silently choosing one of several rows. Selection still rechecks route and freshness.
+    private val uniqueEntriesByPath: Map<String, FilesystemBrowserEntry?> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        buildMap {
+            for (entry in this@FilesystemBrowserUiState.entries) put(entry.path, if (containsKey(entry.path)) null else entry)
+        }
+    }
+    fun uniqueEntry(path: String): FilesystemBrowserEntry? = uniqueEntriesByPath[path]
 
     fun canSelect(path: String, isDirectory: Boolean): Boolean {
         val selectedTarget = target ?: return false
         if (!listingCurrent || volumeVerificationPending || (catalogRefreshing && RemovableVolumePolicy.isObservedVolumePath(path)) || (folderOnly && !isDirectory) || (isDirectory && !selectedTarget.allowCurrentFolder)) return false
         if (StoragePickerPolicy.selectionIssue(selectedTarget, path, boundary, storageCatalog) != null) return false
         return if (isDirectory) path == currentPath && canUseCurrentFolder else
-            entries.singleOrNull { it.path == path }?.let { it.kind == FilesystemEntryKind.File } == true
+            uniqueEntry(path)?.kind == FilesystemEntryKind.File
     }
 }

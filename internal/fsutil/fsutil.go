@@ -2,6 +2,7 @@ package fsutil
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -77,6 +78,31 @@ func Stat(path string) (Entry, error) {
 }
 
 func List(path string, showHidden bool, limit, offset int) (ListResult, error) {
+	return ListWithCheck(path, showHidden, limit, offset, nil)
+}
+
+// ListWithCheck keeps the legacy listing order and metadata while permitting callers
+// to interrupt enumeration. A cancelled listing never returns partial rows.
+func ListWithCheck(path string, showHidden bool, limit, offset int, check func() error) (ListResult, error) {
+	return listWithCheck(path, showHidden, limit, offset, 0, check)
+}
+
+// SnapshotWithCheck enumerates once, preserving the legacy ordering and metadata.
+// Unlike a page, this operation has a hard raw-directory entry limit and fails
+// rather than presenting an incomplete snapshot as a complete directory.
+func SnapshotWithCheck(path string, showHidden bool, maxEntries int, check func() error) (ListResult, error) {
+	if maxEntries < 1 || maxEntries > 100000 {
+		return ListResult{}, berror.Validation("Invalid directory snapshot capacity", nil)
+	}
+	return listWithCheck(path, showHidden, maxEntries, 0, maxEntries, check)
+}
+
+func listWithCheck(path string, showHidden bool, limit, offset, snapshotLimit int, check func() error) (ListResult, error) {
+	if check != nil {
+		if err := check(); err != nil {
+			return ListResult{}, err
+		}
+	}
 	expanded, err := ExpandUser(path)
 	if err != nil {
 		return ListResult{}, err
@@ -84,7 +110,7 @@ func List(path string, showHidden bool, limit, offset int) (ListResult, error) {
 	if limit < 1 {
 		limit = 1
 	}
-	if limit > 1000 {
+	if snapshotLimit == 0 && limit > 1000 {
 		limit = 1000
 	}
 	if offset < 0 {
@@ -103,47 +129,58 @@ func List(path string, showHidden bool, limit, offset int) (ListResult, error) {
 	if !info.IsDir() {
 		return ListResult{}, berror.Validation("Path is not a directory: "+expanded, map[string]any{"path": expanded})
 	}
-	dirEntries, err := os.ReadDir(expanded)
+	dirEntries, err := readDirectoryWithCheck(expanded, snapshotLimit, check)
+
 	if err != nil {
-		if os.IsPermission(err) {
-			return ListResult{}, berror.Permission("Permission denied while listing "+expanded, map[string]any{"path": expanded})
-		}
-		return ListResult{}, berror.WrapExternal("listing filesystem path", expanded, "go-os", err)
+		return ListResult{}, err
 	}
 	type candidate struct {
-		name  string
-		isDir bool
-		entry Entry
+		name, folded string
+		isDir        bool
+		entry        Entry
 	}
 	candidates := make([]candidate, 0, len(dirEntries))
-	for _, de := range dirEntries {
+	for i, de := range dirEntries {
+		if check != nil && i%32 == 0 {
+			if err := check(); err != nil {
+				return ListResult{}, err
+			}
+		}
 		if !showHidden && strings.HasPrefix(de.Name(), ".") {
 			continue
 		}
 		child := filepath.Join(expanded, de.Name())
-		// Python's Path.is_dir() follows links for sorting, while lstat is used
-		// for the actual kind/metadata payload.
-		isDir := false
-		if followed, statErr := os.Stat(child); statErr == nil {
-			isDir = followed.IsDir()
-		}
+		// Ordinary entries need only one lstat. Preserve the historical directory-first
+		// sorting of symlinks to directories without following links for the payload.
 		linfo, lerr := os.Lstat(child)
+		folded := strings.ToLower(de.Name())
+		isDir := lerr == nil && linfo.IsDir()
+		if lerr != nil || linfo.Mode()&os.ModeSymlink != 0 {
+			if followed, statErr := os.Stat(child); statErr == nil {
+				isDir = followed.IsDir()
+			}
+		}
 		if lerr != nil {
-			candidates = append(candidates, candidate{name: de.Name(), isDir: isDir, entry: Entry{Path: child, Name: de.Name(), Kind: "unreadable"}})
+			candidates = append(candidates, candidate{name: de.Name(), folded: folded, isDir: isDir, entry: Entry{Path: child, Name: de.Name(), Kind: "unreadable"}})
 			continue
 		}
-		candidates = append(candidates, candidate{name: de.Name(), isDir: isDir, entry: entryFromInfo(child, linfo)})
+		candidates = append(candidates, candidate{name: de.Name(), folded: folded, isDir: isDir, entry: entryFromInfo(child, linfo)})
 	}
 	sort.SliceStable(candidates, func(i, j int) bool {
 		if candidates[i].isDir != candidates[j].isDir {
 			return candidates[i].isDir
 		}
-		li, lj := strings.ToLower(candidates[i].name), strings.ToLower(candidates[j].name)
+		li, lj := candidates[i].folded, candidates[j].folded
 		if li != lj {
 			return li < lj
 		}
 		return candidates[i].name < candidates[j].name
 	})
+	if check != nil {
+		if err := check(); err != nil {
+			return ListResult{}, err
+		}
+	}
 	total := len(candidates)
 	start := offset
 	if start > total {
@@ -158,6 +195,42 @@ func List(path string, showHidden bool, limit, offset int) (ListResult, error) {
 		entries = append(entries, item.entry)
 	}
 	return ListResult{Path: expanded, TotalCount: total, Offset: offset, Limit: limit, More: offset+len(entries) < total, Entries: entries}, nil
+}
+
+// Read bounded batches rather than materializing the entire directory before
+// observing cancellation. A kernel read already in progress is not interruptible.
+func readDirectoryWithCheck(path string, maxEntries int, check func() error) ([]os.DirEntry, error) {
+	directory, err := os.Open(path)
+	if err != nil {
+		return nil, directoryReadError(path, err)
+	}
+	defer directory.Close()
+	var entries []os.DirEntry
+	for {
+		if check != nil {
+			if err := check(); err != nil {
+				return nil, err
+			}
+		}
+		batch, readErr := directory.ReadDir(256)
+		if maxEntries > 0 && len(batch) > maxEntries-len(entries) {
+			return nil, berror.Validation("Directory exceeds snapshot capacity; use a smaller folder", nil)
+		}
+		entries = append(entries, batch...)
+		if readErr == io.EOF {
+			return entries, nil
+		}
+		if readErr != nil {
+			return nil, directoryReadError(path, readErr)
+		}
+	}
+}
+
+func directoryReadError(path string, err error) error {
+	if os.IsPermission(err) {
+		return berror.Permission("Permission denied while listing "+path, map[string]any{"path": path})
+	}
+	return berror.WrapExternal("listing filesystem path", path, "go-os", err)
 }
 
 func entryFromInfo(path string, info os.FileInfo) Entry {

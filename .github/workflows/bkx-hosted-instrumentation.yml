@@ -1,0 +1,133 @@
+# IQ05–IQ08: manually dispatched first; shared source-bound debug producer.
+# No physical device, release signing, root or live-provider authorization.
+name: BKX hosted instrumentation foundation
+on:
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/bkx-instrumentation-foundation.yml
+    with:
+      hosted_x86_only: true
+  emulator:
+    name: API36 native foundation / ${{ matrix.edition }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        edition: [embedded, lite]
+    env:
+      EDITION: ${{ matrix.edition }}
+    steps:
+      - name: Initialize fail-closed execution evidence
+        run: |
+          mkdir -p "$RUNNER_TEMP/bkx-emulator-evidence"
+          printf '{"initial_status":"NOT_RUN","scope":"hosted-emulator-only"}\n' > "$RUNNER_TEMP/bkx-emulator-evidence/initial-state.json"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require exact source and hardware acceleration
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=normal)"
+          test "$RUNNER_OS" = Linux && test "$(uname -m)" = x86_64
+          test -c /dev/kvm
+          sudo chmod a+rw /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools build-tools;36.0.0 emulator system-images;android-36;google_apis;x86_64'
+          log-accepted-android-sdk-licenses: 'false'
+      - name: Require usable emulator acceleration and disk space
+        run: |
+          set -euo pipefail
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+          mkdir -p "${ANDROID_AVD_HOME:-$HOME/.android/avd}"
+          available=$(df -Pk "${ANDROID_AVD_HOME:-$HOME/.android/avd}" | awk 'END {print $4}')
+          test "$available" -ge 8388608
+      - uses: actions/download-artifact@v4
+        with:
+          name: bkx-hosted-pairs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bkx-hosted-pairs
+      - name: Run exact native foundation roster on a fresh API36 emulator
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          force-avd-creation: true
+          disable-animations: true
+          emulator-port: 5554
+          emulator-boot-timeout: 600
+          emulator-options: -no-window -gpu swiftshader -feature -Vulkan -no-snapshot -wipe-data -noaudio -no-boot-anim -camera-back none -camera-front none -accel on
+          script: python3 -B scripts/bkx-hosted-instrumentation.py run --edition "$EDITION" --pair "$RUNNER_TEMP/bkx-hosted-pairs/$EDITION" --out "$RUNNER_TEMP/bkx-emulator-evidence/execution" --tools "$ANDROID_HOME/build-tools/36.0.0"
+      - name: Independently verify exact tests and installed byte evidence
+        run: |
+          python3 -B scripts/bkx-hosted-instrumentation.py verify --edition "$EDITION" \
+            --pair "$RUNNER_TEMP/bkx-hosted-pairs/$EDITION" --out "$RUNNER_TEMP/bkx-emulator-evidence/execution"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bkx-hosted-execution-${{ matrix.edition }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bkx-emulator-evidence/
+          retention-days: 7
+          if-no-files-found: error
+  aggregate:
+    name: Exact hosted instrumentation aggregate
+    needs: [build, emulator]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Initialize nonpassing summary and require all producers
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          EMULATOR_RESULT: ${{ needs.emulator.result }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bkx-hosted-summary"
+          printf '{"status":"NOT_QUALIFIED","build":"%s","emulator":"%s"}\n' "$BUILD_RESULT" "$EMULATOR_RESULT" > "$RUNNER_TEMP/bkx-hosted-summary/summary.json"
+          test "$BUILD_RESULT" = success && test "$EMULATOR_RESULT" = success
+      - uses: actions/download-artifact@v4
+        with:
+          name: bkx-hosted-pairs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bkx-hosted-pairs
+      - uses: actions/download-artifact@v4
+        with:
+          name: bkx-hosted-execution-embedded-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bkx-execution-embedded
+      - uses: actions/download-artifact@v4
+        with:
+          name: bkx-hosted-execution-lite-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bkx-execution-lite
+      - name: Re-verify all raw outputs against source and APK receipts
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/bkx-aggregate-input"
+          for edition in embedded lite; do
+            mv "$RUNNER_TEMP/bkx-execution-$edition/execution" "$RUNNER_TEMP/bkx-aggregate-input/$edition"
+          done
+          python3 -B scripts/bkx-hosted-instrumentation.py aggregate \
+            --pairs "$RUNNER_TEMP/bkx-hosted-pairs" --evidence "$RUNNER_TEMP/bkx-aggregate-input" \
+            --out "$RUNNER_TEMP/bkx-hosted-summary/summary.json"
+          cat "$RUNNER_TEMP/bkx-hosted-summary/summary.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bkx-hosted-summary-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bkx-hosted-summary/
+          retention-days: 7
+          if-no-files-found: error

@@ -12,7 +12,9 @@ import com.mikeyphw.bkx.android.core.settings.RootAccessMode
 import com.mikeyphw.bkx.android.root.RootBkxServiceClient
 import java.io.DataInputStream
 import java.io.File
+import java.security.MessageDigest
 import java.util.Properties
+import java.util.zip.ZipFile
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
@@ -39,6 +41,23 @@ class NativeInstrumentationFoundationTest {
         assertTrue(header.copyOfRange(0, 6).contentEquals(byteArrayOf(0x7f, 69, 76, 70, 2, 1)))
         val machine = (header[18].toInt() and 255) or ((header[19].toInt() and 255) shl 8)
         assertEquals(if (GoNativeGateway.ABI == "x86_64") 62 else 183, machine)
+        // Match the extracted, actually executable bytes to the installed base APK.
+        // No platform-specific hash expectation or alternate test runtime.
+        fun digest(stream: java.io.InputStream): ByteArray = stream.use {
+            val md = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(65536)
+            while (true) {
+                val count = it.read(buffer)
+                if (count < 0) break
+                md.update(buffer, 0, count)
+            }
+            md.digest()
+        }
+        ZipFile(context.applicationInfo.sourceDir).use { apk ->
+            val entry = requireNotNull(apk.getEntry("lib/${GoNativeGateway.ABI}/${file.name}"))
+            assertTrue("Extracted executable differs from installed APK: ${file.name}",
+                digest(file.inputStream()).contentEquals(digest(apk.getInputStream(entry))))
+        }
     }
 
     @Test fun nativeAbiAndEditionContract() = runBlocking {

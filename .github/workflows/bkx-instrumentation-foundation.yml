@@ -3,6 +3,11 @@
 name: BKX instrumentation native foundation
 on:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      hosted_x86_only:
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -12,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        abi: [arm64-v8a, x86_64]
+        abi: ${{ fromJSON(inputs.hosted_x86_only && '["x86_64"]' || '["arm64-v8a","x86_64"]') }}
     env:
       BKX_BUILD_COMMIT: ${{ github.sha }}
       BKX_RCLONE_REQUIRE_LOCK: '1'
@@ -55,6 +60,17 @@ jobs:
           go mod download
           go mod verify
           mkdir -p "$RUNNER_TEMP/bkx-foundation"
+          test -f "$ANDROID_HOME/platforms/android-36/android.jar"
+          test -x "$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          grep -Eq '^Pkg.Revision[[:space:]]*=[[:space:]]*29\.0\.14206865$' "$ANDROID_HOME/ndk/29.0.14206865/source.properties"
+          java -version > "$RUNNER_TEMP/bkx-foundation/java-version.txt" 2>&1
+          gradle --version > "$RUNNER_TEMP/bkx-foundation/gradle-version.txt"
+          go version > "$RUNNER_TEMP/bkx-foundation/go-version.txt"
+          cp "$ANDROID_HOME/ndk/29.0.14206865/source.properties" "$RUNNER_TEMP/bkx-foundation/ndk.properties"
+          cp "$ANDROID_HOME/platforms/android-36/source.properties" "$RUNNER_TEMP/bkx-foundation/platform.properties"
+          cp "$ANDROID_HOME/build-tools/36.0.0/source.properties" "$RUNNER_TEMP/bkx-foundation/build-tools.properties"
+          grep -Eq 'version "21([.]|\")' "$RUNNER_TEMP/bkx-foundation/java-version.txt"
+          grep -Fx 'Gradle 9.7.1' "$RUNNER_TEMP/bkx-foundation/gradle-version.txt"
           flags=()
           if [[ "$ABI" == x86_64 ]]; then flags+=(-PbkxInstrumentationAbi=x86_64); fi
           gradle -p android/BKX.Android --no-daemon --stacktrace "${flags[@]}" \
@@ -90,6 +106,20 @@ jobs:
           done
           test ! -d android/BKX.Android/app/build-instrumentation-x86_64/outputs/apk/embedded/release
           test ! -d android/BKX.Android/app/build-instrumentation-x86_64/outputs/apk/lite/release
+      - name: Stage shared x86_64 APK pairs for hosted instrumentation
+        if: matrix.abi == 'x86_64'
+        run: |
+          python3 -B scripts/bkx-hosted-instrumentation.py publish \
+            --build android/BKX.Android/app/build-instrumentation-x86_64 \
+            --receipts "$RUNNER_TEMP/bkx-foundation" \
+            --out "$RUNNER_TEMP/bkx-hosted-pairs"
+      - uses: actions/upload-artifact@v4
+        if: matrix.abi == 'x86_64'
+        with:
+          name: bkx-hosted-pairs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bkx-hosted-pairs/
+          retention-days: 7
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
         with:

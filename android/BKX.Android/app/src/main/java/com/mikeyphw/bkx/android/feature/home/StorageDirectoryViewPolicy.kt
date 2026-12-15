@@ -45,7 +45,7 @@ internal object StorageDirectoryViewPolicy {
     fun automaticPage(state: FilesystemBrowserUiState, options: StorageViewOptions, paused: Boolean) =
         if (options.requiresCompleteListing && !paused && StorageListingStatusPolicy.canShowEntries(state)) state.nextPageRequest() else null
 
-    fun resolve(state: FilesystemBrowserUiState, options: StorageViewOptions, deferPartial: Boolean = false): StorageDirectoryView {
+    fun resolve(state: FilesystemBrowserUiState, options: StorageViewOptions, deferPartial: Boolean = false, checkActive: () -> Unit = {}): StorageDirectoryView {
         if (!StorageListingStatusPolicy.canShowEntries(state)) {
             return StorageDirectoryView(emptyList(), 0, false)
         }
@@ -55,9 +55,11 @@ internal object StorageDirectoryViewPolicy {
         if (!options.filtered && options.sort == StorageSort.Listing && !options.foldersFirst) {
             return StorageDirectoryView(state.entries, state.entries.size, state.nextOffset != null)
         }
+        checkActive()
         val query = options.query.trim()
         val advancedMatches = options.advanced.predicate()
         val matched = state.entries.filter { entry ->
+            checkActive()
             advancedMatches(entry) && (query.isEmpty() || entry.name.contains(query, ignoreCase = true)) && when (options.filter) {
                 StorageKindFilter.All -> true
                 StorageKindFilter.Folders -> entry.kind == FilesystemEntryKind.Directory
@@ -66,6 +68,7 @@ internal object StorageDirectoryViewPolicy {
             }
         }
         val ordered = if (options.sort == StorageSort.Listing && !options.foldersFirst) matched else matched.sortedWith { a, b ->
+            checkActive()
             val folders = if (options.foldersFirst) (a.kind != FilesystemEntryKind.Directory).compareTo(b.kind != FilesystemEntryKind.Directory) else 0
             if (folders != 0) folders else {
                 val by = when (options.sort) {
@@ -79,6 +82,7 @@ internal object StorageDirectoryViewPolicy {
                 else compareValuesBy(a, b, { it.name.lowercase(Locale.ROOT) }, { it.name }, { it.path })
             }
         }
+        checkActive()
         return StorageDirectoryView(ordered, state.entries.size, state.nextOffset != null)
     }
 

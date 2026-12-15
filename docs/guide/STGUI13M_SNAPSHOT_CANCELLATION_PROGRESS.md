@@ -1,0 +1,14 @@
+# STGUI13M — implementation in progress
+
+This cumulative change is PARTIAL, not delivery-ready. It incorporates the preceding L-HF01 structured listing and exact requested/effective pagination binding.
+
+Implemented source paths:
+
+- Cache captures still serialize to bound allocations, but cached-page readers do not wait behind enumeration. In-flight invalidation prevents publication, and expiry starts after capture. Continuations remain retryable when cancelled without invalidating the underlying confirmed snapshot.
+- Native snapshots collect names and metadata using the verified opened directory descriptor; the dispatcher rechecks the descriptor/path binding and existing read policy. This is not an atomic filesystem transaction.
+- Privileged snapshot capture uses the existing no-follow, mount-ID-verified descriptor traversal, counts all raw entries against the limit and binds the observed directory identity and nested mount topology. Every page revalidates the original privileged mount and current topology; this route requires the matching updated Android client and engine. Runtime/physical mount qualification is outstanding.
+- Remote snapshot identity includes bounded config content and executable content hashes. Config reads are capped at 4 MiB and executable reads at 256 MiB; snapshot bindings recheck input identity around capture and page access. Hashing includes cooperative cancellation. These are not guarantees against concurrent ABA changes of external inputs.
+- Native, privileged and remote listing sort paths use cancellable stable merge sorting. Kotlin filtering and sorting check cancellation during actual iteration/comparison.
+- Android page merging stores immutable indexed page chunks instead of rebuilding the complete row map on each page. The ordinary picker requests the next page when its footer becomes visible; its manual button remains available. During continuation loading, previously confirmed ordinary rows can remain visible but their actions are disabled. An exact continuation token permits pause to cancel pending work and restore the last confirmed page for retry. A changed or expired snapshot requires refresh.
+
+Still incomplete: a scalable disk-backed/external-sort index for directories exceeding current 50,000 raw entries/16 MiB cache budget (and remote 32 MiB output limit); independent concurrent capture budgets beyond one active capture; full pre-registration, route probing, managed Drive, runtime replacement, subprocess and concurrent backup integration stress coverage. Full Go dispatcher compilation is blocked in the local environment by unavailable klauspost/compress v1.18.4; Android build/instrumentation and real devices are not available. Tests of isolated policies and components do not establish route integration. Do not advance to N or publish M as a completed milestone while applicable requirements are unmet.

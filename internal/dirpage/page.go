@@ -50,7 +50,7 @@ func (r Request) Build(resolved, route string, limit, returned, total int, more 
 			return nil, fmt.Errorf("unexpected privileged mount binding")
 		}
 	case "privileged":
-		if r.MountIdentity == "" || r.SnapshotID != "" || resolved != r.Path {
+		if r.MountIdentity == "" || resolved != r.Path {
 			return nil, fmt.Errorf("invalid privileged page binding")
 		}
 	default:

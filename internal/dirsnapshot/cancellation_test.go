@@ -68,3 +68,43 @@ func TestCancelledSnapshotDoesNotPublishRows(t *testing.T) {
 		t.Fatal("cancelled capture cached", err)
 	}
 }
+
+func TestCachedPageIndependentOfCaptureAndInvalidation(t *testing.T) {
+	var c Cache[int]
+	k := key("ready")
+	if _, _, err := c.Page(k, 0, time.Now(), func() ([]Item[int], error) { return items(1002), nil }); err != nil {
+		t.Fatal(err)
+	}
+	slow := key("slow")
+	started, release := make(chan struct{}), make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		_, _, e := c.Page(slow, 0, time.Now(), func() ([]Item[int], error) { close(started); <-release; return items(1002), nil })
+		result <- e
+	}()
+	<-started
+	done := make(chan error, 1)
+	go func() {
+		p, n, e := c.Page(k, 500, time.Now(), nil)
+		if e == nil && (n != 1002 || p[0] != 500) {
+			e = errors.New("invalid page")
+		}
+		done <- e
+	}()
+	select {
+	case e := <-done:
+		if e != nil {
+			t.Error(e)
+		}
+	case <-time.After(time.Second):
+		t.Error("cached page blocked")
+	}
+	c.Invalidate(slow)
+	close(release)
+	if e := <-result; !errors.Is(e, ErrExpired) {
+		t.Fatal(e)
+	}
+	if _, _, e := c.Page(slow, 500, time.Now(), nil); !errors.Is(e, ErrExpired) {
+		t.Fatal(e)
+	}
+}

@@ -57,7 +57,7 @@ func TestBindingsExpiryAndNoSilentRecapture(t *testing.T) {
 			t.Fatal(x, e)
 		}
 	}
-	if _, _, e := c.Page(k, 500, now.Add(lifetime), never); !errors.Is(e, ErrExpired) {
+	if _, _, e := c.Page(k, 500, now.Add(lifetime+time.Second), never); !errors.Is(e, ErrExpired) {
 		t.Fatal(e)
 	}
 }

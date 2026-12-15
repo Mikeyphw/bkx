@@ -1,6 +1,7 @@
 package rcloneops
 
 import (
+	"bkx/internal/listcancel"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -9,8 +10,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -102,11 +103,10 @@ func (r Runtime) list(ctx context.Context, location string, maxEntries int) ([]E
 			entries[index].Size = 0
 		}
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].IsDir != entries[j].IsDir {
-			return entries[i].IsDir
+	if err := listcancel.StableSort(entries, func(left, right Entry) bool {
+		if left.IsDir != right.IsDir {
+			return left.IsDir
 		}
-		left, right := entries[i], entries[j]
 		x, y := strings.ToLower(left.Name), strings.ToLower(right.Name)
 		if x != y {
 			return x < y
@@ -115,7 +115,10 @@ func (r Runtime) list(ctx context.Context, location string, maxEntries int) ([]E
 			return left.Name < right.Name
 		}
 		return left.Path < right.Path
-	})
+	}, ctx.Err); err != nil {
+		return nil, err
+	}
+
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -181,21 +184,69 @@ func (r Runtime) commandOutput(ctx context.Context, args []string) ([]byte, erro
 // SnapshotBinding verifies configured-remote membership on every page. The digest
 // is in memory only and is never serialized or used as an authorization grant.
 func (r Runtime) SnapshotBinding(location string) (string, error) {
+	return r.SnapshotBindingWithCheck(location, nil)
+}
+func (r Runtime) SnapshotBindingWithCheck(location string, check func() error) (string, error) {
+	if check != nil {
+		if e := check(); e != nil {
+			return "", e
+		}
+	}
+
 	if r.Config == "" {
 		return "", fmt.Errorf("remote snapshot requires an explicit rclone configuration")
 	}
-	if err := r.requireConfigForRemote(location); err != nil {
-		return "", err
-	}
-	data, err := os.ReadFile(r.Config)
+	data, err := readBoundedConfig(r.Config)
 	if err != nil {
 		return "", err
 	}
-	info, err := os.Stat(r.Executable)
+	configured := remoteNamesInConfig(string(data))
+	for name := range remoteNamesUsedBy(location) {
+		if !configured[name] {
+			return "", fmt.Errorf("remote not configured")
+		}
+	}
+	f, err := os.OpenFile(r.Executable, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%s:%s:%d:%d:%x", r.Executable, r.Config, info.Size(), info.ModTime().UnixNano(), sha256.Sum256(data)), nil
+	defer f.Close()
+	before, err := f.Stat()
+	const maxExecutableBytes = 256 << 20
+	if err != nil || !before.Mode().IsRegular() || before.Size() < 1 || before.Size() > maxExecutableBytes {
+		return "", fmt.Errorf("rclone executable unavailable or exceeds capacity")
+	}
+	// Hash the actual executable bytes, not only its pathname and timestamp.
+	h := sha256.New()
+	reader := io.LimitReader(f, maxExecutableBytes+1)
+	buf := make([]byte, 64<<10)
+	var n int64
+	for {
+		if check != nil {
+			if e := check(); e != nil {
+				return "", e
+			}
+		}
+		read, e := reader.Read(buf)
+		if read > 0 {
+			n += int64(read)
+			_, _ = h.Write(buf[:read])
+		}
+		if e == io.EOF {
+			break
+		}
+		if e != nil {
+			return "", e
+		}
+	}
+	if n != before.Size() {
+		return "", fmt.Errorf("rclone executable changed during read")
+	}
+	after, err := os.Stat(r.Executable)
+	if err != nil || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+		return "", fmt.Errorf("rclone executable changed during read")
+	}
+	return fmt.Sprintf("%s:%s:%x:%x", r.Executable, r.Config, h.Sum(nil), sha256.Sum256(data)), nil
 }
 
 type snapshotBuffer struct {

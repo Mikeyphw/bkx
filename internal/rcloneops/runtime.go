@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -126,15 +128,35 @@ func (r Runtime) ConfiguredRemoteNames() (map[string]bool, error) {
 	if r.Config == "" {
 		return nil, fmt.Errorf("BKX rclone config path is not configured")
 	}
-	info, err := os.Stat(r.Config)
-	if err != nil || info.IsDir() || info.Size() == 0 {
-		return nil, fmt.Errorf("rclone config is unavailable; import rclone.conf in BKX before using a remote")
-	}
-	data, err := os.ReadFile(r.Config)
+	data, err := readBoundedConfig(r.Config)
 	if err != nil {
-		return nil, fmt.Errorf("read BKX rclone config: %w", err)
+		return nil, err
 	}
 	return remoteNamesInConfig(string(data)), nil
+}
+
+// A config is parsed only after its entire bounded content has been read.
+const maxConfigBytes = 4 << 20
+
+func readBoundedConfig(path string) ([]byte, error) {
+	f, e := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if e != nil {
+		return nil, fmt.Errorf("rclone config is unavailable")
+	}
+	defer f.Close()
+	before, e := f.Stat()
+	if e != nil || !before.Mode().IsRegular() || before.Size() < 1 || before.Size() > maxConfigBytes {
+		return nil, fmt.Errorf("rclone config unavailable or exceeds capacity")
+	}
+	data, e := io.ReadAll(io.LimitReader(f, maxConfigBytes+1))
+	if e != nil || len(data) > maxConfigBytes || int64(len(data)) != before.Size() {
+		return nil, fmt.Errorf("rclone config read failed or exceeds capacity")
+	}
+	after, e := os.Stat(path)
+	if e != nil || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+		return nil, fmt.Errorf("rclone config changed during read")
+	}
+	return data, nil
 }
 
 func remoteNamesUsedBy(values ...string) map[string]bool {

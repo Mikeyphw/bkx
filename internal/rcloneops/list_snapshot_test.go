@@ -26,3 +26,47 @@ func TestRemoteSnapshotRejectsOversizedAndMalformedArray(t *testing.T) {
 		}
 	}
 }
+
+func TestSnapshotBindingChangesForSameSizeAndMtimeExecutable(t *testing.T) {
+	r, _ := fakeRuntime(t)
+	before, e := os.Stat(r.Executable)
+	if e != nil {
+		t.Fatal(e)
+	}
+	key, e := r.SnapshotBinding("rclone://drive/root")
+	if e != nil {
+		t.Fatal(e)
+	}
+	data, e := os.ReadFile(r.Executable)
+	if e != nil {
+		t.Fatal(e)
+	}
+	data[len(data)-1] ^= 1
+	if e = os.WriteFile(r.Executable, data, 0755); e != nil {
+		t.Fatal(e)
+	}
+	if e = os.Chtimes(r.Executable, before.ModTime(), before.ModTime()); e != nil {
+		t.Fatal(e)
+	}
+	next, e := r.SnapshotBinding("rclone://drive/root")
+	if e != nil || next == key {
+		t.Fatal("changed executable not detected", e)
+	}
+}
+func TestOversizeConfigRejected(t *testing.T) {
+	r, _ := fakeRuntime(t)
+	f, e := os.OpenFile(r.Config, os.O_WRONLY, 0600)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = f.Truncate(maxConfigBytes + 1); e != nil {
+		t.Fatal(e)
+	}
+	f.Close()
+	if _, e = r.ConfiguredRemoteNames(); e == nil {
+		t.Fatal("oversize config accepted")
+	}
+	if _, e = r.SnapshotBinding("rclone://drive/root"); e == nil {
+		t.Fatal("oversize config snapshot accepted")
+	}
+}

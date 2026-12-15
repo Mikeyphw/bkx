@@ -5,11 +5,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"syscall"
 
 	"bkx/internal/berror"
+	"bkx/internal/listcancel"
 )
 
 type Entry struct {
@@ -94,10 +94,31 @@ func SnapshotWithCheck(path string, showHidden bool, maxEntries int, check func(
 	if maxEntries < 1 || maxEntries > 100000 {
 		return ListResult{}, berror.Validation("Invalid directory snapshot capacity", nil)
 	}
-	return listWithCheck(path, showHidden, maxEntries, 0, maxEntries, check)
+	expanded, err := ExpandUser(path)
+	if err != nil {
+		return ListResult{}, err
+	}
+	f, err := os.Open(expanded)
+	if err != nil {
+		return ListResult{}, directoryReadError(expanded, err)
+	}
+	defer f.Close()
+	return SnapshotOpenWithCheck(f, expanded, showHidden, maxEntries, check)
 }
 
+// SnapshotOpenWithCheck enumerates and observes children relative to the same
+// directory descriptor that the caller bound to its storage identity. The
+// supplied path is a display/selection path, not a second metadata lookup.
+func SnapshotOpenWithCheck(f *os.File, path string, showHidden bool, maxEntries int, check func() error) (ListResult, error) {
+	if f == nil || maxEntries < 1 || maxEntries > 100000 {
+		return ListResult{}, berror.Validation("Invalid directory snapshot capacity", nil)
+	}
+	return listOpenWithCheck(path, showHidden, maxEntries, 0, maxEntries, check, f)
+}
 func listWithCheck(path string, showHidden bool, limit, offset, snapshotLimit int, check func() error) (ListResult, error) {
+	return listOpenWithCheck(path, showHidden, limit, offset, snapshotLimit, check, nil)
+}
+func listOpenWithCheck(path string, showHidden bool, limit, offset, snapshotLimit int, check func() error, f *os.File) (ListResult, error) {
 	if check != nil {
 		if err := check(); err != nil {
 			return ListResult{}, err
@@ -116,7 +137,12 @@ func listWithCheck(path string, showHidden bool, limit, offset, snapshotLimit in
 	if offset < 0 {
 		offset = 0
 	}
-	info, err := os.Stat(expanded)
+	var info os.FileInfo
+	if f != nil {
+		info, err = f.Stat()
+	} else {
+		info, err = os.Stat(expanded)
+	}
 	if err != nil {
 		if os.IsNotExist(err) {
 			return ListResult{}, berror.NotFound("Path not found: "+expanded, map[string]any{"path": expanded})
@@ -129,53 +155,88 @@ func listWithCheck(path string, showHidden bool, limit, offset, snapshotLimit in
 	if !info.IsDir() {
 		return ListResult{}, berror.Validation("Path is not a directory: "+expanded, map[string]any{"path": expanded})
 	}
-	dirEntries, err := readDirectoryWithCheck(expanded, snapshotLimit, check)
-
-	if err != nil {
-		return ListResult{}, err
+	var names []string
+	lookup := expanded
+	if f != nil {
+		lookup = fmt.Sprintf("/proc/self/fd/%d", f.Fd())
+		// Fail closed if procfs descriptor access is unavailable. Never fall back
+		// to a pathname that could resolve to a different directory.
+		bound, e := os.Stat(lookup)
+		if e != nil || !os.SameFile(info, bound) {
+			return ListResult{}, berror.Validation("Directory descriptor identity unavailable", nil)
+		}
+		for {
+			if check != nil {
+				if e := check(); e != nil {
+					return ListResult{}, e
+				}
+			}
+			batch, e := f.Readdirnames(256)
+			if len(batch) > snapshotLimit-len(names) {
+				return ListResult{}, berror.Validation("Directory exceeds snapshot capacity; use a smaller folder", nil)
+			}
+			names = append(names, batch...)
+			if e == io.EOF {
+				break
+			}
+			if e != nil {
+				return ListResult{}, directoryReadError(expanded, e)
+			}
+		}
+	} else {
+		dirEntries, e := readDirectoryWithCheck(expanded, snapshotLimit, check)
+		if e != nil {
+			return ListResult{}, e
+		}
+		for _, de := range dirEntries {
+			names = append(names, de.Name())
+		}
 	}
 	type candidate struct {
 		name, folded string
 		isDir        bool
 		entry        Entry
 	}
-	candidates := make([]candidate, 0, len(dirEntries))
-	for i, de := range dirEntries {
+	candidates := make([]candidate, 0, len(names))
+	for i, name := range names {
 		if check != nil && i%32 == 0 {
 			if err := check(); err != nil {
 				return ListResult{}, err
 			}
 		}
-		if !showHidden && strings.HasPrefix(de.Name(), ".") {
+		if !showHidden && strings.HasPrefix(name, ".") {
 			continue
 		}
-		child := filepath.Join(expanded, de.Name())
+		child := filepath.Join(expanded, name)
 		// Ordinary entries need only one lstat. Preserve the historical directory-first
 		// sorting of symlinks to directories without following links for the payload.
-		linfo, lerr := os.Lstat(child)
-		folded := strings.ToLower(de.Name())
+		observed := filepath.Join(lookup, name)
+		linfo, lerr := os.Lstat(observed)
+		folded := strings.ToLower(name)
 		isDir := lerr == nil && linfo.IsDir()
 		if lerr != nil || linfo.Mode()&os.ModeSymlink != 0 {
-			if followed, statErr := os.Stat(child); statErr == nil {
+			if followed, statErr := os.Stat(observed); statErr == nil {
 				isDir = followed.IsDir()
 			}
 		}
 		if lerr != nil {
-			candidates = append(candidates, candidate{name: de.Name(), folded: folded, isDir: isDir, entry: Entry{Path: child, Name: de.Name(), Kind: "unreadable"}})
+			candidates = append(candidates, candidate{name: name, folded: folded, isDir: isDir, entry: Entry{Path: child, Name: name, Kind: "unreadable"}})
 			continue
 		}
-		candidates = append(candidates, candidate{name: de.Name(), folded: folded, isDir: isDir, entry: entryFromInfo(child, linfo)})
+		candidates = append(candidates, candidate{name: name, folded: folded, isDir: isDir, entry: entryFromInfo(child, linfo)})
 	}
-	sort.SliceStable(candidates, func(i, j int) bool {
-		if candidates[i].isDir != candidates[j].isDir {
-			return candidates[i].isDir
+	if err := listcancel.StableSort(candidates, func(a, b candidate) bool {
+		if a.isDir != b.isDir {
+			return a.isDir
 		}
-		li, lj := candidates[i].folded, candidates[j].folded
-		if li != lj {
-			return li < lj
+		if a.folded != b.folded {
+			return a.folded < b.folded
 		}
-		return candidates[i].name < candidates[j].name
-	})
+		return a.name < b.name
+	}, check); err != nil {
+		return ListResult{}, err
+	}
+
 	if check != nil {
 		if err := check(); err != nil {
 			return ListResult{}, err

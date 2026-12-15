@@ -40,26 +40,71 @@ type snapshot[T any] struct {
 	bytes   int
 }
 type Cache[T any] struct {
-	mu        sync.Mutex
-	snapshots []snapshot[T]
-	bytes     int
+	mu             sync.Mutex
+	captureMu      sync.Mutex
+	pending        Key
+	pendingInvalid bool
+	snapshots      []snapshot[T]
+	bytes          int
 }
 
 // Page returns a copy of the row slice. The row payloads themselves must be immutable.
-// Capture is serialized to prevent unbounded concurrent directory allocations.
+// Captures are serialized to prevent unbounded concurrent directory allocations; page hits are independent.
 // The caller validates the storage identity before and after capture/page retrieval.
 func (c *Cache[T]) Page(key Key, offset int, now time.Time, capture func() ([]Item[T], error)) ([]T, int, error) {
 	return c.PageWithCheck(key, offset, now, nil, capture)
 }
 
 // PageWithCheck lets a queued listing withdraw without waiting for another
-// request's capture to finish; the capture budget remains serialized.
+// request's capture to finish; cached pages do not queue behind captures.
 func (c *Cache[T]) PageWithCheck(key Key, offset int, now time.Time, check func() error, capture func() ([]Item[T], error)) ([]T, int, error) {
 	if key.ID == "" || key.Limit < 1 || offset < 0 || offset%key.Limit != 0 {
 		return nil, 0, ErrExpired
 	}
+	started := time.Now()
+	// Page hits do not wait behind an unrelated slow directory enumeration.
+	lookup := func(at time.Time) ([]T, int, bool, error) {
+		for i := len(c.snapshots) - 1; i >= 0; i-- {
+			if at.Sub(c.snapshots[i].created) >= lifetime {
+				c.remove(i)
+			}
+		}
+		for i, s := range c.snapshots {
+			if s.key.ID != key.ID {
+				continue
+			}
+			if s.key != key || offset == 0 || offset >= len(s.rows) {
+				return nil, 0, true, ErrExpired
+			}
+			end := min(offset+key.Limit, len(s.rows))
+			copy(c.snapshots[i:], c.snapshots[i+1:])
+			c.snapshots[len(c.snapshots)-1] = s
+			return append([]T{}, s.rows[offset:end]...), len(s.rows), true, nil
+		}
+		return nil, 0, false, nil
+	}
+	if check != nil {
+		if err := check(); err != nil {
+			return nil, 0, err
+		}
+	}
+	c.mu.Lock()
+	page, total, found, err := lookup(now)
+	c.mu.Unlock()
+	if found {
+		if check != nil {
+			if cancelled := check(); cancelled != nil {
+				return nil, 0, cancelled
+			}
+		}
+		return page, total, err
+	}
+	if offset != 0 || capture == nil {
+		return nil, 0, ErrExpired
+	}
+	// Keep one in-flight capture budget, independent of cached-page readers.
 	if check == nil {
-		c.mu.Lock()
+		c.captureMu.Lock()
 	} else {
 		ticker := time.NewTicker(25 * time.Millisecond)
 		defer ticker.Stop()
@@ -67,42 +112,27 @@ func (c *Cache[T]) PageWithCheck(key Key, offset int, now time.Time, check func(
 			if err := check(); err != nil {
 				return nil, 0, err
 			}
-			if c.mu.TryLock() {
+			if c.captureMu.TryLock() {
 				break
 			}
 			<-ticker.C
 		}
 	}
-	defer c.mu.Unlock()
+	defer c.captureMu.Unlock()
 	if check != nil {
 		if err := check(); err != nil {
 			return nil, 0, err
 		}
 	}
-	for i := len(c.snapshots) - 1; i >= 0; i-- {
-		if now.Sub(c.snapshots[i].created) >= lifetime {
-			c.remove(i)
-		}
+	c.mu.Lock()
+	_, _, found, err = lookup(now.Add(time.Since(started)))
+	if found {
+		c.mu.Unlock()
+		return nil, 0, err
 	}
-	for i, s := range c.snapshots {
-		if s.key.ID != key.ID {
-			continue
-		}
-		if s.key != key || offset == 0 || offset >= len(s.rows) {
-			return nil, 0, ErrExpired
-		}
-		end := offset + key.Limit
-		if end > len(s.rows) {
-			end = len(s.rows)
-		}
-		// LRU eviction; absolute expiry remains anchored to initial capture.
-		copy(c.snapshots[i:], c.snapshots[i+1:])
-		c.snapshots[len(c.snapshots)-1] = s
-		return append([]T{}, s.rows[offset:end]...), len(s.rows), nil
-	}
-	if offset != 0 {
-		return nil, 0, ErrExpired
-	}
+	c.pending, c.pendingInvalid = key, false
+	c.mu.Unlock()
+	defer func() { c.mu.Lock(); c.pending = Key{}; c.pendingInvalid = false; c.mu.Unlock() }()
 	items, err := capture()
 	if err != nil {
 		return nil, 0, err
@@ -137,6 +167,16 @@ func (c *Cache[T]) PageWithCheck(key Key, offset int, now time.Time, check func(
 			return nil, 0, err
 		}
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.pendingInvalid {
+		return nil, 0, ErrExpired
+	}
+	if check != nil {
+		if err := check(); err != nil {
+			return nil, 0, err
+		}
+	}
 	end := key.Limit
 	if end > len(rows) {
 		end = len(rows)
@@ -145,7 +185,7 @@ func (c *Cache[T]) PageWithCheck(key Key, offset int, now time.Time, check func(
 		for len(c.snapshots) >= maxSnapshots || c.bytes+cost > MaxBytes {
 			c.remove(0)
 		}
-		c.snapshots = append(c.snapshots, snapshot[T]{key: key, rows: rows, created: now, bytes: cost})
+		c.snapshots = append(c.snapshots, snapshot[T]{key: key, rows: rows, created: now.Add(time.Since(started)), bytes: cost})
 		c.bytes += cost
 	}
 	return append([]T{}, rows[:end]...), len(rows), nil
@@ -161,6 +201,9 @@ func (c *Cache[T]) remove(i int) {
 func (c *Cache[T]) Invalidate(key Key) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.pending == key {
+		c.pendingInvalid = true
+	}
 	for i, s := range c.snapshots {
 		if s.key == key {
 			c.remove(i)

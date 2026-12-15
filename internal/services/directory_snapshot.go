@@ -14,6 +14,7 @@ import (
 	"bkx/internal/fsutil"
 	"bkx/internal/listcancel"
 	"bkx/internal/rcloneops"
+	"bkx/internal/validation"
 )
 
 const directorySnapshotField = "directory_snapshot_id"
@@ -32,12 +33,44 @@ func snapshotID(ctx OperationContext, p map[string]any) (string, error) {
 	return id, nil
 }
 
+// Open a directory, not an arbitrary FIFO/device. Validate the actual opened
+// path again against the read policy; do not enter privileged media through
+// the native snapshot adapter after a pathname race.
+func openNativeSnapshotDirectory(path string) (*os.File, error) {
+	fd, e := syscall.Open(path, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if e != nil {
+		return nil, e
+	}
+	f := os.NewFile(uintptr(fd), path)
+	resolved, e := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", fd))
+	if e != nil || strings.HasSuffix(resolved, " (deleted)") {
+		f.Close()
+		return nil, dirsnapshot.ErrExpired
+	}
+	actual, e := validation.RequireSafeLocalReadPath(resolved)
+	if e != nil || privilegedMediaPath(actual) {
+		f.Close()
+		return nil, dirsnapshot.ErrExpired
+	}
+	info, e := os.Stat(actual)
+	held, he := f.Stat()
+	if e != nil || he != nil || !os.SameFile(info, held) {
+		f.Close()
+		return nil, dirsnapshot.ErrExpired
+	}
+	return f, nil
+}
+
 func nativeSnapshotBinding(path string) (string, error) {
-	f, err := os.Open(path)
+	f, err := openNativeSnapshotDirectory(path)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
+	return nativeDescriptorBinding(f)
+}
+
+func nativeDescriptorBinding(f *os.File) (string, error) {
 	info, err := f.Stat()
 	if err != nil {
 		return "", err
@@ -68,12 +101,17 @@ func (d *Dispatcher) filesystemSnapshotList(ctx OperationContext, location strin
 		if err != nil {
 			return Result{}, berror.Validation("Remote browser is unavailable", nil)
 		}
-		binding = func() (string, error) { return runtime.SnapshotBinding(location) }
+		binding = func() (string, error) {
+			return runtime.SnapshotBindingWithCheck(location, func() error { return checkCancelled(ctx, "binding remote snapshot") })
+		}
 	} else {
 		binding = func() (string, error) { return nativeSnapshotBinding(location) }
 	}
 	var err error
 	key.Identity, err = binding()
+	if cancelled := checkCancelled(ctx, "binding directory snapshot"); cancelled != nil {
+		return Result{}, cancelled
+	}
 	if err != nil {
 		return Result{}, berror.Validation("Directory access or identity changed; refresh the folder", nil)
 	}
@@ -121,7 +159,15 @@ func (d *Dispatcher) filesystemSnapshotList(ctx OperationContext, location strin
 				appendRow(Artifact{Label: kind, Path: uri, SizeBytes: &size, ModifiedAtEpochMillis: modified})
 			}
 		} else {
-			result, e := fsutil.SnapshotWithCheck(location, hidden, dirsnapshot.MaxEntries, func() error { return checkCancelled(ctx, "capturing directory snapshot") })
+			f, e := openNativeSnapshotDirectory(location)
+			if e != nil {
+				return nil, e
+			}
+			defer f.Close()
+			if actual, e := nativeDescriptorBinding(f); e != nil || actual != key.Identity {
+				return nil, dirsnapshot.ErrExpired
+			}
+			result, e := fsutil.SnapshotOpenWithCheck(f, location, hidden, dirsnapshot.MaxEntries, func() error { return checkCancelled(ctx, "capturing directory snapshot") })
 			if e != nil {
 				return nil, e
 			}
@@ -138,7 +184,11 @@ func (d *Dispatcher) filesystemSnapshotList(ctx OperationContext, location strin
 		if err := checkCancelled(ctx, "capturing directory snapshot"); err != nil {
 			return nil, err
 		}
-		if identity, e := binding(); e != nil || identity != key.Identity {
+		identity, e := binding()
+		if cancelled := checkCancelled(ctx, "binding directory snapshot"); cancelled != nil {
+			return nil, cancelled
+		}
+		if e != nil || identity != key.Identity {
 			return nil, dirsnapshot.ErrExpired
 		}
 		return items, nil
@@ -150,12 +200,21 @@ func (d *Dispatcher) filesystemSnapshotList(ctx OperationContext, location strin
 		}
 		return Result{}, err
 	}
-	if identity, e := binding(); e != nil || identity != key.Identity {
+	identity, e := binding()
+	if cancelled := checkCancelled(ctx, "binding directory snapshot"); cancelled != nil {
+		if offset == 0 {
+			d.directorySnapshots.Invalidate(key)
+		}
+		return Result{}, cancelled
+	}
+	if e != nil || identity != key.Identity {
 		d.directorySnapshots.Invalidate(key)
 		return Result{}, berror.Validation("Directory access or identity changed; refresh the folder", nil)
 	}
 	if err := checkCancelled(ctx, "listing directory snapshot"); err != nil {
-		d.directorySnapshots.Invalidate(key)
+		if offset == 0 {
+			d.directorySnapshots.Invalidate(key)
+		}
 		return Result{}, err
 	}
 	suffix := ""

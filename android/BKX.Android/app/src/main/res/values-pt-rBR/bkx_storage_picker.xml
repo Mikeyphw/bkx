@@ -282,7 +282,7 @@
     <string name="bkx_picker_past_30_days_ea8721e">Últimos 30 dias</string>
     <string name="bkx_picker_past_7_days_8a28e5f">Últimos 7 dias</string>
     <string name="bkx_picker_path_62fa5a5">Caminho</string>
-    <string name="bkx_picker_pause_after_current_page_ac6f9b3">Pausar após a página atual</string>
+    <string name="bkx_picker_pause_after_current_page_ac6f9b3">Pausar carregamento</string>
     <string name="bkx_picker_permission_was_observed_not_successful_provider_b17c812">A permissão foi observada, não o acesso bem-sucedido ao provedor.</string>
     <string name="bkx_picker_persistent_access_possible_7f2cdb6">Acesso persistente possível</string>
     <string name="bkx_picker_persistent_access_required_5b7311b">Acesso persistente necessário</string>

@@ -20,3 +20,5 @@ Atomic filesystem-wide snapshots, instantaneous cancellation of arbitrary kernel
 
 
 STGUI13L-HF01 incorporates the structured continuation protocol and requested-path/requested-limit snapshot binding in advance of M. Remaining M work includes privileged snapshots, descriptor-bound enumeration, scalable indexing, cache concurrency, cancellation responsiveness and their real integration tests. The new protocol is an opt-in additive response; old engines cannot safely disambiguate all legacy summaries. Android and full Go dispatcher/bridge qualification are still required.
+
+STGUI13M is in progress (partial). See `STGUI13M_SNAPSHOT_CANCELLATION_PROGRESS.md` for implemented changes and remaining functional/verification requirements. No milestone advancement or production delivery is authorized by the partial result.

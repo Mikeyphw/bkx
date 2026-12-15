@@ -71,6 +71,7 @@ import com.mikeyphw.bkx.android.app.BkxHomeEvent
 import com.mikeyphw.bkx.android.core.files.ExternalPickerAction
 import com.mikeyphw.bkx.android.core.files.ExternalPickerHandler
 import com.mikeyphw.bkx.android.core.files.FilesystemBrowserUiState
+import com.mikeyphw.bkx.android.core.files.FilesystemPaginationPolicy
 import com.mikeyphw.bkx.android.core.files.PickerProviderKind
 import com.mikeyphw.bkx.android.storage.AndroidStorageVolumeWatcher
 import com.mikeyphw.bkx.android.core.files.StoragePickerPolicy
@@ -88,6 +89,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.ensureActive
 
 /** One picker for all supported locations. Existing SAF imports are staged; destination grants
  * and SAF output is restricted to archive destinations. The callback is bound to its launch request. */
@@ -348,6 +350,9 @@ fun FilesystemBrowserDialog(
     // Pause is bound to this folder, visibility and view configuration. Applying new options or
     // navigating starts a new scan, never reviving a cancelled page for an older listing.
     var scanPaused by remember(state.requestId, state.currentPath, state.showHidden, listingOptions) { mutableStateOf(false) }
+    LaunchedEffect(scanPaused, state.loadingPage) {
+        if (scanPaused) state.loadingPage?.let { onEvent(BkxHomeEvent.PauseFilesystemPage(it)) }
+    }
     val autoPage = StorageDirectoryViewPolicy.automaticPage(state, viewOptions, scanPaused || queryPending || state.basketVerificationPending)
     val scanning = autoPage != null || (viewOptions.requiresCompleteListing && !scanPaused && state.loading &&
         state.listingTotal != null && state.error == null && !state.volumeVerificationPending &&
@@ -362,7 +367,7 @@ fun FilesystemBrowserDialog(
         state.entries, state.nextOffset, showCurrentEntries, listingOptions, scanning, queryPending) { mutableStateOf<StorageDirectoryView?>(null) }
     LaunchedEffect(state.requestId, state.currentPath, state.showHidden, state.listingRevision,
         state.entries, state.nextOffset, showCurrentEntries, listingOptions, scanning, queryPending) {
-        if (needsProjection) projectedView = withContext(Dispatchers.Default) { StorageDirectoryViewPolicy.resolve(state, listingOptions) }
+        if (needsProjection) projectedView = withContext(Dispatchers.Default) { StorageDirectoryViewPolicy.resolve(state, listingOptions, checkActive = { ensureActive() }) }
     }
     val projecting = needsProjection && projectedView == null
     val directoryView = if (queryPending) StorageDirectoryView(emptyList(), state.entries.size, state.nextOffset != null)
@@ -372,6 +377,9 @@ fun FilesystemBrowserDialog(
         }
     val listingStatus = remember(state, directoryView, viewOptions) { StorageListingStatusPolicy.resolve(state, directoryView, viewOptions) }
     val resultsAvailable = listingStatus.showEntries && !scanning && !projecting && !queryPending
+    val retainOrdinaryRows = !viewOptions.requiresCompleteListing && !queryPending && state.loadingPage?.let {
+        FilesystemPaginationPolicy.pauseContinuation(state, it, state.listingRevision) != null
+    } == true
     val canBatch = pendingRepair == null && resultsAvailable && backupDraft != null && providerIdle && NativeBackupBatchPolicy.available(state) &&
         NativeBackupBatchPolicy.remaining(backupDraft) > 0
     val batchActive = batchMode && backupDraft != null && target == com.mikeyphw.bkx.android.core.files.FilesystemSelectionTarget.BackupSource
@@ -479,6 +487,14 @@ fun FilesystemBrowserDialog(
     val scrollOptions = viewOptions.copy(thumbnails = false, metadata = true)
     val browseKey = StorageSavedUiPolicy.browseKey(state, scrollOptions)
     val browseScroll = key(state.requestId, state.currentPath, state.showHidden, scrollOptions) { rememberLazyGridState() }
+    // Ordinary browsing loads another page only when its footer is visible. The
+    // existing manual action remains available for keyboard/accessibility users.
+    val incrementalPage = state.nextPageRequest().takeIf { resultsAvailable && !viewOptions.requiresCompleteListing &&
+        !locationsRequested && providerIdle && pendingRepair == null && !state.basketVerificationPending }
+    LaunchedEffect(incrementalPage, browseScroll) {
+        if (incrementalPage != null) snapshotFlow { browseScroll.layoutInfo.visibleItemsInfo.any { it.key == "directory-more" } }
+            .collect { visible -> if (visible) onEvent(BkxHomeEvent.LoadFilesystemPage(incrementalPage)) }
+    }
     val previewEnabled = thumbnails && resultsAvailable && providerIdle && pendingRepair == null &&
         !state.catalogRefreshing && !state.basketVerificationPending
     val thumbnailLoader = remember(state.requestId, state.currentPath, state.listingRevision, state.showHidden, previewEnabled) {
@@ -783,7 +799,7 @@ fun FilesystemBrowserDialog(
                             androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())
                             Text(copy.get(R.string.bkx_picker_fmt_loaded_count, copy.number(state.entries.size)),
                                 style = MaterialTheme.typography.bodySmall)
-                            TextButton(onClick = { scanPaused = true }, modifier = Modifier.testTag("storage-pause-scan")) { Text(copy.get(R.string.bkx_picker_pause_after_current_page_ac6f9b3)) }
+                            TextButton(onClick = { scanPaused = true; state.loadingPage?.let { onEvent(BkxHomeEvent.PauseFilesystemPage(it)) } }, modifier = Modifier.testTag("storage-pause-scan")) { Text(copy.get(R.string.bkx_picker_pause_after_current_page_ac6f9b3)) }
                         }
                         if (projecting) {
                             Text(copy.get(R.string.bkx_picker_preparing_search_and_ordering_6982c84), style = MaterialTheme.typography.titleSmall,
@@ -832,7 +848,7 @@ fun FilesystemBrowserDialog(
                         if (resultsAvailable && target.destination) state.selectionIssue?.let { Text(copy.fixed(it), color = MaterialTheme.colorScheme.error) }
                     }
                 }
-                if (resultsAvailable) itemsIndexed(directoryView.entries, key = { index, entry ->
+                if (resultsAvailable || retainOrdinaryRows) itemsIndexed(if (retainOrdinaryRows) state.entries else directoryView.entries, key = { index, entry ->
                     if (state.uniqueEntry(entry.path) != null) "entry:${entry.path}" else "ambiguous:$index:${entry.path}"
                 }) { _, entry ->
                     StorageDirectoryEntryRow(entry, state, onNavigate = ::navigate,

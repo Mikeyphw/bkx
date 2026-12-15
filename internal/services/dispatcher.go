@@ -1273,11 +1273,11 @@ func (d *Dispatcher) filesystemList(ctx OperationContext, p map[string]any) (Res
 	identity := optionalString(p[privilegedMountBinding])
 	if privilegedMediaPath(requested) || privilegedMediaPath(location) || identity != "" {
 		route = "privileged"
-		if snapshot != "" {
-			return Result{}, berror.Validation("Privileged browsing does not support cached snapshots", nil)
-		}
 		if requested != location || !privilegedMediaPath(location) || len(identity) != 64 {
 			return Result{}, berror.Validation("Privileged browsing requires a current mount identity and canonical path", nil)
+		}
+		if snapshot != "" {
+			return d.privilegedSnapshotList(ctx, location, identity, hidden, limit, offset, snapshot, pageRequest)
 		}
 		mount, rows, e := verifyPrivilegedPath(location, identity, false)
 		if e != nil {

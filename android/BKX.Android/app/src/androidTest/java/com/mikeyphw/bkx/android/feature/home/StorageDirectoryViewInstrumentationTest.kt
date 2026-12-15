@@ -83,7 +83,7 @@ class StorageDirectoryViewInstrumentationTest {
         composeRule.runOnIdle { check(pages.isEmpty()) }
     }
 
-    @Test fun fullDirectorySearchPausesAndResumesBetweenPages() {
+    @Test fun fullDirectorySearchCancelsAndRetriesPausedPage() {
         val root = "/storage/emulated/0"
         fun row(name: String) = FilesystemBrowserEntry("$root/$name", name, FilesystemEntryKind.File)
         val first = (0 until 500).map { row("part-$it") }
@@ -91,14 +91,16 @@ class StorageDirectoryViewInstrumentationTest {
         val match = row("needle.zip")
         val model = mutableStateOf(FilesystemBrowserUiState(open = true, target = FilesystemSelectionTarget.BackupSource,
             currentPath = root, listedPath = root, requestId = "full-search", entries = first,
-            nextOffset = 500, listingTotal = 1001, listingRevision = 1))
+            nextOffset = 500, listingTotal = 1001, listingRevision = 1, listingSnapshotId = "test-snapshot"))
         val pages = mutableListOf<FilesystemPageRequest>()
         composeRule.setContent { MaterialTheme {
             FilesystemBrowserDialog(model.value, { event ->
                 if (event is BkxHomeEvent.LoadFilesystemPage) {
                     check(event.page == model.value.nextPageRequest())
                     pages.add(event.page)
-                    model.value = model.value.copy(loading = true, listedPath = null, nextOffset = null)
+                    model.value = model.value.copy(loading = true, listedPath = null, nextOffset = null, loadingPage = event.page)
+                } else if (event is BkxHomeEvent.PauseFilesystemPage) {
+                    FilesystemPaginationPolicy.pauseContinuation(model.value, event.page, model.value.listingRevision + 1)?.let { model.value = it }
                 }
             })
         } }
@@ -112,20 +114,24 @@ class StorageDirectoryViewInstrumentationTest {
         composeRule.onNodeWithTag("storage-picker-confirm-folder").assertIsNotEnabled()
         composeRule.onNodeWithTag("storage-pause-scan").performClick()
         composeRule.runOnIdle {
-            model.value = model.value.copy(entries = first + second, loading = false, listedPath = root,
-                nextOffset = 1000, listingRevision = 2)
+            check(model.value.nextOffset == 500 && model.value.entries == first && !model.value.loading)
         }
         composeRule.waitUntil(timeoutMillis = 5000) { composeRule.onAllNodes(hasTestTag("storage-resume-scan")).fetchSemanticsNodes().isNotEmpty() }
         composeRule.runOnIdle { check(pages.map { it.offset } == listOf(500)) }
         composeRule.onNodeWithTag("storage-resume-scan").performClick()
         composeRule.runOnIdle {
-            check(pages.map { it.offset } == listOf(500, 1000))
+            check(pages.map { it.offset } == listOf(500, 500))
+            model.value = model.value.copy(entries = first + second, loading = false, listedPath = root,
+                nextOffset = 1000, listingRevision = 3, loadingPage = null)
+        }
+        composeRule.runOnIdle {
+            check(pages.map { it.offset } == listOf(500, 500, 1000))
             model.value = model.value.copy(entries = first + second + match, loading = false,
-                listedPath = root, nextOffset = null, listingRevision = 3)
+                listedPath = root, nextOffset = null, listingRevision = 4, loadingPage = null)
         }
         composeRule.waitUntil(timeoutMillis = 5000) { composeRule.onAllNodes(hasTestTag("storage-view-summary")).fetchSemanticsNodes().isNotEmpty() }
         composeRule.onNodeWithTag("storage-picker-directory-list").performScrollToIndex(2)
         composeRule.onNodeWithTag("storage-entry:${match.path}").assertIsDisplayed()
-        composeRule.runOnIdle { check(pages.size == 2) }
+        composeRule.runOnIdle { check(pages.size == 3) }
     }
 }

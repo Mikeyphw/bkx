@@ -142,3 +142,27 @@ func TestStructuredDirectoryPageThroughUnknownAlias(t *testing.T) {
 		t.Fatal(empty, e)
 	}
 }
+
+func TestDirectorySnapshotCancellationCanRetryConfirmedContinuation(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"a", "b", "c"} {
+		if e := os.WriteFile(filepath.Join(root, name), nil, 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	d := New(nil)
+	ctx := OperationContext{Owner: "android"}
+	p := map[string]any{"path": root, "limit": 2, "offset": 0, directorySnapshotField: "00000000-0000-4000-8000-000000000006", "directory_page_metadata": true}
+	if r, e := d.filesystemList(ctx, p); e != nil || r.DirectoryPage == nil || !r.DirectoryPage.HasMore {
+		t.Fatal(r, e)
+	}
+	p["offset"] = 2
+	cancelled := ctx
+	cancelled.Cancelled = func() bool { return true }
+	if _, e := d.filesystemList(cancelled, p); e == nil {
+		t.Fatal("cancelled continuation accepted")
+	}
+	if r, e := d.filesystemList(ctx, p); e != nil || len(r.Artifacts) != 1 || filepath.Base(r.Artifacts[0].Path) != "c" {
+		t.Fatal(r, e)
+	}
+}

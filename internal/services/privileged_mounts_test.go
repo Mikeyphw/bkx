@@ -128,3 +128,20 @@ func TestPrivilegedMountDescriptorBoundary(t *testing.T) {
 		t.Fatal("file admitted as directory")
 	}
 }
+
+func TestPrivilegedSnapshotTopologyBinding(t *testing.T) {
+	m := mountRecord{id: "1", path: "/mnt/media_rw/card", device: "8:1"}
+	nested := mountRecord{id: "2", parent: "1", path: m.path + "/nested", device: "8:1"}
+	unrelated := mountRecord{id: "3", path: "/other"}
+	original := privilegedTopology("identity", m, []mountRecord{m, nested, unrelated})
+	if original != privilegedTopology("identity", m, []mountRecord{nested, m}) {
+		t.Fatal("ordering or unrelated mounts change binding")
+	}
+	if original == privilegedTopology("identity", m, []mountRecord{m}) {
+		t.Fatal("removed nested mount ignored")
+	}
+	nested.id = "4"
+	if original == privilegedTopology("identity", m, []mountRecord{m, nested}) {
+		t.Fatal("replaced nested mount ignored")
+	}
+}

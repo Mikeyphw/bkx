@@ -260,14 +260,62 @@ object FilesystemPaginationPolicy {
         return Page(total, end.takeIf { it < total })
     }
 
+    // Each published page remains immutable. Append a chunk instead of copying every
+    // prior row and rebuilding a full identity map on every continuation.
     fun merge(previous: List<FilesystemBrowserEntry>, page: List<FilesystemBrowserEntry>, checkActive: () -> Unit = {}): List<FilesystemBrowserEntry>? {
-        val unique = LinkedHashMap<String, FilesystemBrowserEntry>()
-        for (group in listOf(previous, page)) for (entry in group) {
-            checkActive()
-            if (unique.putIfAbsent(StoragePathIdentity.key(entry.path), entry) != null) return null
-        }
-        return unique.values.toList()
+        val base = if (previous is PagedFilesystemEntries) previous else PagedFilesystemEntries.empty().append(previous, checkActive) ?: return null
+        return base.append(page, checkActive)
     }
+
+    /** Only the in-flight continuation may restore its last confirmed rows. */
+    fun pauseContinuation(state: FilesystemBrowserUiState, request: FilesystemPageRequest, revision: Long): FilesystemBrowserUiState? {
+        if (state.loadingPage != request || !state.loading || state.error != null || !state.open ||
+            state.requestId != request.requestId || state.currentPath != request.path || state.showHidden != request.showHidden ||
+            state.listingRevision != request.revision || state.listingSnapshotId == null) return null
+        val restored = state.copy(loading = false, listedPath = state.currentPath, nextOffset = request.offset,
+            listingRevision = revision, loadingPage = null, basketVerificationPending = false, basketValidationError = null)
+        return restored.takeIf { it.nextPageRequest() != null }
+    }
+
+}
+
+/** Immutable chunk index. Exact paths remain authoritative for actions; equivalent
+ * keys only detect duplicate or ambiguous identities. Prior states never mutate. */
+internal class PagedFilesystemEntries private constructor(
+    private val chunks: List<Chunk>, override val size: Int,
+) : AbstractList<FilesystemBrowserEntry>() {
+    private data class Chunk(val start: Int, val rows: List<FilesystemBrowserEntry>, val keys: Map<String, FilesystemBrowserEntry>)
+    companion object { fun empty() = PagedFilesystemEntries(emptyList(), 0) }
+    fun byKey(key: String): FilesystemBrowserEntry? {
+        for (chunk in chunks.asReversed()) chunk.keys[key]?.let { return it }
+        return null
+    }
+    fun append(rows: List<FilesystemBrowserEntry>, checkActive: () -> Unit): PagedFilesystemEntries? {
+        if (rows.isEmpty()) return this
+        val keys = LinkedHashMap<String, FilesystemBrowserEntry>(rows.size)
+        for (row in rows) {
+            checkActive()
+            val key = StoragePathIdentity.key(row.path)
+            if (byKey(key) != null || keys.putIfAbsent(key, row) != null) return null
+        }
+        return PagedFilesystemEntries(chunks + Chunk(size, rows.toList(), keys), size + rows.size)
+    }
+    override fun get(index: Int): FilesystemBrowserEntry {
+        if (index !in 0 until size) throw IndexOutOfBoundsException("Entry index $index / $size")
+        var low = 0
+        var high = chunks.lastIndex
+        while (low <= high) {
+            val mid = (low + high) ushr 1
+            val chunk = chunks[mid]
+            when {
+                index < chunk.start -> high = mid - 1
+                index >= chunk.start + chunk.rows.size -> low = mid + 1
+                else -> return chunk.rows[index - chunk.start]
+            }
+        }
+        error("Invalid directory page index")
+    }
+    override fun iterator(): Iterator<FilesystemBrowserEntry> = chunks.asSequence().flatMap { it.rows.asSequence() }.iterator()
 }
 
 data class FilesystemBrowserUiState(
@@ -293,6 +341,7 @@ data class FilesystemBrowserUiState(
     val listingTotal: Int? = null,
     val listingSnapshotId: String? = null,
     val listingResolvedPath: String? = null,
+    val loadingPage: FilesystemPageRequest? = null,
     val basketVerificationPending: Boolean = false,
     val basketValidationError: String? = null,
     val navigationHistory: StorageNavigationHistory = StorageNavigationHistory(),
@@ -339,7 +388,8 @@ data class FilesystemBrowserUiState(
     }
     // Keep selection bound to the exact published row; equivalent aliases only detect ambiguity.
     fun uniqueEntry(path: String): FilesystemBrowserEntry? =
-        uniqueEntriesByPath[StoragePathIdentity.key(path)]?.takeIf { it.path == path }
+        ((entries as? PagedFilesystemEntries)?.byKey(StoragePathIdentity.key(path))
+            ?: if (entries is PagedFilesystemEntries) null else uniqueEntriesByPath[StoragePathIdentity.key(path)])?.takeIf { it.path == path }
 
     fun canSelect(path: String, isDirectory: Boolean): Boolean {
         val selectedTarget = target ?: return false

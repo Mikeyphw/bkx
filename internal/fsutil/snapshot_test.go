@@ -20,3 +20,32 @@ func TestSnapshotCapacityCountsHiddenRowsAndNeverReturnsPartial(t *testing.T) {
 		t.Fatal(r, e)
 	}
 }
+
+func TestSnapshotOpenDoesNotReadReplacementDirectory(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "original")
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, "old"), []byte("123"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err = os.Rename(path, filepath.Join(root, "moved")); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(path, "old"), []byte("replacement"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r, err := SnapshotOpenWithCheck(f, path, false, 100, nil)
+	if err != nil || len(r.Entries) != 1 || r.Entries[0].SizeBytes != 3 || r.Entries[0].Path != filepath.Join(path, "old") {
+		t.Fatalf("%+v %v", r, err)
+	}
+}

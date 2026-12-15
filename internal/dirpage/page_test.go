@@ -53,7 +53,10 @@ func TestLegacyAndRouteBindings(t *testing.T) {
 		t.Fatal(p, e)
 	}
 	r.SnapshotID = "snap"
-	if p, e := r.Build("/a", "privileged", 500, 0, 0, false); e == nil || p != nil {
+	if p, e := r.Build("/a", "privileged", 500, 0, 0, false); e != nil || p.SnapshotID != "snap" || p.MountIdentity != "mount" {
+		t.Fatal(p, e)
+	}
+	if p, e := r.Build("/different", "privileged", 500, 0, 0, false); e == nil || p != nil {
 		t.Fatal(p, e)
 	}
 	r.MountIdentity = ""

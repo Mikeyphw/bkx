@@ -15,6 +15,7 @@ import (
 
 	"bkx/internal/berror"
 	"bkx/internal/fsutil"
+	"bkx/internal/listcancel"
 	"bkx/internal/validation"
 )
 
@@ -298,16 +299,38 @@ func listPrivilegedMedia(ctx OperationContext, path string, m mountRecord, rows 
 		return fsutil.ListResult{}, err
 	}
 	defer f.Close()
+	entries, err := readPrivilegedDirectory(ctx, f, path, m, rows, hidden, 0)
+	if err != nil {
+		return fsutil.ListResult{}, err
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	total := len(entries)
+	start := min(offset, total)
+	end := min(start+limit, total)
+	return fsutil.ListResult{Path: path, TotalCount: total, Offset: offset, Limit: limit, More: end < total, Entries: entries[start:end]}, nil
+}
+
+// The caller owns the verified descriptor for the entire capture. maxRaw
+// counts hidden, inaccessible and excluded mount entries too.
+func readPrivilegedDirectory(ctx OperationContext, f *os.File, path string, m mountRecord, rows []mountRecord, hidden bool, maxRaw int) ([]fsutil.Entry, error) {
+	var err error
+	raw := 0
 	entries := []fsutil.Entry{}
 	for {
 		if err = checkCancelled(ctx, "listing privileged mount"); err != nil {
-			return fsutil.ListResult{}, err
+			return nil, err
 		}
 		names, readErr := f.Readdirnames(256)
+		if maxRaw > 0 && len(names) > maxRaw-raw {
+			return nil, berror.Validation("Directory exceeds snapshot capacity; choose a smaller folder", nil)
+		}
+		raw += len(names)
 		for i, name := range names {
 			if i%32 == 0 {
 				if err = checkCancelled(ctx, "listing privileged mount"); err != nil {
-					return fsutil.ListResult{}, err
+					return nil, err
 				}
 			}
 			if !hidden && strings.HasPrefix(name, ".") {
@@ -334,11 +357,10 @@ func listPrivilegedMedia(ctx OperationContext, path string, m mountRecord, rows 
 			break
 		}
 		if readErr != nil {
-			return fsutil.ListResult{}, readErr
+			return nil, readErr
 		}
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		a, b := entries[i], entries[j]
+	if err := listcancel.StableSort(entries, func(a, b fsutil.Entry) bool {
 		if (a.Kind == "directory") != (b.Kind == "directory") {
 			return a.Kind == "directory"
 		}
@@ -347,23 +369,14 @@ func listPrivilegedMedia(ctx OperationContext, path string, m mountRecord, rows 
 			return x < y
 		}
 		return a.Name < b.Name
-	})
+	}, func() error { return checkCancelled(ctx, "sorting privileged directory") }); err != nil {
+		return nil, err
+	}
+
 	if err = checkCancelled(ctx, "publishing privileged listing"); err != nil {
-		return fsutil.ListResult{}, err
+		return nil, err
 	}
-	if limit > 1000 {
-		limit = 1000
-	}
-	total := len(entries)
-	start := offset
-	if start > total {
-		start = total
-	}
-	end := start + limit
-	if end > total {
-		end = total
-	}
-	return fsutil.ListResult{Path: path, TotalCount: total, Offset: offset, Limit: limit, More: end < total, Entries: entries[start:end]}, nil
+	return entries, nil
 }
 func verifyPrivilegedPath(path, identity string, write bool) (mountRecord, []mountRecord, error) {
 	namespace, rows, err := readPrivilegedMountTable()

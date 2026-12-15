@@ -3,7 +3,13 @@ package com.mikeyphw.bkx.android.feature.home
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.width
-import androidx.compose.material3.MaterialTheme
+import com.mikeyphw.bkx.android.app.ui.theme.BkxTheme
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.pressKey
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
@@ -33,7 +39,7 @@ class StorageDirectoryRowInstrumentationTest {
         val model = mutableStateOf(state())
         val opened = mutableListOf<String>()
         val chosen = mutableListOf<String>()
-        composeRule.setContent { MaterialTheme { Column(Modifier.width(280.dp)) {
+        composeRule.setContent { BkxTheme { Column(Modifier.width(280.dp)) {
             for (entry in model.value.entries) StorageDirectoryEntryRow(entry, model.value, { opened.add(it) }, { chosen.add(it) })
         } } }
         composeRule.onNodeWithTag("storage-entry:${folder.path}").assertIsDisplayed().assertIsEnabled().performClick()
@@ -54,7 +60,7 @@ class StorageDirectoryRowInstrumentationTest {
         val chosen = mutableListOf<String>()
         val toggled = mutableListOf<String>()
         val selected = mutableStateOf(emptySet<String>())
-        composeRule.setContent { MaterialTheme { Column(Modifier.width(220.dp)) {
+        composeRule.setContent { BkxTheme { Column(Modifier.width(220.dp)) {
             for (entry in listOf(folder, file)) StorageDirectoryEntryRow(entry, state(), { opened.add(it) }, { chosen.add(it) },
                 batchMode = true, batchEligible = true, checked = entry.path in selected.value,
                 onToggle = { toggled.add(entry.path); selected.value = selected.value + entry.path }, layout = StorageLayout.Grid)
@@ -70,10 +76,29 @@ class StorageDirectoryRowInstrumentationTest {
         }
     }
 
+    @OptIn(androidx.compose.ui.test.ExperimentalTestApi::class)
+    @Test fun hardwareKeyTraversalAndActivation() {
+        val opened = mutableListOf<String>()
+        val chosen = mutableListOf<String>()
+        composeRule.setContent { BkxTheme { Column(Modifier.width(280.dp)) {
+            for (entry in listOf(folder, link, file)) StorageDirectoryEntryRow(entry, state(), { opened.add(it) }, { chosen.add(it) })
+        } } }
+        val first = composeRule.onNodeWithTag("storage-entry:${folder.path}")
+        first.performSemanticsAction(SemanticsActions.RequestFocus)
+        first.assertIsFocused().performKeyInput { pressKey(Key.Enter) }
+        first.performKeyInput { pressKey(Key.Tab) }
+        val next = composeRule.onNodeWithTag("storage-entry:${file.path}")
+        next.assertIsFocused().performKeyInput { pressKey(Key.Enter) }
+        composeRule.runOnIdle {
+            assertEquals(listOf(folder.path), opened)
+            assertEquals(listOf(file.path), chosen)
+        }
+    }
+
     @Test fun largeGridStillRejectsUnavailableEntries() {
         val model = mutableStateOf(state())
         val events = mutableListOf<String>()
-        composeRule.setContent { MaterialTheme { Column(Modifier.width(220.dp)) {
+        composeRule.setContent { BkxTheme { Column(Modifier.width(220.dp)) {
             StorageDirectoryEntryRow(link, model.value, { events.add(it) }, { events.add(it) },
                 layout = StorageLayout.LargeGrid, showMetadata = false)
         } } }
@@ -83,7 +108,7 @@ class StorageDirectoryRowInstrumentationTest {
 
     @Test fun sharedPickerEmitsExistingExactEvents() {
         val events = mutableListOf<BkxHomeEvent>()
-        composeRule.setContent { MaterialTheme { FilesystemBrowserDialog(state(), { events.add(it) }) } }
+        composeRule.setContent { BkxTheme { FilesystemBrowserDialog(state(), { events.add(it) }) } }
         composeRule.onNodeWithTag("storage-picker-directory-list").performScrollToIndex(2)
         composeRule.onNodeWithTag("storage-entry:${folder.path}").performClick()
         composeRule.onNodeWithTag("storage-entry:${file.path}").performClick()

@@ -3,7 +3,7 @@ package com.mikeyphw.bkx.android.feature.home
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
-import androidx.compose.material3.MaterialTheme
+import com.mikeyphw.bkx.android.app.ui.theme.BkxTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.platform.LocalDensity
@@ -46,7 +46,7 @@ class StoragePickerLayoutInstrumentationTest {
         var confirmations = 0
         var cancellations = 0
         composeRule.setContent {
-            MaterialTheme {
+            BkxTheme {
                 Box(Modifier.size(320.dp, 480.dp)) {
                     var locations by remember { mutableStateOf(false) }
                     StoragePickerLayout(
@@ -89,7 +89,7 @@ class StoragePickerLayoutInstrumentationTest {
         var confirmations = 0
         var cancellations = 0
         composeRule.setContent {
-            MaterialTheme {
+            BkxTheme {
                 val density = LocalDensity.current.density
                 CompositionLocalProvider(LocalDensity provides Density(density, fontScale = 1.5f)) {
                     Box(Modifier.size(320.dp, 480.dp)) {
@@ -113,7 +113,7 @@ class StoragePickerLayoutInstrumentationTest {
 
     @Test fun shortViewportHidesPathButKeepsFolderAction() {
         composeRule.setContent {
-            MaterialTheme {
+            BkxTheme {
                 Box(Modifier.size(320.dp, 210.dp)) {
                     StoragePickerLayout(
                         title = "Choose source", locationsRequested = false,
@@ -141,7 +141,7 @@ class StoragePickerLayoutInstrumentationTest {
         val model = mutableStateOf(initial)
         val events = mutableListOf<BkxHomeEvent>()
         composeRule.setContent {
-            MaterialTheme { FilesystemBrowserDialog(model.value, { events.add(it) }) }
+            BkxTheme { FilesystemBrowserDialog(model.value, { events.add(it) }) }
         }
         composeRule.onNodeWithTag("storage-picker-screen").assertIsDisplayed()
         composeRule.onNodeWithTag("storage-picker-directory-list").assertIsDisplayed()
@@ -169,7 +169,7 @@ class StoragePickerLayoutInstrumentationTest {
             entries = (1..60).map { FilesystemBrowserEntry("$folder/Folder$it", "Folder$it", FilesystemEntryKind.Directory) },
         ))
         val events = mutableListOf<BkxHomeEvent>()
-        composeRule.setContent { MaterialTheme { FilesystemBrowserDialog(model.value, { events.add(it) }) } }
+        composeRule.setContent { BkxTheme { FilesystemBrowserDialog(model.value, { events.add(it) }) } }
         composeRule.onNodeWithTag("storage-picker-directory-list").performScrollToIndex(45)
         composeRule.onNodeWithTag("storage-picker-navigation").assertIsDisplayed()
         composeRule.onNodeWithTag("storage-picker-up").assertIsDisplayed().assertIsEnabled().performClick()
@@ -198,7 +198,7 @@ class StoragePickerLayoutInstrumentationTest {
         var navigationPath: String? = null
         val root = "/storage/emulated/0"
         composeRule.setContent {
-            MaterialTheme {
+            BkxTheme {
                 Box(Modifier.size(320.dp, 160.dp)) {
                     StoragePickerNavigationBar(
                         navigation = StoragePickerNavigation(listOf(StorageBreadcrumb("Internal storage", root), StorageBreadcrumb("Docs", "$root/Docs"))),
@@ -227,7 +227,7 @@ class StoragePickerLayoutInstrumentationTest {
         var history = 0
         var navigated = ""
         composeRule.setContent {
-            MaterialTheme {
+            BkxTheme {
                 Box(Modifier.size(320.dp, 160.dp)) {
                     StoragePickerNavigationBar(
                         navigation = StoragePickerNavigation(listOf(StorageBreadcrumb("Internal storage", root),
@@ -261,7 +261,7 @@ class StoragePickerLayoutInstrumentationTest {
         val browser = FilesystemBrowserUiState(open = true, target = FilesystemSelectionTarget.BackupSource,
             requestId = "history-picker", currentPath = b.identity, listedPath = b.identity, navigationHistory = history)
         val events = mutableListOf<BkxHomeEvent>()
-        composeRule.setContent { MaterialTheme { FilesystemBrowserDialog(browser, { events.add(it) }) } }
+        composeRule.setContent { BkxTheme { FilesystemBrowserDialog(browser, { events.add(it) }) } }
         composeRule.onNodeWithTag("storage-picker-more").performClick()
         composeRule.onNodeWithTag("storage-history-menu-open").performClick()
         composeRule.onNodeWithTag("storage-history-entry-0").performClick()

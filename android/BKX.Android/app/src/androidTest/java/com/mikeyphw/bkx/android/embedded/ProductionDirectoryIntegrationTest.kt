@@ -1,6 +1,8 @@
 package com.mikeyphw.bkx.android.embedded
 
 import android.content.Context
+import android.content.res.Configuration
+import android.os.Build
 import android.os.Parcel
 import androidx.lifecycle.viewModelScope
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -57,6 +59,24 @@ import org.junit.runner.RunWith
 class ProductionDirectoryIntegrationTest {
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
     private val context: Context get() = instrumentation.targetContext
+
+    /** Assert actual Android resources rather than trusting shell settings alone. */
+    @Test fun instrumentationProfileMatchesDevice() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue("Matrix-only test", args.getString("bkxIqProfile") != null)
+        val profile = requireNotNull(args.getString("bkxIqProfile"))
+        val api = requireNotNull(args.getString("bkxIqApi")).toInt()
+        check(profile in setOf("standard", "compact", "landscape", "dark"))
+        assertEquals(api, Build.VERSION.SDK_INT)
+        val cfg = context.resources.configuration
+        assertEquals(320, cfg.densityDpi)
+        assertEquals(if (profile == "compact") 1.6f else 1.0f, cfg.fontScale, 0.01f)
+        assertEquals(if (profile == "landscape") Configuration.ORIENTATION_LANDSCAPE else Configuration.ORIENTATION_PORTRAIT, cfg.orientation)
+        assertEquals(if (profile == "dark") Configuration.UI_MODE_NIGHT_YES else Configuration.UI_MODE_NIGHT_NO,
+            cfg.uiMode and Configuration.UI_MODE_NIGHT_MASK)
+        val expectedWidth = when (profile) { "compact" -> 320; "landscape" -> 840; else -> 390 }
+        assertTrue("Unexpected app viewport: ${cfg.screenWidthDp}dp", cfg.screenWidthDp in (expectedWidth - 80)..expectedWidth)
+    }
 
     @Test fun appOwnedProjectionAndReplay() = runBlocking {
         exerciseProjection(RootAccessMode.Disabled)
@@ -228,6 +248,7 @@ class ProductionDirectoryIntegrationTest {
      * client serializes execution, so the listing must leave its queue without
      * interrupting that backup. The local client admits simultaneous dispatch. */
     private suspend fun exerciseBackupIsolation(privileged: Boolean) {
+        val metrics = InstrumentationBaselineMetrics(context)
         val fixture = fixtureDirectory()
         val gateway = GoNativeGateway(context)
         val client = RootBkxServiceClient(context)
@@ -288,12 +309,14 @@ class ProductionDirectoryIntegrationTest {
                             delay(10)
                         }
                     }
+                    val overlapStart = metrics.now()
                     val listing = listingRequest(if (privileged) small else rows)
                     val superseded = AtomicBoolean(false)
                     val entered = CompletableDeferred<Unit>()
                     val waiting = async(Dispatchers.IO) { execute(listing) { entered.complete(Unit); superseded.get() } }
                     withTimeout(10_000) { entered.await() }
                     assertFalse("Backup must remain active at listing admission", backup.isCompleted)
+                    var cancelStart = metrics.now()
                     if (privileged) {
                         assertFalse("Listing must be queued behind active backup", waiting.isCompleted)
                         superseded.set(true)
@@ -306,14 +329,16 @@ class ProductionDirectoryIntegrationTest {
                                 delay(5)
                             }
                         }
+                        cancelStart = metrics.now()
                         val ack = BridgeJson.parseFinalResult(gateway.cancelJson(listing.requestId), listing.requestId)
                         assertEquals(BridgeResultStatus.Success, ack.status)
                     }
                     val stopped = withTimeout(30_000) { waiting.await() }
+                    metrics.elapsed("cancellation_ns", cancelStart)
                     assertEquals(stopped.summary, BridgeResultStatus.Cancelled, stopped.status)
                     assertTrue(stopped.artifacts.isEmpty())
                     if (privileged) assertFalse("Queued supersession must return before backup terminates", backup.isCompleted)
-                    withTimeout(120_000) { backup.await() }
+                    withTimeout(120_000) { backup.await() }.also { metrics.elapsed("backup_overlap_ns", overlapStart) }
                 } finally {
                     // On an assertion failure wait for the owned backup, not an
                     // unrelated operation. If terminal completion cannot be proven,
@@ -339,6 +364,7 @@ class ProductionDirectoryIntegrationTest {
             val fresh = execute(listingRequest(small))
             assertEquals(fresh.summary, BridgeResultStatus.Success, fresh.status)
             assertEquals(listOf(small.resolve("kept.zip").path), fresh.artifacts.map { it.path })
+            metrics.finish()
         } finally {
             withContext(NonCancellable + Dispatchers.Main.immediate) { client.release() }
             withContext(NonCancellable + Dispatchers.IO) {
@@ -358,6 +384,7 @@ class ProductionDirectoryIntegrationTest {
     }
 
     private suspend fun exerciseProjection(mode: RootAccessMode) {
+        val metrics = InstrumentationBaselineMetrics(context)
         val fixture = fixtureDirectory()
         val requests = context.cacheDir.resolve("stgui13m-requests-${UUID.randomUUID()}")
         val gateway = GoNativeGateway(context)
@@ -397,14 +424,18 @@ class ProductionDirectoryIntegrationTest {
                 assertTrue(state.error.orEmpty(), state.error == null)
                 return state
             }
+            val initialStart = metrics.now()
             event(BkxHomeEvent.OpenFilesystemBrowser(FilesystemSelectionTarget.BackupSource, root.path))
             val initial = listing(root.path) { true }
+            metrics.elapsed("first_page_ns", initialStart)
             assertEquals(2, initial.listingVersion)
             assertEquals(1203, initial.listingTotal)
             val criteria = DirectoryProjectionCriteria("zip", "Files", "Name", true, false, setOf("zip"), null, null, null, null)
             val wire = requireNotNull(criteria.wire())
+            val projectionStart = metrics.now()
             event(BkxHomeEvent.SetFilesystemProjection(initial.requestId, root.path, initial.showHidden, wire, criteria))
             val first = listing(root.path) { it.listingProjection == wire && !it.projectionLoading }
+            metrics.elapsed("projection_ns", projectionStart)
             assertEquals(2, first.listingVersion)
             assertEquals(expected.size, first.listingTotal)
             assertTrue(first.entries.isNotEmpty())
@@ -412,15 +443,20 @@ class ProductionDirectoryIntegrationTest {
             assertTrue("Long paths must trigger byte-bounded adaptation", first.entries.size < 500)
             val next = requireNotNull(first.nextPageRequest())
             assertEquals(first.entries.size, next.offset)
+            val pageStart = metrics.now()
             event(BkxHomeEvent.LoadFilesystemPage(next))
             val second = listing(root.path) { it.windowStart == next.offset }
+            metrics.elapsed("page_ns", pageStart)
             assertEquals(expected.drop(next.offset).take(second.entries.size), second.entries.map { it.name })
             assertEquals(first.listingSnapshotId, second.listingSnapshotId)
             val replay = requireNotNull(second.previousWindowRequest())
+            val replayStart = metrics.now()
             event(BkxHomeEvent.LoadFilesystemPage(replay))
             val again = listing(root.path) { it.windowStart == 0 }
+            metrics.elapsed("replay_ns", replayStart)
             assertEquals(first.entries, again.entries)
             assertEquals(first.listingSnapshotId, again.listingSnapshotId)
+            val traversalStart = metrics.now()
             var currentPage = again
             val observed = currentPage.entries.map { it.name }.toMutableList()
             while (currentPage.nextPageRequest() != null) {
@@ -433,6 +469,7 @@ class ProductionDirectoryIntegrationTest {
                 assertTrue(observed.size <= expected.size)
             }
             assertEquals(expected, observed)
+            metrics.elapsed("projection_traversal_ns", traversalStart)
             // Real request/result files must be strict, matching protocol documents,
             // not a mock result injected into the ViewModel state.
             val published = requests.listFiles().orEmpty().mapNotNull { dir ->
@@ -466,6 +503,8 @@ class ProductionDirectoryIntegrationTest {
             assertEquals(current.entries, unchanged.entries)
             assertNotNull(unchanged.listingSnapshotId)
             assertFalse(unchanged.canSelect(root.resolve(expected.first()).path, false))
+            if (metrics.enabled) metrics.value("request_files_bytes", requests.walkTopDown().filter { it.isFile }.sumOf { it.length() })
+            metrics.finish()
         } finally {
             withContext(NonCancellable + Dispatchers.Main.immediate) {
                 vm?.onEvent(BkxHomeEvent.CloseFilesystemBrowser)

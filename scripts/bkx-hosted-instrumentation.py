@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""IQ05–14: isolated hosted emulator adapter, not a physical device runner.
+"""IQ05–18: isolated hosted emulator adapter, not a physical device runner.
 
 Build verification is shared with IQ01–04. This adapter admits only same-run
-APK pairs and a source-defined exact campaign roster on a fresh API36 x86_64 AVD. The
+APK pairs and a source-defined exact campaign or matrix roster on a fresh API29/36 x86_64 AVD. The
 independent verify/aggregate commands never call ADB or trust a PASS label.
 """
 from __future__ import annotations
@@ -16,6 +16,10 @@ import runpy
 import shutil
 import subprocess
 import sys
+import time
+import tempfile
+from decimal import Decimal
+from statistics import median
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -61,6 +65,102 @@ PRIVILEGED_ROSTER = methods(DIRECTORY_CLASS, 'privilegedBinderProjectionAndRepla
 def campaign_roster(campaign):
     require(campaign in CAMPAIGNS, 'Unknown hosted campaign')
     return CAMPAIGNS[campaign]
+
+# IQ15–18: same-run-only matrix. The standard shards partition the complete
+# STGUI13M roster; adaptive profiles deliberately repeat a smaller UI roster.
+CONFIG_TEST = methods(DIRECTORY_CLASS, 'instrumentationProfileMatchesDevice')[0]
+ADAPTIVE_ROSTER = methods(UI_PREFIX + 'ProductionDirectoryComposeInstrumentationTest', 'nativeSearchAndNavigationRoundTrip') + methods(
+    UI_PREFIX + 'StoragePickerLayoutInstrumentationTest', 'compactPanesAndConfirmationDoNotCompeteForSpace',
+    'narrowLargeTextKeepsConfirmationAndCancelReachable', 'shortViewportHidesPathButKeepsFolderAction') + methods(
+    UI_PREFIX + 'StorageDirectoryRowInstrumentationTest', 'oneActionPerRowAndDisabledKinds', 'gridFolderCheckboxIsIndependentOfNavigationAndFileToggle', 'hardwareKeyTraversalAndActivation')
+RESTART_ROSTER = methods('com.mikeyphw.bkx.android.app.store.PickerProcessRestartInstrumentationTest',
+    'prepareDurablePickerRecovery', 'verifyRecoveryAfterProcessRestart')
+LIFECYCLE_ROSTER = methods('com.mikeyphw.bkx.android.app.MainActivityLifecycleInstrumentationTest',
+    'mainActivityRecreatesForRotationStyleLifecycle') + methods('com.mikeyphw.bkx.android.app.store.PickerPreferenceStoreInstrumentationTest',
+    'preferencesAndOwnerBoundRecoverySurviveStoreRecreation') + RESTART_ROSTER
+MATRIX_TESTS = set(STGUI13M_ROSTER + ADAPTIVE_ROSTER + LIFECYCLE_ROSTER + (CONFIG_TEST,))
+PROFILES = {
+    'standard': {'width': 780, 'height': 1680, 'density': 320, 'font': '1.0', 'rotation': 0, 'night': 'no'},
+    'compact': {'width': 640, 'height': 1440, 'density': 320, 'font': '1.6', 'rotation': 0, 'night': 'no'},
+    'landscape': {'width': 780, 'height': 1680, 'density': 320, 'font': '1.0', 'rotation': 1, 'night': 'no'},
+    'dark': {'width': 780, 'height': 1680, 'density': 320, 'font': '1.0', 'rotation': 0, 'night': 'yes'},
+}
+METRICS = {
+    DIRECTORY_CLASS+'#appOwnedProjectionAndReplay': ('first_page_ns','projection_ns','page_ns','replay_ns','projection_traversal_ns','app_pss_kib','request_files_bytes'),
+    DIRECTORY_CLASS+'#appOwnedCancellationAndBackupIsolation': ('cancellation_ns','backup_overlap_ns','app_pss_kib'),
+    UI_PREFIX+'ProductionDirectoryComposeInstrumentationTest#nativeSearchAndNavigationRoundTrip': ('first_page_ns','search_ns','scroll_to_result_ns','navigation_ns','app_pss_kib'),
+}
+# Deliberately narrow: only this human guide may choose the smaller matrix.
+# All code, config, build, test, unknown, rename, delete, or absent history -> full.
+DOC_ONLY = {'docs/guide/ANDROID_HOSTED_INSTRUMENTATION.md'}
+
+
+def impact(mode, base, bind):
+    require(mode in ('auto','fast','extended'), 'Unknown matrix mode')
+    require(not base or re.fullmatch(r'[0-9a-f]{40}',base), 'Invalid base commit')
+    paths, reason, selected = [], 'explicit-extended', 'extended'
+    if mode != 'extended':
+        reason = 'unverified-history'
+        if base and command('git','-C',ROOT,'merge-base','--is-ancestor',base,bind['source_sha'],check=False).returncode == 0 and command('git','-C',ROOT,'rev-parse','--is-shallow-repository').stdout.strip() == 'false':
+            diff = command('git','-C',ROOT,'diff','--name-status','-z','--no-renames','--no-ext-diff','--no-textconv',base,bind['source_sha'],'--').stdout.split('\0')
+            require(diff[-1] == '' and len(diff[:-1]) % 2 == 0, 'Malformed impact diff')
+            paths = [{'status':diff[i],'path':diff[i+1]} for i in range(0,len(diff)-1,2)]
+            if paths and all(x['status']=='M' and x['path'] in DOC_ONLY and all(
+                command('git','-C',ROOT,'ls-tree',ref,'--',x['path']).stdout.startswith('100644 blob ')
+                for ref in (base,bind['source_sha'])) for x in paths):
+                selected,reason = 'fast','allowlisted-documentation-only'
+            else: reason = 'code-or-unknown-impact'
+        # Even explicit fast cannot override unresolved or broad changes.
+    return {'requested':mode,'base':base,'selected':selected,'reason':reason,'changes':paths}
+
+
+def matrix_plan(mode, base, bind):
+    decision = impact(mode,base,bind)
+    standard = STGUI13M_ROSTER + methods(UI_PREFIX+'StorageDirectoryRowInstrumentationTest','hardwareKeyTraversalAndActivation') + LIFECYCLE_ROSTER
+    shards = (standard[:5], standard[5:14], standard[14:24], standard[24:])
+    require(tuple(t for shard in shards for t in shard)==standard and len(set(standard))==len(standard), 'Invalid standard partition')
+    cases = []
+    for edition in EDITIONS:
+        for api in ((36,29) if decision['selected']=='extended' else (36,)):
+            for i,roster in enumerate(shards,1):
+                cases.append({'id':f'{edition}-api{api}-standard-{i}','edition':edition,'api':api,'profile':'standard','roster':[CONFIG_TEST,*roster]})
+        if decision['selected']=='extended':
+            for repeat in (2,3):
+                cases.append({'id':f'{edition}-api36-performance-{repeat}','edition':edition,'api':36,'profile':'standard','roster':[CONFIG_TEST,*METRICS]})
+            for profile in ('compact','landscape','dark'):
+                cases.append({'id':f'{edition}-api36-{profile}','edition':edition,'api':36,'profile':profile,'roster':[CONFIG_TEST,*ADAPTIVE_ROSTER,*LIFECYCLE_ROSTER[:1]]})
+    return {'schema':'bkx-hosted-matrix-v1',**bind,'impact':decision,'cases':cases}
+
+
+def plan_digest(plan):
+    return hashlib.sha256(json.dumps(plan,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
+
+
+def select_case(plan, case_id):
+    matches = [c for c in plan['cases'] if c['id']==case_id]
+    require(len(matches)==1,'Unknown or ambiguous matrix case')
+    return {**matches[0],'plan_sha256':plan_digest(plan)}
+
+
+def nonce_for(case, test):
+    return hashlib.sha256((case['plan_sha256']+':'+case['id']+':'+test).encode()).hexdigest()
+
+
+def metric_receipt(value, case, test):
+    require(isinstance(value,dict) and set(value)=={'nonce','metrics'} and value['nonce']==nonce_for(case,test),'Performance nonce mismatch')
+    metrics=value['metrics']
+    require(isinstance(metrics,dict) and set(metrics)==set(METRICS[test]),'Unexpected performance metric roster')
+    require(all(type(v) is int and 0<=v<=10**15 for v in metrics.values()),'Invalid performance measurement')
+    require(all(metrics[k]>0 for k in metrics if k.endswith('_ns') or k=='app_pss_kib'),'Empty performance measurement')
+    return metrics
+
+
+def runner_time(raw):
+    values=re.findall(r'^Time: ([0-9]+(?:[.][0-9]+)?)\s*$',raw,re.M)
+    require(len(values)==1 and len(values[0])<=20,'Missing or invalid runner duration')
+    micros=Decimal(values[0])*1000000
+    require(0<=micros<=180000000 and micros==micros.to_integral_value(),'Invalid runner duration')
+    return int(micros)
 
 MAX_LOG = 2 * 1024 * 1024
 TOOLCHAIN_FILES = ('java-version.txt','gradle-version.txt','go-version.txt','ndk.properties',
@@ -219,7 +319,7 @@ def parse_instrumentation(raw, expected):
     Reject incomplete, failed, ignored, assumption-skipped, duplicate, foreign,
     and empty tests even when the shell exit is zero or a summary says OK.
     """
-    require(expected in STGUI13M_ROSTER and isinstance(raw,str) and len(raw.encode()) <= MAX_LOG, 'Invalid instrumentation input')
+    require(expected in MATRIX_TESTS and isinstance(raw,str) and len(raw.encode()) <= MAX_LOG, 'Invalid instrumentation input')
     target_class, method = expected.split('#')
     statuses, fields, finals = [], {}, []
     in_result = False
@@ -285,17 +385,44 @@ def installed_hash(pkg):
     return fields[0]
 
 
-def device():
+def device(api=36):
     require(os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('RUNNER_OS') == 'Linux' and
             os.uname().machine == 'x86_64', 'Hosted Linux x86_64 runner required')
     lines = command('adb','devices').stdout.strip().splitlines()
     require(lines == ['List of devices attached',SERIAL+'\tdevice'], 'Require exactly one isolated emulator')
     props = {k:adb('shell','getprop',k).stdout.strip() for k in ('ro.kernel.qemu','ro.build.version.sdk','ro.product.cpu.abi','sys.boot_completed')}
-    require(props == {'ro.kernel.qemu':'1','ro.build.version.sdk':'36','ro.product.cpu.abi':'x86_64','sys.boot_completed':'1'},'Wrong or unready emulator')
+    require(props == {'ro.kernel.qemu':'1','ro.build.version.sdk':str(api),'ro.product.cpu.abi':'x86_64','sys.boot_completed':'1'},'Wrong or unready emulator')
     require(adb('shell','id','-u').stdout.strip() == '2000','Unprivileged emulator shell required')
     fingerprint = adb('shell','getprop','ro.build.fingerprint').stdout.strip()
     require(0 < len(fingerprint) < 512 and '\n' not in fingerprint,'Invalid emulator fingerprint')
-    return {'serial':SERIAL,'api':36,'abi':'x86_64','emulator':True,'shell_uid':2000,'fingerprint':fingerprint}
+    return {'serial':SERIAL,'api':api,'abi':'x86_64','emulator':True,'shell_uid':2000,'fingerprint':fingerprint}
+
+
+def profile_observation(profile):
+    cfg=PROFILES[profile]
+    def shell(*args): return adb('shell',*args).stdout.strip()
+    require(f"Override size: {cfg['width']}x{cfg['height']}" in shell('wm','size').splitlines(),'Viewport readback mismatch')
+    require(f"Override density: {cfg['density']}" in shell('wm','density').splitlines(),'Density readback mismatch')
+    require(shell('settings','get','system','font_scale')==cfg['font'],'Font readback mismatch')
+    require(shell('settings','get','system','accelerometer_rotation')=='0','Unlocked rotation')
+    require(shell('settings','get','system','user_rotation')==str(cfg['rotation']),'Rotation readback mismatch')
+    require(shell('cmd','uimode','night')==f"Night mode: {cfg['night']}",'Theme readback mismatch')
+    return dict(cfg)
+
+
+def configure_profile(profile):
+    cfg=PROFILES[profile]
+    for args in [('wm','size',f"{cfg['width']}x{cfg['height']}"),('wm','density',str(cfg['density'])),
+                 ('settings','put','system','font_scale',cfg['font']),('settings','put','system','accelerometer_rotation','0'),
+                 ('settings','put','system','user_rotation',str(cfg['rotation'])),('cmd','uimode','night',cfg['night'])]:
+        adb('shell',*args)
+    # Wait for asynchronous settings readback, not for instrumentation success.
+    deadline=time.monotonic()+15
+    while True:
+        try: return profile_observation(profile)
+        except ValueError:
+            if time.monotonic()>=deadline: raise
+            time.sleep(.25)
 
 
 def failure_diagnostics(out):
@@ -309,12 +436,15 @@ def failure_diagnostics(out):
         dump(out/'diagnostics.json',{'logcat_exit':None,'exception_classes':[]})
 
 
-def run_case(folder, out, edition, bind, tools, campaign="foundation"):
-    roster = campaign_roster(campaign)
+def run_case(folder, out, edition, bind, tools, campaign="foundation", case=None):
+    roster = case['roster'] if case else campaign_roster(campaign)
+    if case: require(case['edition']==edition and campaign=='stgui13m','Matrix case mismatch')
+    def target(): return device(case['api']) if case else device()
     new_dir(out)
     state = {'schema':'bkx-hosted-execution-v1',**bind,'edition':edition,'abi':'x86_64',
              'scope':'hosted-emulator-only','campaign':campaign,'physical_device_qualified':False,'release_qualified':False,
              'root_qualified':False,'live_provider_qualified':False,'status':'NOT_RUN','tests':[], 'cleanup':False}
+    if case: state['matrix_case']=case
     dump(out/'execution.json',state)
     owned = []
     verified_target = False
@@ -325,20 +455,24 @@ def run_case(folder, out, edition, bind, tools, campaign="foundation"):
         state['producer_sha256'] = sha(folder/'producer.json')
         state['verified_signers'] = {'app':r['signing_certificate_sha256'],'test':r['signing_certificate_sha256']}
         stage = 'device-admission'
-        state['device'] = device()
+        state['device'] = target()
         require(all(installed_path(pkg) is None for pkg in (PRODUCTION,PRODUCTION+'.test',PACKAGE,PACKAGE+'.test')),'Nonfresh emulator refused')
         verified_target = True
+        if case:
+            stage = 'profile-configuration'
+            state['profile_before']=configure_profile(case['profile'])
         stage = 'installation'
         for name,pkg in (('app.apk',PACKAGE),('test.apk',PACKAGE+'.test')):
             # A failed install can still leave state; cleanup only packages proven absent before this run.
-            require(device() == state['device'] and installed_path(pkg) is None,'Device or installation state changed before install')
+            require(target() == state['device'] and installed_path(pkg) is None,'Device or installation state changed before install')
             owned.append(pkg)
             p = adb('install','-t',folder/name,timeout=180)
             require('Success' in p.stdout.splitlines(),'APK installation not acknowledged')
         expected = {PACKAGE:r['app_sha256'],PACKAGE+'.test':r['test_apk_sha256']}
         def observe():
-            require(device() == state['device'],'Device identity changed')
+            require(target() == state['device'],'Device identity changed')
             require(installed_path(PRODUCTION) is None and installed_path(PRODUCTION+'.test') is None,'Production APK unexpectedly present')
+            if case: profile_observation(case['profile'])
             actual = {pkg:installed_hash(pkg) for pkg in expected}
             require(actual == expected,'Installed APK bytes differ')
             return actual
@@ -350,12 +484,25 @@ def run_case(folder, out, edition, bind, tools, campaign="foundation"):
         for i,test in enumerate(roster):
             stage = 'instrumentation-transport'
             logfile = out/f'test-{i+1}.txt'
+            args=[]
+            if case:
+                args=['-e','bkxIqProfile',case['profile'],'-e','bkxIqApi',str(case['api'])]
+                if test in RESTART_ROSTER:
+                    args += ['-e','bkxIqRestartNonce',nonce_for(case,'picker-process-restart')]
+                    if test==RESTART_ROSTER[1]:
+                        require(roster[i-1]==RESTART_ROSTER[0],'Restart order mismatch')
+                        adb('shell','am','force-stop',PACKAGE)
+                if test in METRICS:
+                    adb('shell','run-as',PACKAGE,'rm','-f','files/bkx-iq-metrics.json')
+                    args += ['-e','bkxIqNonce',nonce_for(case,test)]
+            started=time.monotonic_ns()
             try:
-                p = adb('shell','am','instrument','-w','-r','-e','class',test,RUNNER,timeout=180,check=False)
+                p = adb('shell','am','instrument','-w','-r','-e','class',test,*args,RUNNER,timeout=180,check=False)
                 raw,rc = p.stdout + ('\n' + p.stderr if p.stderr else ''), p.returncode
             except subprocess.TimeoutExpired as exc:
                 raw = (exc.stdout or b'').decode('utf-8','replace') if isinstance(exc.stdout,bytes) else (exc.stdout or '')
                 rc = 124
+            elapsed=time.monotonic_ns()-started
             data = raw.encode('utf-8')
             logfile.write_bytes(data[:MAX_LOG])
             record = {'test_id':test,'exit_code':rc,'output_sha256':sha(logfile),'output_truncated':len(data)>MAX_LOG}
@@ -363,34 +510,45 @@ def run_case(folder, out, edition, bind, tools, campaign="foundation"):
             require(rc == 0 and not record['output_truncated'],'Instrumentation transport failed or output truncated')
             stage = 'instrumentation-result'
             parse_instrumentation(raw,test)
+            if case:
+                record['wall_ns']=elapsed
+                record['runner_us']=runner_time(raw)
+                if test in METRICS:
+                    metric=adb('exec-out','run-as',PACKAGE,'cat','files/bkx-iq-metrics.json').stdout
+                    require(len(metric.encode())<=65536,'Oversize measurement')
+                    path=out/f'metrics-{i+1}.json'
+                    path.write_text(metric)
+                    metric_receipt(load(path),case,test)
+                    record['metrics_sha256']=sha(path)
             stage = 'installed-identity'
             observe()
         state['installed_after'] = observe()
+        if case: state['profile_after']=profile_observation(case['profile'])
         state['status'] = 'PASS'
-    except (OSError,ValueError,KeyError,zipfile.BadZipFile,subprocess.SubprocessError) as exc:
+    except (OSError,ValueError,KeyError,TypeError,zipfile.BadZipFile,subprocess.SubprocessError) as exc:
         state['status'] = 'FAIL'
         state['error'] = str(exc)[:500]
         state['failure_kind'] = stage
         if verified_target:
             try:
-                if device() == state['device']:
+                if target() == state['device']:
                     failure_diagnostics(out)
             except (OSError,ValueError,subprocess.SubprocessError):
                 pass
     finally:
         if verified_target:
             try:
-                require(device() == state['device'],'Device changed before cleanup')
+                require(target() == state['device'],'Device changed before cleanup')
                 cleanup_ok = True
                 for pkg in reversed(owned):
                     try:
-                        require(device() == state['device'],'Device changed before cleanup')
+                        require(target() == state['device'],'Device changed before cleanup')
                         if installed_path(pkg) is not None:
                             p = adb('uninstall',pkg,timeout=60)
                             require('Success' in p.stdout.splitlines(),'Cleanup uninstall not acknowledged')
                     except (OSError,ValueError,subprocess.SubprocessError):
                         cleanup_ok = False
-                require(device() == state['device'],'Device changed after cleanup')
+                require(target() == state['device'],'Device changed after cleanup')
                 state['cleanup'] = cleanup_ok and all(installed_path(pkg) is None for pkg in (PACKAGE,PACKAGE+'.test',PRODUCTION,PRODUCTION+'.test'))
             except (OSError,ValueError,subprocess.SubprocessError):
                 state['cleanup'] = False
@@ -403,10 +561,10 @@ def run_case(folder, out, edition, bind, tools, campaign="foundation"):
     require(state['status'] == 'PASS','Hosted execution failed; see bounded evidence')
 
 
-def verify(folder,out,edition,bind,campaign="foundation"):
-    roster = campaign_roster(campaign)
+def verify(folder,out,edition,bind,campaign="foundation",case=None):
+    roster = case['roster'] if case else campaign_roster(campaign)
     r = pair_receipt(folder,edition,bind)
-    file_members(out, ('execution.json',*(f'test-{i+1}.txt' for i in range(len(roster)))))
+    file_members(out, ('execution.json',*(f'test-{i+1}.txt' for i in range(len(roster))),*(f'metrics-{i+1}.json' for i,t in enumerate(roster) if case and t in METRICS)))
     s = load(out/'execution.json')
     required = {'schema':'bkx-hosted-execution-v1',**bind,'edition':edition,'abi':'x86_64',
                 'scope':'hosted-emulator-only','campaign':campaign,'physical_device_qualified':False,'release_qualified':False,
@@ -416,16 +574,34 @@ def verify(folder,out,edition,bind,campaign="foundation"):
     expected = {PACKAGE:r['app_sha256'],PACKAGE+'.test':r['test_apk_sha256']}
     require(s.get('verified_signers') == {'app':r['signing_certificate_sha256'],'test':r['signing_certificate_sha256']}, 'Verified signer evidence mismatch')
     require(s.get('installed_before') == expected == s.get('installed_after'),'Installed byte evidence mismatch')
+    if case:
+        require(case['edition']==edition and campaign=='stgui13m' and s.get('matrix_case')==case,'Wrong matrix case')
+        require(s.get('profile_before')==PROFILES[case['profile']]==s.get('profile_after'),'Profile evidence mismatch')
+    else: require('matrix_case' not in s,'Matrix receipt cannot satisfy nonmatrix campaign')
     d = s['device']
-    require(all(d.get(k)==v for k,v in {'serial':SERIAL,'api':36,'abi':'x86_64','emulator':True,'shell_uid':2000}.items()) and
+    require(all(d.get(k)==v for k,v in {'serial':SERIAL,'api':case['api'] if case else 36,'abi':'x86_64','emulator':True,'shell_uid':2000}.items()) and
             isinstance(d.get('fingerprint'),str) and 0<len(d['fingerprint'])<512,'Invalid device evidence')
     require(isinstance(s['tests'],list) and len(s['tests']) == len(roster),'Missing or extra tests')
+    observations=[]
     for i,test in enumerate(roster):
         path = regular(out/f'test-{i+1}.txt',MAX_LOG)
-        require(s['tests'][i] == {'test_id':test,'exit_code':0,'output_sha256':sha(path),'output_truncated':False},'Test receipt mismatch')
-        parse_instrumentation(path.read_text(),test)
+        expected_record={'test_id':test,'exit_code':0,'output_sha256':sha(path),'output_truncated':False}
+        raw=path.read_text()
+        parse_instrumentation(raw,test)
+        if case:
+            record=s['tests'][i]
+            wall=record.get('wall_ns')
+            require(type(wall) is int and 0<wall<=190000000000,'Invalid wall duration')
+            expected_record.update(wall_ns=wall,runner_us=runner_time(raw))
+            observation={'test_id':test,'wall_ns':wall,'runner_us':expected_record['runner_us']}
+            if test in METRICS:
+                metric_path=regular(out/f'metrics-{i+1}.json',65536)
+                expected_record['metrics_sha256']=sha(metric_path)
+                observation['metrics']=metric_receipt(load(metric_path),case,test)
+            observations.append(observation)
+        require(s['tests'][i] == expected_record,'Test receipt mismatch')
     return {'edition':edition,'test_ids':list(roster),'passed':len(roster),'failed':0,'skipped':0,
-            'execution_sha256':sha(out/'execution.json'),'pair_sha256':sha(folder/'pair.json')}
+            'execution_sha256':sha(out/'execution.json'),'pair_sha256':sha(folder/'pair.json'),**({'case':case,'device':d,'observations':observations} if case else {})}
 
 
 def aggregate(pairs, evidence, out, bind, campaign="foundation"):
@@ -435,6 +611,59 @@ def aggregate(pairs, evidence, out, bind, campaign="foundation"):
     rows = [verify(pairs/edition,evidence/edition,edition,bind,campaign) for edition in EDITIONS]
     dump(out,{'schema':'bkx-hosted-aggregate-v1',**bind,'status':'PASS','scope':'hosted-emulator-only','campaign':campaign,
               'editions':rows,'passed':sum(r['passed'] for r in rows),'failed':0,'skipped':0,
+              'physical_device_qualified':False,'release_qualified':False,'root_qualified':False,
+              'live_provider_qualified':False,'arm64_parity_qualified':False})
+
+
+def baseline_summary(rows):
+    # Keep incomparable OS images, editions and configurations separate. Three
+    # independent same-run samples are planned for API36 standard measurements.
+    groups={}
+    for row in rows:
+        c=row['case']
+        for obs in row['observations']:
+            if 'metrics' not in obs: continue
+            key=(c['edition'],c['api'],c['profile'],row['device']['fingerprint'],obs['test_id'])
+            groups.setdefault(key,[]).append({'case':c['id'],**obs['metrics'],
+                                              'wall_ns':obs['wall_ns'],'runner_us':obs['runner_us']})
+    result=[]
+    for (edition,api,profile,fingerprint,test),samples in sorted(groups.items()):
+        require(len({s['case'] for s in samples})==len(samples),'Duplicate performance sample')
+        stats={}
+        for name in sorted(set(samples[0])-{'case'}):
+            values=[s[name] for s in samples]
+            stats[name]={'min':min(values),'median':median(values),'max':max(values)}
+        result.append({'edition':edition,'api':api,'profile':profile,'fingerprint':fingerprint,'test_id':test,
+                       'sample_count':len(samples),'status':'BASELINE_SAMPLES' if len(samples)>=3 else 'OBSERVATIONS_ONLY',
+                       'statistics':stats,'sample_cases':[s['case'] for s in samples]})
+    return result
+
+
+def atomic_summary(out,value):
+    require(not out.is_symlink(),'Symlink summary destination')
+    fd,tmp=tempfile.mkstemp(prefix='.bkx-summary-',dir=out.parent)
+    try:
+        with os.fdopen(fd,'w') as f:
+            json.dump(value,f,sort_keys=True,indent=2,allow_nan=False);f.write('\n');f.flush();os.fsync(f.fileno())
+        os.replace(tmp,out)
+    finally:
+        if os.path.exists(tmp): os.unlink(tmp)
+
+
+def matrix_aggregate(pairs,evidence,out,bind,plan):
+    atomic_summary(out,{'schema':'bkx-hosted-matrix-aggregate-v1',**bind,'status':'NOT_QUALIFIED'})
+    require(plan['cases'] and all(plan.get(k)==v for k,v in bind.items()),'Invalid matrix plan binding')
+    require(len({c['id'] for c in plan['cases']})==len(plan['cases']),'Duplicate matrix cases')
+    shared_pairs(pairs,bind)
+    exact_members(evidence,[c['id'] for c in plan['cases']])
+    rows=[]
+    for c in plan['cases']:
+        case=select_case(plan,c['id'])
+        rows.append(verify(pairs/c['edition'],evidence/c['id'],c['edition'],bind,'stgui13m',case))
+    atomic_summary(out,{'schema':'bkx-hosted-matrix-aggregate-v1',**bind,'status':'PASS','plan_sha256':plan_digest(plan),
+              'impact':plan['impact'],'cases':rows,'passed':sum(r['passed'] for r in rows),'failed':0,'skipped':0,
+              'scope':'hosted-emulator-only',
+              'performance_scope':'observations-only-no-regression-thresholds','performance_baselines':baseline_summary(rows),
               'physical_device_qualified':False,'release_qualified':False,'root_qualified':False,
               'live_provider_qualified':False,'arm64_parity_qualified':False})
 
@@ -453,10 +682,31 @@ def main():
     agg = sub.add_parser('aggregate')
     agg.add_argument('--campaign',choices=CAMPAIGNS,default='foundation')
     for k in ('pairs','evidence','out'): agg.add_argument('--'+k,type=Path,required=True)
+    for op in ('matrix-plan','matrix-run','matrix-verify','matrix-aggregate'):
+        m=sub.add_parser(op)
+        m.add_argument('--mode',choices=('auto','fast','extended'),default='auto')
+        m.add_argument('--base',default='')
+        if op in ('matrix-run','matrix-verify'):
+            m.add_argument('--case',required=True)
+            for k in ('pair','out'): m.add_argument('--'+k,type=Path,required=True)
+            if op=='matrix-run': m.add_argument('--tools',type=Path,required=True)
+        if op=='matrix-aggregate':
+            for k in ('pairs','evidence','out'): m.add_argument('--'+k,type=Path,required=True)
     a = p.parse_args()
     try:
         b = binding()
-        if a.op == 'publish': publish(a.build,a.receipts,a.out,b)
+        if a.op.startswith('matrix-'):
+            plan=matrix_plan(a.mode,a.base,b)
+            if a.op!='matrix-plan':
+                require(os.environ.get('BKX_MATRIX_PLAN_SHA256')==plan_digest(plan),'Matrix plan binding mismatch')
+            if a.op=='matrix-plan':
+                print(json.dumps({'plan':plan,'plan_sha256':plan_digest(plan),'matrix':{'include':[{k:c[k] for k in ('id','edition','api','profile')} for c in plan['cases']]}},sort_keys=True))
+            elif a.op=='matrix-aggregate': matrix_aggregate(a.pairs,a.evidence,a.out,b,plan)
+            else:
+                c=select_case(plan,a.case)
+                if a.op=='matrix-run': run_case(a.pair,a.out,c['edition'],b,a.tools,'stgui13m',c)
+                else: print(json.dumps(verify(a.pair,a.out,c['edition'],b,'stgui13m',c),sort_keys=True))
+        elif a.op == 'publish': publish(a.build,a.receipts,a.out,b)
         elif a.op == 'run': run_case(a.pair,a.out,a.edition,b,a.tools,a.campaign)
         elif a.op == 'verify': print(json.dumps(verify(a.pair,a.out,a.edition,b,a.campaign),sort_keys=True))
         else: aggregate(a.pairs,a.evidence,a.out,b,a.campaign)

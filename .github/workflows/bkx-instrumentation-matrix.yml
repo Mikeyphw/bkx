@@ -1,0 +1,197 @@
+# IQ15–18: source-derived test plan; one same-attempt APK producer.
+# Manual/callable until hosted qualification; never a release/device gate.
+name: BKX adaptive instrumentation matrix
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [auto, extended, fast]
+        default: auto
+        description: Fast requires a verified allowlisted documentation-only diff
+      base:
+        type: string
+        default: ''
+        description: Exact ancestor SHA; missing or unverified base selects extended
+  workflow_call:
+    inputs:
+      mode:
+        type: string
+        default: auto
+      base:
+        type: string
+        default: ''
+permissions:
+  contents: read
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+      digest: ${{ steps.select.outputs.digest }}
+    env:
+      MODE: ${{ inputs.mode }}
+      BASE: ${{ inputs.base }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: select
+        name: Select conservative exact-source matrix
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bkx-matrix-plan"
+          python3 -B scripts/bkx-hosted-instrumentation.py matrix-plan --mode "$MODE" --base "$BASE" > "$RUNNER_TEMP/bkx-matrix-plan/plan.json"
+          jq -er '"matrix=" + (.matrix|tojson)' "$RUNNER_TEMP/bkx-matrix-plan/plan.json" >> "$GITHUB_OUTPUT"
+          printf 'digest=%s\n' "$(jq -er .plan_sha256 "$RUNNER_TEMP/bkx-matrix-plan/plan.json")" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bkx-iq-matrix-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bkx-matrix-plan/
+          retention-days: 7
+          if-no-files-found: error
+  build:
+    needs: plan
+    uses: ./.github/workflows/bkx-instrumentation-foundation.yml
+    with:
+      hosted_x86_only: true
+      stgui13m_jvm: true
+  emulator:
+    name: ${{ matrix.id }}
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      MODE: ${{ inputs.mode }}
+      BASE: ${{ inputs.base }}
+      CASE: ${{ matrix.id }}
+      EDITION: ${{ matrix.edition }}
+      BKX_MATRIX_PLAN_SHA256: ${{ needs.plan.outputs.digest }}
+    steps:
+      - name: Initialize NOT_RUN evidence
+        run: |
+          mkdir -p "$RUNNER_TEMP/bkx-iq-execution"
+          printf '{"initial_status":"NOT_RUN","scope":"hosted-emulator-only"}\n' > "$RUNNER_TEMP/bkx-iq-execution/initial-state.json"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Require exact source and hardware acceleration
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain --untracked-files=normal)"
+          test "$RUNNER_OS" = Linux && test "$(uname -m)" = x86_64
+          test -c /dev/kvm
+          sudo chmod a+rw /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools build-tools;36.0.0 emulator system-images;android-${{ matrix.api }};google_apis;x86_64'
+          log-accepted-android-sdk-licenses: 'false'
+      - name: Require usable acceleration and sufficient disk
+        run: |
+          set -euo pipefail
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+          mkdir -p "${ANDROID_AVD_HOME:-$HOME/.android/avd}"
+          available=$(df -Pk "${ANDROID_AVD_HOME:-$HOME/.android/avd}" | awk 'END {print $4}')
+          test "$available" -ge 8388608
+      - uses: actions/download-artifact@v4
+        with:
+          name: bkx-hosted-pairs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bkx-hosted-pairs
+      - name: Run exact matrix case on fresh emulator
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+        with:
+          api-level: ${{ matrix.api }}
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          force-avd-creation: true
+          disable-animations: true
+          emulator-port: 5554
+          emulator-boot-timeout: 600
+          emulator-options: -no-window -gpu swiftshader -feature -Vulkan -no-snapshot -wipe-data -noaudio -no-boot-anim -camera-back none -camera-front none -accel on
+          script: python3 -B scripts/bkx-hosted-instrumentation.py matrix-run --mode "$MODE" --base "$BASE" --case "$CASE" --pair "$RUNNER_TEMP/bkx-hosted-pairs/$EDITION" --out "$RUNNER_TEMP/bkx-iq-execution/execution" --tools "$ANDROID_HOME/build-tools/36.0.0"
+      - name: Independently verify case
+        run: |
+          python3 -B scripts/bkx-hosted-instrumentation.py matrix-verify --mode "$MODE" --base "$BASE" --case "$CASE" --pair "$RUNNER_TEMP/bkx-hosted-pairs/$EDITION" --out "$RUNNER_TEMP/bkx-iq-execution/execution"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bkx-iq-matrix-execution-${{ matrix.id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bkx-iq-execution/
+          retention-days: 7
+          if-no-files-found: error
+  aggregate:
+    needs: [plan, build, emulator]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      MODE: ${{ inputs.mode }}
+      BASE: ${{ inputs.base }}
+      BKX_MATRIX_PLAN_SHA256: ${{ needs.plan.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Initialize fail-closed summary
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          EMULATOR_RESULT: ${{ needs.emulator.result }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bkx-matrix-summary"
+          printf '{"status":"NOT_QUALIFIED","plan":"%s","build":"%s","emulator":"%s"}\n' "$PLAN_RESULT" "$BUILD_RESULT" "$EMULATOR_RESULT" > "$RUNNER_TEMP/bkx-matrix-summary/summary.json"
+          test "$PLAN_RESULT" = success && test "$BUILD_RESULT" = success && test "$EMULATOR_RESULT" = success
+      - uses: actions/download-artifact@v4
+        with:
+          name: bkx-hosted-pairs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bkx-hosted-pairs
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bkx-iq-matrix-execution-*-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bkx-matrix-downloads
+          merge-multiple: false
+      - name: Reconstruct exact evidence roster and independently aggregate
+        run: |
+          set -euo pipefail
+          python3 -B scripts/bkx-hosted-instrumentation.py matrix-plan --mode "$MODE" --base "$BASE" > "$RUNNER_TEMP/bkx-matrix-summary/plan.json"
+          mkdir "$RUNNER_TEMP/bkx-matrix-input"
+          python3 -B - <<'PY'
+          import json, os, shutil
+          from pathlib import Path
+          root=Path(os.environ['RUNNER_TEMP'])
+          plan=json.loads((root/'bkx-matrix-summary/plan.json').read_text())
+          assert plan['plan_sha256']==os.environ['BKX_MATRIX_PLAN_SHA256']
+          prefix='bkx-iq-matrix-execution-'
+          suffix='-'+os.environ['GITHUB_RUN_ID']+'-'+os.environ['GITHUB_RUN_ATTEMPT']
+          downloads=root/'bkx-matrix-downloads'
+          expected={prefix+c['id']+suffix:c['id'] for c in plan['plan']['cases']}
+          assert set(expected)=={p.name for p in downloads.iterdir()}
+          for name,case in expected.items():
+              folder=downloads/name
+              assert {p.name for p in folder.iterdir()}=={'initial-state.json','execution'}
+              shutil.move(str(folder/'execution'),str(root/'bkx-matrix-input'/case))
+          PY
+          python3 -B scripts/bkx-hosted-instrumentation.py matrix-aggregate --mode "$MODE" --base "$BASE" --pairs "$RUNNER_TEMP/bkx-hosted-pairs" --evidence "$RUNNER_TEMP/bkx-matrix-input" --out "$RUNNER_TEMP/bkx-matrix-summary/summary.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bkx-iq-matrix-summary-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bkx-matrix-summary/
+          retention-days: 7
+          if-no-files-found: error

@@ -28,6 +28,8 @@ internal class StorageText(private val context: Context, locale: Locale) {
     fun exactBytes(value: Long): String = get(R.string.bkx_picker_fmt_raw_bytes, number(value))
     fun fixed(value: String): String = fixedIds[value]?.let { get(it) } ?: value
     fun error(value: String): String {
+        if (value == "This older engine exceeded the bounded directory text budget. Update the engine to browse this folder.")
+            return get(R.string.bkx_picker_legacy_text_limit)
         fixedIds[value]?.let { return get(it) }
         val limit = Regex("^Choose no more than ([0-9]+) additional sources\\.$").matchEntire(value)
         if (limit != null) limit.groupValues[1].toIntOrNull()?.let {
@@ -45,7 +47,10 @@ internal class StorageText(private val context: Context, locale: Locale) {
     fun accessSummary(access: StorageAccessPresentation): String = get(R.string.bkx_picker_fmt_route_status, fixed(access.route), fixed(access.status.label))
     fun accessDetail(access: StorageAccessPresentation): String = access.detailParts.joinToString(" ", transform = ::fixed)
     fun accessLines(access: StorageAccessPresentation): String = accessSummary(access) + "\n" + accessDetail(access)
-    fun directorySummary(view: StorageDirectoryView): String = if (view.indexed) get(
+    fun directorySummary(view: StorageDirectoryView): String = if (view.legacyWindowed) get(
+        R.string.bkx_picker_fmt_legacy_window, number(view.entries.size),
+        number(if (view.windowEnd > view.windowStart) view.windowStart + 1 else view.windowStart),
+        number(view.windowEnd), number(view.loadedCount)) else if (view.indexed) get(
         R.string.bkx_picker_fmt_indexed_window, number(view.entries.size),
         number(if (view.windowEnd > view.windowStart) view.windowStart + 1 else view.windowStart),
         number(view.windowEnd), number(view.loadedCount)) else get(

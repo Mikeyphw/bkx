@@ -367,7 +367,7 @@ fun FilesystemBrowserDialog(
         if (scanPaused) state.loadingPage?.let { onEvent(BkxHomeEvent.PauseFilesystemPage(it)) }
     }
     val autoPage = StorageDirectoryViewPolicy.automaticPage(state, viewOptions, scanPaused || queryPending || state.basketVerificationPending)
-    val scanning = !backendIndexed && (autoPage != null || (viewOptions.requiresCompleteListing && !scanPaused && state.loading &&
+    val scanning = !backendIndexed && !state.legacyWindowed && (autoPage != null || (viewOptions.requiresCompleteListing && !scanPaused && state.loading &&
         state.listingTotal != null && state.error == null && !state.volumeVerificationPending &&
         !(state.catalogRefreshing && RemovableVolumePolicy.isObservedVolumePath(state.currentPath))))
     LaunchedEffect(autoPage) {
@@ -385,7 +385,7 @@ fun FilesystemBrowserDialog(
     val projecting = needsProjection && projectedView == null
     val directoryView = if (queryPending) StorageDirectoryView(emptyList(), state.entries.size, state.nextOffset != null)
         else if (needsProjection) projectedView ?: StorageDirectoryView(emptyList(), state.entries.size, state.nextOffset != null)
-        else remember(state.entries, state.nextOffset, showCurrentEntries, listingOptions, scanning, state.listingVersion, state.listingProjection, state.listingTotal, state.windowStart) {
+        else remember(state.entries, state.nextOffset, showCurrentEntries, listingOptions, scanning, state.listingVersion, state.listingProjection, state.listingTotal, state.windowStart, state.legacyWindowed) {
             StorageDirectoryViewPolicy.resolve(state, listingOptions, deferPartial = scanning)
         }
     val listingStatus = remember(state, directoryView, viewOptions) { StorageListingStatusPolicy.resolve(state, directoryView, viewOptions) }
@@ -503,7 +503,7 @@ fun FilesystemBrowserDialog(
     // Ordinary browsing loads another page only when its footer is visible. The
     // existing manual action remains available for keyboard/accessibility users.
     val incrementalPage = state.nextPageRequest().takeIf { resultsAvailable && !viewOptions.requiresCompleteListing &&
-        (!backendIndexed || state.windowPageCount < state.windowCapacity) &&
+        (!(backendIndexed || state.legacyWindowed) || state.windowPageCount < state.windowCapacity) &&
         !locationsRequested && providerIdle && pendingRepair == null && !state.basketVerificationPending }
     LaunchedEffect(incrementalPage, browseScroll) {
         if (incrementalPage != null) snapshotFlow { browseScroll.layoutInfo.visibleItemsInfo.any { it.key == "directory-more" } }
@@ -523,7 +523,7 @@ fun FilesystemBrowserDialog(
             // Index is an orientation hint, not a file identity or a selection. Clamp to available rows.
             val lastIndex = directoryView.entries.size + 1 +
                 (if (state.isRemote && state.folderOnly && target.destination) 1 else 0) +
-                (if (directoryView.more && (backendIndexed || !viewOptions.requiresCompleteListing)) 1 else 0)
+                (if (directoryView.more && (backendIndexed || state.legacyWindowed || !viewOptions.requiresCompleteListing)) 1 else 0)
             browseScroll.scrollToItem(saved.index.coerceAtMost(lastIndex), if (saved.index <= lastIndex) saved.offset else 0)
         }
         snapshotFlow { StorageBrowsePosition(browseScroll.firstVisibleItemIndex, browseScroll.firstVisibleItemScrollOffset) }
@@ -853,7 +853,15 @@ fun FilesystemBrowserDialog(
                             }
                         }
                         if (resultsAvailable) {
-                            if (!backendIndexed && viewOptions.requiresCompleteListing && directoryView.more) {
+                            if (state.legacyWindowed) {
+                                Text(copy.get(R.string.bkx_picker_legacy_directory_limit),
+                                    color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.testTag("storage-legacy-directory-limit").semantics { liveRegion = LiveRegionMode.Polite })
+                                if (state.windowStart > 0) TextButton(onClick = { navigate(state.currentPath) },
+                                    enabled = !state.basketVerificationPending, modifier = Modifier.testTag("storage-legacy-restart")) {
+                                    Text(copy.get(R.string.bkx_picker_legacy_restart))
+                                }
+                            } else if (!backendIndexed && viewOptions.requiresCompleteListing && directoryView.more) {
                                 Text(copy.get(R.string.bkx_picker_incomplete_results_ordering_may_change_after_mor_6cd5f04), style = MaterialTheme.typography.bodySmall,
                                     modifier = Modifier.testTag("storage-incomplete-results"))
                                 TextButton(onClick = { scanPaused = false }, modifier = Modifier.testTag("storage-resume-scan")) { Text(copy.get(R.string.bkx_picker_resume_loading_all_entries_b915501)) }
@@ -898,7 +906,7 @@ fun FilesystemBrowserDialog(
                             }
                         })
                 }
-                if (resultsAvailable && directoryView.more && (backendIndexed || !viewOptions.requiresCompleteListing)) item(key = "directory-more", span = { GridItemSpan(maxLineSpan) }) {
+                if (resultsAvailable && directoryView.more && (backendIndexed || state.legacyWindowed || !viewOptions.requiresCompleteListing)) item(key = "directory-more", span = { GridItemSpan(maxLineSpan) }) {
                     OutlinedButton(onClick = { state.nextPageRequest()?.let { onEvent(BkxHomeEvent.LoadFilesystemPage(it)) } },
                         enabled = !state.basketVerificationPending && state.nextPageRequest() != null, modifier = Modifier.fillMaxWidth().testTag("storage-load-more")) { Text(copy.get(R.string.bkx_picker_load_more_entries_2c1c660)) }
                 }

@@ -1388,7 +1388,7 @@ func (d *Dispatcher) rcloneFilesystemList(ctx OperationContext, location string,
 	page := filtered[offset:end]
 	arts := make([]Artifact, 0, len(page))
 	for _, entry := range page {
-		uri, joinErr := rcloneops.JoinURI(location, entry.Path)
+		uri, joinErr := rcloneops.JoinListingChildURI(location, entry.Path, entry.Name)
 		if joinErr != nil {
 			return Result{}, berror.WrapExternal("normalizing rclone entry", location, "rclone", joinErr)
 		}

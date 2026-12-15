@@ -15,7 +15,7 @@ import (
 )
 
 func TestStreamEntriesValidationAndBounds(t *testing.T) {
-	for _, body := range []string{`[{"Name":"a","Path":"a"},]`, `[{"Name":"a","Path":"a"}] false`, `[{"Name":"a","Path":"a"}`, `null`, `[{"Name":"","Path":"a"}]`} {
+	for _, body := range []string{`[{"Name":"a","Path":"a"},]`, `[{"Name":"a","Path":"a"}] false`, `[{"Name":"a","Path":"a"}`, `null`, `[{"Name":"","Path":"a"}]`, `[{"Name":"a","Path":"../a"}]`, `[{"Name":"a","Path":"nested/a"}]`, `[{"Name":"a","Path":"b"}]`} {
 		if e := streamEntries(context.Background(), strings.NewReader(body), func(Entry) error { return nil }); e == nil {
 			t.Fatal(body)
 		}
@@ -25,7 +25,7 @@ func TestStreamEntriesValidationAndBounds(t *testing.T) {
 		t.Fatal(e)
 	}
 	n := 0
-	if e := streamEntries(context.Background(), strings.NewReader(` [ {"Name":"a\"b}","Path":"a","Size":-3,"Unknown":[{"x":"["}]} ] `), func(v Entry) error {
+	if e := streamEntries(context.Background(), strings.NewReader(` [ {"Name":"a\"b}","Path":"a\"b}","Size":-3,"Unknown":[{"x":"["}]} ] `), func(v Entry) error {
 		n++
 		if v.Name != `a"b}` || v.Size != 0 {
 			t.Fatal(v)

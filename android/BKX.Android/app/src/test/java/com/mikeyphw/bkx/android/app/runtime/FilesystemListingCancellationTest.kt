@@ -50,4 +50,16 @@ class FilesystemListingCancellationTest {
             assertFalse(request.supersede())
         }
     }
+    @Test fun finishingDoesNotReviveSupersededDispatchClosure() {
+        val request = FilesystemListingCancellation()
+        check(request.beginDispatch())
+        check(request.supersede())
+        request.finish()
+        check(request.isSuperseded())
+        check(!request.beginDispatch() && !request.supersede())
+        val queued = FilesystemListingCancellation()
+        check(!queued.supersede())
+        queued.finish()
+        check(queued.isSuperseded())
+    }
 }

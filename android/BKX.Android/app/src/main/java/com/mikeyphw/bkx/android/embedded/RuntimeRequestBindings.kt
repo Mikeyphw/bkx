@@ -52,3 +52,9 @@ internal class RuntimeRequestBindings(private val earlyLimit: Int = 512) {
     }
     @Synchronized fun activeSession(id: String): Long? = active[id]?.session
 }
+
+/** Listing/probe failures are request-local, not authority to terminate a shared engine. */
+internal object RuntimeRequestFailurePolicy {
+    fun preserveSharedRuntime(operation: String, probedOperation: String? = null): Boolean =
+        operation == "filesystem.list" || (operation == "storage.route_preflight" && probedOperation == "filesystem.list")
+}

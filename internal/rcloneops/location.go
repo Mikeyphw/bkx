@@ -92,6 +92,24 @@ func JoinURI(base, relative string) (string, error) {
 	return u.String(), nil
 }
 
+// JoinListingChildURI accepts only a single exact child of a directory-local
+// listing. Unlike JoinURI it must not trim whitespace or normalize traversal.
+func JoinListingChildURI(base, relative, name string) (string, error) {
+	parsed, err := parseLocation(base)
+	if err != nil {
+		return "", err
+	}
+	if relative != name || relative == "" || relative == "." || relative == ".." || strings.ContainsAny(relative, "/\\\x00") {
+		return "", fmt.Errorf("invalid directory-local rclone child")
+	}
+	joined := "/" + relative
+	if parsed.path != "" {
+		joined = "/" + parsed.path + "/" + relative
+	}
+	u := &url.URL{Scheme: Scheme, Host: parsed.remote, Path: joined}
+	return u.String(), nil
+}
+
 func BaseName(value string) string {
 	if parsed, err := parseLocation(value); err == nil {
 		if parsed.path == "" {

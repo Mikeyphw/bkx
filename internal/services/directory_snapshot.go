@@ -129,7 +129,7 @@ func (d *Dispatcher) filesystemSnapshotList(ctx OperationContext, location strin
 				if !hidden && strings.HasPrefix(entry.Name, ".") {
 					return nil
 				}
-				uri, e := rcloneops.JoinURI(location, entry.Path)
+				uri, e := rcloneops.JoinListingChildURI(location, entry.Path, entry.Name)
 				if e != nil {
 					return berror.WrapExternal("normalizing rclone entry", location, "rclone", e)
 				}

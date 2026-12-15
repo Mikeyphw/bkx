@@ -94,6 +94,7 @@ import com.mikeyphw.bkx.android.core.drive.GoogleDriveRemoteReadiness
 import com.mikeyphw.bkx.android.core.drive.userMessage
 import com.mikeyphw.bkx.android.core.drive.GoogleDriveUiState
 import com.mikeyphw.bkx.android.core.files.FilesystemPaginationPolicy
+import com.mikeyphw.bkx.android.core.files.LegacyDirectoryLedger
 import com.mikeyphw.bkx.android.core.files.StoragePathIdentity
 import com.mikeyphw.bkx.android.core.files.FilesystemPageRequest
 import com.mikeyphw.bkx.android.core.files.FilesystemBrowserEntry
@@ -479,8 +480,11 @@ class BkxAppViewModel(
 
     // Called by the same ViewModel event paths that invalidate listing generations.
     private fun invalidateFilesystemListing(): Long {
-        filesystemAuthorizationCancel?.invoke()
+        // Invalidate before calling any cancellation callback (which can run synchronously).
+        val revision = filesystemListingSequence.incrementAndGet()
+        val authorizationCancel = filesystemAuthorizationCancel
         filesystemAuthorizationCancel = null
+        authorizationCancel?.invoke()
         filesystemBasketValidationJob?.cancel()
         filesystemBasketValidationJob = null
         if (_state.value.filesystemBrowser.basketVerificationPending || _state.value.filesystemBrowser.basketValidationError != null) {
@@ -495,7 +499,7 @@ class BkxAppViewModel(
         filesystemListingBindingId = null
         if (_state.value.filesystemBrowser.let { it.loadingPage != null || it.projectionLoading || it.projectionPaused })
             _state.update { it.copy(filesystemBrowser = it.filesystemBrowser.copy(loadingPage = null, projectionLoading = false, projectionPaused = false)) }
-        return filesystemListingSequence.incrementAndGet()
+        return revision
     }
 
     override fun onCleared() {
@@ -1890,9 +1894,8 @@ class BkxAppViewModel(
         if (continuation && (browser.basketVerificationPending || !browser.listingCurrent || browser.currentPath != path ||
                 (if (replay) browser.previousWindowRequest()?.offset else browser.nextOffset) != offset)) return
         val sequence = invalidateFilesystemListing()
-        val requestProjection = if (continuation) browser.listingProjection else projection ?: browser.listingProjection.takeIf { path == browser.currentPath }.orEmpty()
+        val requestProjection = if (continuation) browser.listingProjection else projection.orEmpty()
         val windowPlan = FilesystemPaginationPolicy.windowPlan(browser, offset, continuation, replay)
-        val oldEntries = if (windowPlan.replace) emptyList() else browser.entries
         val previousTotal = browser.listingTotal.takeIf { continuation }
         val previousResolvedPath = browser.listingResolvedPath.takeIf { continuation }
         val previousVersion = browser.listingVersion.takeIf { continuation }
@@ -1906,8 +1909,11 @@ class BkxAppViewModel(
         }
         _state.update { current -> current.copy(filesystemBrowser = current.filesystemBrowser.copy(currentPath = path, entries = if (continuation) browser.entries else emptyList(), loading = true, error = null, listedPath = null, nextOffset = null,
             volumeVerificationPending = false, listingTotal = previousTotal, listingSnapshotId = snapshotId, listingResolvedPath = previousResolvedPath,
+            listingVersion = if (continuation || projection != null) browser.listingVersion else 0,
             listingProjection = requestProjection, projectionLoading = projection != null, projectionPaused = false, windowStarts = if (continuation) browser.windowStarts else listOf(0),
             windowPageCount = if (continuation) browser.windowPageCount else 0,
+            legacyWindowed = continuation && browser.legacyWindowed,
+            legacyIdentities = if (continuation) browser.legacyIdentities else LegacyDirectoryLedger.empty(),
             loadingPage = if (replay) browser.previousWindowRequest() else browser.nextPageRequest().takeIf { continuation })) }
         val listingReadinessGeneration = readinessSequence.get()
         val requestEntityId = filesystemEntityId(path, browser.showHidden)
@@ -1948,13 +1954,20 @@ class BkxAppViewModel(
                 val page = FilesystemPaginationPolicy.readPage(offset, result.artifacts.size, result.summary, previousTotal, path,
                     browser.showHidden, snapshotId, privilegedIdentity, previousResolvedPath, result.directoryPage, requestProjection, previousVersion, replay)
                 if (page == null) {
+                    if (FilesystemPaginationPolicy.legacyProjectionFallback(offset, result.artifacts.size, result.summary, path,
+                            browser.showHidden, snapshotId, privilegedIdentity, result.directoryPage, requestProjection, previousVersion, replay)) {
+                        // The old runtime ignored the projection. Never show those rows as projected.
+                        // Probe with a fresh snapshot and empty projection; no recursive fallback on that request.
+                        loadFilesystem(path)
+                        return@executeRequest
+                    }
                     failed("The directory listing changed or pagination was inconsistent. Reopen the folder to search again.")
                     return@executeRequest
                 }
                 // Keep page conversion and accumulated-list merging off the UI dispatcher.
                 // A new request cancels this presentation job and only its own engine listing.
                 filesystemPresentationJob = viewModelScope.launch {
-                    val entries = withContext(Dispatchers.Default) {
+                    val admitted = withContext(Dispatchers.Default) {
                         val pageEntries = ArrayList<FilesystemBrowserEntry>(result.artifacts.size)
                         for (artifact in result.artifacts) {
                             ensureActive()
@@ -1973,12 +1986,17 @@ class BkxAppViewModel(
                                 modifiedAtEpochMillis = artifact.modifiedAtEpochMillis,
                             ))
                         }
-                        FilesystemPaginationPolicy.merge(oldEntries, pageEntries) { ensureActive() }
+                        FilesystemPaginationPolicy.admitWindow(browser, page, offset, continuation, windowPlan, pageEntries) { ensureActive() }
                     }
                     // Generation, readiness and path may have changed during conversion.
                     if (!currentRequest()) return@launch
-                    if (entries == null) {
-                        failed("The directory returned duplicate entry identities. Reopen the folder to obtain a fresh listing.")
+                    if (admitted.textExceeded) {
+                        failed("This older engine exceeded the bounded directory text budget. Update the engine to browse this folder.")
+                        return@launch
+                    }
+                    val window = admitted.window
+                    if (window == null) {
+                        failed("The directory returned duplicate or out-of-folder entry identities. Reopen the folder to obtain a fresh listing.")
                         return@launch
                     }
                     val observed = _state.value.filesystemBrowser
@@ -1996,10 +2014,11 @@ class BkxAppViewModel(
                         else -> observed.navigationHistory.record(ref)
                     }
                     _state.update { current -> current.copy(filesystemBrowser = current.filesystemBrowser.copy(
-                        entries = entries, loading = false, error = null, listedPath = path,
+                        entries = window.entries, loading = false, error = null, listedPath = path,
                         nextOffset = page.nextOffset, listingRevision = sequence, listingTotal = page.total, listingResolvedPath = page.resolvedPath,
                         navigationHistory = nextHistory, loadingPage = null, listingVersion = page.version, projectionLoading = false,
-                        windowStarts = windowPlan.starts, windowPageCount = windowPlan.count)) }
+                        windowStarts = window.plan.starts, windowPageCount = window.plan.count,
+                        legacyWindowed = window.legacyWindowed, legacyIdentities = window.legacyIdentities)) }
                     val latest = _state.value.filesystemBrowser
                     if (!continuation && (!RemovableVolumePolicy.isObservedVolumePath(path) || !latest.catalogRefreshing)) {
                         rememberStorageVisit(StorageLibraryPolicy.folder(path, latest.storageLibraryCatalog))

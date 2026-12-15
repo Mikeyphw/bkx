@@ -431,7 +431,7 @@ func (c *DiskCache[T]) remove(i int) {
 	c.views[len(c.views)-1] = diskSnapshot{}
 	c.views = c.views[:len(c.views)-1]
 }
-func (c *DiskCache[T]) lookup(k Key, offset int, now time.Time, check func() error) ([]T, int, bool, error) {
+func (c *DiskCache[T]) lookup(k Key, offset int, replay bool, now time.Time, check func() error) ([]T, int, bool, error) {
 	for i := len(c.views) - 1; i >= 0; i-- {
 		if now.Sub(c.views[i].accessed) >= lifetime || now.Sub(c.views[i].created) >= diskMaxLifetime {
 			c.remove(i)
@@ -441,7 +441,7 @@ func (c *DiskCache[T]) lookup(k Key, offset int, now time.Time, check func() err
 		if s.key.ID != k.ID {
 			continue
 		}
-		if s.key != k || (!k.Adaptive && offset == 0) || offset >= s.index.total || (k.Adaptive && !s.boundaries[offset]) {
+		if s.key != k || (offset == 0 && !replay) || offset >= s.index.total || (k.Adaptive && !s.boundaries[offset]) {
 			return nil, 0, true, ErrExpired
 		}
 		p, e := readDiskPage[T](s.index, offset, k.Limit, k.Adaptive, check)
@@ -474,7 +474,7 @@ func (c *DiskCache[T]) PageWithReplay(k Key, offset int, replay bool, now time.T
 	}
 	started := time.Now()
 	c.mu.Lock()
-	p, n, found, e := c.lookup(k, offset, now, check)
+	p, n, found, e := c.lookup(k, offset, replay, now, check)
 	if found {
 		c.mu.Unlock()
 		return p, n, e

@@ -71,7 +71,7 @@ class GoNativeGateway(
     override fun isAvailable(): Boolean =
         Build.SUPPORTED_ABIS.any { it == ABI } && runtimeFile().let { it.isFile && it.canExecute() }
 
-    override suspend fun readinessJson(): String = request("readiness")
+    override suspend fun readinessJson(): String = request("readiness", invalidateOnFailure = false)
 
     override suspend fun executeJson(requestJson: String): String = executeCancellableJson(requestJson) { false }
 
@@ -88,7 +88,20 @@ class GoNativeGateway(
                 if (!requestBindings.bind(entry, session.id, superseded)) return cancelledResult()
                 // A bound request must be dispatched to consume any cancellation
                 // recorded before its native execute command arrives.
-                return request("execute", requestJson = requestJson, timeoutMillis = EXECUTE_TIMEOUT_MS, requiredSession = session.id)
+                val isolated = RuntimeRequestFailurePolicy.preserveSharedRuntime(envelope.operation,
+                    (envelope.payload["operation"] as? kotlinx.serialization.json.JsonPrimitive)?.content)
+                try {
+                    return request("execute", requestJson = requestJson, timeoutMillis = EXECUTE_TIMEOUT_MS,
+                        requiredSession = session.id, invalidateOnFailure = !isolated)
+                } catch (error: Exception) {
+                    if (isolated) withContext(NonCancellable) {
+                        // A write may already have reached the original runtime; never reconnect
+                        // or terminate that shared process merely because this request failed.
+                        runCatching { request("cancel", envelope.requestId, timeoutMillis = CANCEL_TIMEOUT_MS,
+                            requiredSession = session.id, invalidateOnFailure = false) }
+                    }
+                    throw error
+                }
             }
             check(stateNamespace == LOCAL_STATE_NAMESPACE && providerStaging != null) { "Provider descriptors require the app-owned engine." }
             val signal = CancellationSignal()

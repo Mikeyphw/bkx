@@ -63,4 +63,103 @@ class IndexedDirectoryProjectionTest {
         check(FilesystemPaginationPolicy.pauseProjection(s,"r","old",42)==null)
         check(FilesystemPaginationPolicy.pauseProjection(s.copy(basketVerificationPending=true),"r","snap",42)==null)
     }
+    @Test fun legacyProjectionRenegotiatesOnlyOnValidFirstPage() {
+        val summary = "Listed 500 of 501 entries in $path. More entries are available."
+        val v1 = page(0, 500, 501, "").copy(version=1)
+        fun fallback(metadata: StructuredDirectoryPage?, offset: Int = 0, previous: Int? = null,
+                     text: String = summary, replay: Boolean = false) =
+            FilesystemPaginationPolicy.legacyProjectionFallback(offset, 500, text, path, true,
+                "snap", null, metadata, wire, previous, replay)
+        check(fallback(null))
+        check(fallback(v1))
+        check(!fallback(v1.copy(snapshotId="foreign")))
+        check(!fallback(v1.copy(version=2)))
+        check(!fallback(null, text="malformed"))
+        check(!fallback(null, previous=2))
+        check(!fallback(null, offset=500))
+        check(!fallback(null, replay=true))
+    }
+    @Test fun legacyAdmissionKeepsBoundAndDoesNotClaimCompleteness() {
+        for (version in 0..1) {
+            var state = FilesystemBrowserUiState(open=true,target=FilesystemSelectionTarget.BackupSource,
+                currentPath=path,listedPath=path,requestId="r",listingVersion=version, listingTotal=6000,
+                listingSnapshotId="snap")
+            val total = 6000
+            fun rows(offset: Int) = (offset until offset+500).map { i ->
+                FilesystemBrowserEntry("$path/entry-$i", "entry-$i", FilesystemEntryKind.File)
+            }
+            for (offset in 0 until total step 500) {
+                val next = (offset+500).takeIf { it < total }
+                val response = FilesystemPaginationPolicy.Page(total,next,path,version)
+                val plan = FilesystemPaginationPolicy.windowPlan(state,offset,offset!=0,false)
+                val window = requireNotNull(FilesystemPaginationPolicy.admitWindow(state,response,offset,offset!=0,plan,rows(offset)).window)
+                check(window.legacyWindowed && window.entries.size <= 2000)
+                check(window.legacyIdentities.size == offset+500)
+                state=state.copy(entries=window.entries, nextOffset=next, windowStarts=window.plan.starts,
+                    windowPageCount=window.plan.count, legacyWindowed=window.legacyWindowed, legacyIdentities=window.legacyIdentities)
+                check(StorageDirectoryViewPolicy.automaticPage(state,options,false)==null)
+                val view=StorageDirectoryViewPolicy.resolve(state,options)
+                check(view.legacyWindowed && view.summary.contains("Global search and ordering unavailable"))
+                check(view.more == (next!=null))
+                check(state.nextPageRequest()?.offset==next)
+                if (offset==2000) {
+                    check(state.entries.none { it.path=="$path/entry-0" })
+                    val duplicate = FilesystemPaginationPolicy.admitWindow(state,response,offset+500,true,
+                        FilesystemPaginationPolicy.windowPlan(state,offset+500,true,false),rows(0))
+                    check(duplicate.window==null) // discarded rows still protected
+                }
+            }
+            check(state.windowStart==4000 && state.previousWindowRequest()==null)
+            check(StorageListingStatusPolicy.resolve(state,StorageDirectoryViewPolicy.resolve(state,options),options).phase==StorageListingPhase.Ready)
+        }
+        val large = FilesystemBrowserEntry("x".repeat(FilesystemPaginationPolicy.MAX_LEGACY_TEXT_CHARS),"x",FilesystemEntryKind.File)
+        check(!FilesystemPaginationPolicy.legacyTextFits(emptyList(),listOf(large)))
+        check(FilesystemPaginationPolicy.legacyTextFits(emptyList(),listOf(large.copy(path="/a"))))
+    }
+    @Test fun smallLegacyDirectoryStillGetsWholeFolderProjection() {
+        val total=3500
+        var s=FilesystemBrowserUiState(open=true, target=FilesystemSelectionTarget.BackupSource,
+            currentPath=path, listedPath=path, requestId="r", listingVersion=1, listingTotal=total, listingSnapshotId="snap")
+        for (offset in 0 until total step 500) {
+            val next=(offset+500).takeIf { it < total }
+            val rows=(offset until offset+500).map { FilesystemBrowserEntry("$path/entry-$it","entry-$it",FilesystemEntryKind.File) }
+            val w=requireNotNull(FilesystemPaginationPolicy.admitWindow(s,FilesystemPaginationPolicy.Page(total,next,path,1),offset,offset!=0,
+                FilesystemPaginationPolicy.windowPlan(s,offset,offset!=0,false),rows).window)
+            check(!w.legacyWindowed && w.entries.size==offset+500)
+            s=s.copy(entries=w.entries,nextOffset=next,windowStarts=w.plan.starts,windowPageCount=w.plan.count,legacyIdentities=w.legacyIdentities)
+            check(StorageDirectoryViewPolicy.automaticPage(s,StorageViewOptions(query="entry-3499"),false)?.offset==next)
+        }
+        val result=StorageDirectoryViewPolicy.resolve(s,StorageViewOptions(query="entry-3499"))
+        check(!result.more && result.entries.single().name=="entry-3499" && !result.legacyWindowed)
+    }
+    @Test fun exactChildMembershipAndImmutableLedgerCancellation() {
+        check(FilesystemPaginationPolicy.immediateChild("$path/file",path))
+        check(!FilesystemPaginationPolicy.immediateChild("$path/folder/file",path))
+        check(!FilesystemPaginationPolicy.immediateChild("/different/file",path))
+        check(FilesystemPaginationPolicy.immediateChild("rclone://drive/root/%20a%20","rclone://drive/root"))
+        check(!FilesystemPaginationPolicy.immediateChild("rclone://drive/root/a%2Fb","rclone://drive/root"))
+        check(!FilesystemPaginationPolicy.immediateChild("rclone://other/root/a","rclone://drive/root"))
+        val first=FilesystemBrowserEntry("$path/a","a",FilesystemEntryKind.File)
+        val ledger=requireNotNull(LegacyDirectoryLedger.empty().append(listOf(first)) {})
+        check(ledger.append(listOf(first.copy(path="/sdcard/a"))) {}==null)
+        check(runCatching { ledger.append(listOf(first.copy(path="$path/b"))) { error("cancelled") } }.isFailure)
+        check(ledger.size==1 && ledger.append(listOf(first.copy(path="$path/b"))) {}?.size==2)
+        val bad=first.copy(path="/other/a")
+        val p=FilesystemPaginationPolicy.Page(1,null,path,2)
+        val s=FilesystemBrowserUiState()
+        check(FilesystemPaginationPolicy.admitWindow(s,p,0,false,FilesystemPaginationPolicy.windowPlan(s,0,false,false),listOf(bad)).window==null)
+    }
+    @Test fun protocolVersionCannotChangeOnContinuation() {
+        val v1 = page(500,1,501,"").copy(version=1)
+        val summary = "Listed 1 of 501 entries in $path."
+        fun read(metadata: StructuredDirectoryPage?, previous: Int, resolved: String?) =
+            FilesystemPaginationPolicy.readPage(500,1,summary,501,path,true,"snap",null,resolved,metadata,"",previous)
+        check(read(null,0,path)?.version == 0)
+        check(read(null,0,null)==null)
+        check(read(null,0,"/changed")==null)
+        check(read(null,1,path)==null)
+        check(read(v1,0,null)==null)
+        check(read(v1,1,path)?.version==1)
+        check(read(v1,2,path)==null)
+    }
 }

@@ -33,6 +33,11 @@ func TestAdaptiveProjectionPagesBoundedAndStable(t *testing.T) {
 	if e != nil || n != 1000 || len(first) < 1 || len(first) >= 500 || !strings.HasPrefix(first[0], "archive-0999") {
 		t.Fatal(len(first), n, e)
 	}
+	// Starting at zero again is not an implicit replay. The caller must
+	// explicitly bind a replay to this snapshot.
+	if _, _, e = c.Page(k, 0, now, nil, capture); !errors.Is(e, ErrExpired) || calls != 1 {
+		t.Fatal("implicit zero-offset replay", e, calls)
+	}
 	// A forged boundary or changed projection cannot expose a page.
 	if _, _, e = c.Page(k, len(first)-1, now, nil, nil); !errors.Is(e, ErrExpired) {
 		t.Fatal(e)

@@ -65,7 +65,7 @@ internal object StorageListingStatusPolicy {
             state.error != null -> if (volume) StorageListingPhase.VolumeListingFailed else StorageListingPhase.ListingFailed
             !canShowEntries(state) -> if (volume) StorageListingPhase.VolumeUnlisted else StorageListingPhase.Unlisted
             view.entries.isNotEmpty() -> StorageListingPhase.Ready
-            view.indexed && (view.more || view.windowStart > 0) -> StorageListingPhase.Ready
+            view.legacyWindowed || (view.indexed && (view.more || view.windowStart > 0)) -> StorageListingPhase.Ready
             view.more -> StorageListingPhase.PartialEmpty
             options.filtered -> StorageListingPhase.FilteredEmpty
             else -> StorageListingPhase.Empty

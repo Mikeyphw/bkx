@@ -38,4 +38,11 @@ class RuntimeRequestBindingsTest {
         assertEquals(null, bindings.activeSession("request"))
         assertEquals(RuntimeRequestBindings.Cancellation.Recorded, bindings.cancel("request"))
     }
+    @Test fun onlyListingAndItsProbeHaveRequestLocalFailurePolicy() {
+        assertTrue(RuntimeRequestFailurePolicy.preserveSharedRuntime("filesystem.list"))
+        assertTrue(RuntimeRequestFailurePolicy.preserveSharedRuntime("storage.route_preflight", "filesystem.list"))
+        assertFalse(RuntimeRequestFailurePolicy.preserveSharedRuntime("storage.route_preflight", "backup.create"))
+        assertFalse(RuntimeRequestFailurePolicy.preserveSharedRuntime("backup.create", "filesystem.list"))
+        assertFalse(RuntimeRequestFailurePolicy.preserveSharedRuntime("storage.route_preflight"))
+    }
 }

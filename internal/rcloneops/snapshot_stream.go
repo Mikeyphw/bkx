@@ -99,7 +99,7 @@ func streamEntries(ctx context.Context, input io.Reader, emit func(Entry) error)
 			if e = json.Unmarshal(raw, &entry); e != nil {
 				return fmt.Errorf("decode remote snapshot: %w", e)
 			}
-			if strings.TrimSpace(entry.Name) == "" || strings.ContainsRune(entry.Path, '\x00') {
+			if strings.TrimSpace(entry.Name) == "" || entry.Path != entry.Name || entry.Path == "." || entry.Path == ".." || strings.ContainsAny(entry.Path, "/\\\x00") {
 				return fmt.Errorf("rclone returned an invalid remote entry")
 			}
 			if entry.Size < 0 {

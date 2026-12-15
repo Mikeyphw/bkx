@@ -63,8 +63,8 @@ internal data class StorageViewOptions(
         }.takeIf { it.toByteArray(Charsets.UTF_8).size <= 4096 }
     }
 }
-internal data class StorageDirectoryView(val entries: List<FilesystemBrowserEntry>, val loadedCount: Int, val more: Boolean, val indexed: Boolean = false, val windowStart: Int = 0, val windowEnd: Int = 0) {
-    val summary: String get() = if (indexed) "${entries.size} displayed · indexed rows $windowStart–$windowEnd of $loadedCount" else if (more) "${entries.size} of $loadedCount loaded entries · More entries available (incomplete)"
+internal data class StorageDirectoryView(val entries: List<FilesystemBrowserEntry>, val loadedCount: Int, val more: Boolean, val indexed: Boolean = false, val windowStart: Int = 0, val windowEnd: Int = 0, val legacyWindowed: Boolean = false) {
+    val summary: String get() = if (legacyWindowed) "${entries.size} displayed · legacy window $windowStart–$windowEnd of $loadedCount · Global search and ordering unavailable" else if (indexed) "${entries.size} displayed · indexed rows $windowStart–$windowEnd of $loadedCount" else if (more) "${entries.size} of $loadedCount loaded entries · More entries available (incomplete)"
         else "${entries.size} of $loadedCount entries · All pages loaded"
 }
 
@@ -76,7 +76,7 @@ internal object StorageDirectoryViewPolicy {
     /** Only dispatch another page when the current view needs a complete directory and the
      * user has not paused loading. Stale/invalid/removable states never produce a request. */
     fun automaticPage(state: FilesystemBrowserUiState, options: StorageViewOptions, paused: Boolean) =
-        if (state.listingVersion != 2 && options.requiresCompleteListing && !paused && StorageListingStatusPolicy.canShowEntries(state)) state.nextPageRequest() else null
+        if (state.listingVersion != 2 && !state.legacyWindowed && options.requiresCompleteListing && !paused && StorageListingStatusPolicy.canShowEntries(state)) state.nextPageRequest() else null
 
     fun resolve(state: FilesystemBrowserUiState, options: StorageViewOptions, deferPartial: Boolean = false, checkActive: () -> Unit = {}): StorageDirectoryView {
         if (!StorageListingStatusPolicy.canShowEntries(state)) {
@@ -90,10 +90,15 @@ internal object StorageDirectoryViewPolicy {
             return StorageDirectoryView(state.entries, total, state.nextOffset != null, true, state.windowStart, state.nextOffset ?: total)
         }
         // Do not repeatedly sort/filter an expanding directory during automatic scanning.
-        if (deferPartial && state.nextOffset != null) return StorageDirectoryView(emptyList(), state.entries.size, true)
+        if (deferPartial && !state.legacyWindowed && state.nextOffset != null) return StorageDirectoryView(emptyList(), state.entries.size, true)
+        fun localView(rows: List<FilesystemBrowserEntry>): StorageDirectoryView = if (state.legacyWindowed) {
+            val total = state.listingTotal ?: 0
+            StorageDirectoryView(rows, total, state.nextOffset != null, windowStart = state.windowStart,
+                windowEnd = state.nextOffset ?: total, legacyWindowed = true)
+        } else StorageDirectoryView(rows, state.entries.size, state.nextOffset != null)
         // The unfiltered original-order view needs no copy or sort of loaded entries.
         if (!options.filtered && options.sort == StorageSort.Listing && !options.foldersFirst) {
-            return StorageDirectoryView(state.entries, state.entries.size, state.nextOffset != null)
+            return localView(state.entries)
         }
         checkActive()
         val query = options.query.trim()
@@ -123,7 +128,7 @@ internal object StorageDirectoryViewPolicy {
             }
         }
         checkActive()
-        return StorageDirectoryView(ordered, state.entries.size, state.nextOffset != null)
+        return localView(ordered)
     }
 
     private fun direction(value: Int, descending: Boolean): Int = if (descending) -value.sign() else value.sign()

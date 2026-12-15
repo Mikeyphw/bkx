@@ -54,7 +54,7 @@ class RootBkxServiceClient(
         } ?: false
     }
 
-    suspend fun readinessJson(): String = call(READINESS_TIMEOUT_MS) { it.readinessJson() }
+    suspend fun readinessJson(): String = call(READINESS_TIMEOUT_MS, invalidateOnFailure = false) { it.readinessJson() }
 
     suspend fun chrootctlReadinessJson(): String = call(CHROOTCTL_READINESS_TIMEOUT_MS) {
         it.chrootctlReadinessJson()
@@ -194,7 +194,9 @@ class RootBkxServiceClient(
         val request = com.mikeyphw.bkx.android.core.bridge.BridgeJson.json.decodeFromString(
             com.mikeyphw.bkx.android.core.bridge.BridgeRequestEnvelope.serializer(), requestJson)
         if (superseded()) return@withLock routeResult(request.requestId, com.mikeyphw.bkx.android.core.bridge.BridgeResultStatus.Cancelled)
-        call(EXECUTE_TIMEOUT_MS) { service ->
+        val isolated = com.mikeyphw.bkx.android.embedded.RuntimeRequestFailurePolicy.preserveSharedRuntime(request.operation,
+            (request.payload["operation"] as? kotlinx.serialization.json.JsonPrimitive)?.content)
+        call(EXECUTE_TIMEOUT_MS, invalidateOnFailure = !isolated) { service ->
             val committed = synchronized(routeLock) {
                 if (superseded()) false else { check(routeRequests.put(request.requestId, service) == null); true }
             }
@@ -281,6 +283,7 @@ class RootBkxServiceClient(
 
     private suspend fun call(
         timeoutMs: Long,
+        invalidateOnFailure: Boolean = true,
         block: (IBkxRootEngineService) -> String,
     ): String = try {
         withTimeout(timeoutMs) {
@@ -293,13 +296,13 @@ class RootBkxServiceClient(
                     block(service)
                 } catch (error: Throwable) {
                     if (error is CancellationException) throw error
-                    invalidate()
+                    if (invalidateOnFailure) invalidate(service.asBinder())
                     throw error
                 }
             }
         }
     } catch (error: TimeoutCancellationException) {
-        invalidate()
+        if (invalidateOnFailure) invalidate()
         throw IllegalStateException("BKX root service call timed out.", error)
     }
 

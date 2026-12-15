@@ -282,7 +282,7 @@
     <string name="bkx_picker_past_30_days_ea8721e">Past 30 days</string>
     <string name="bkx_picker_past_7_days_8a28e5f">Past 7 days</string>
     <string name="bkx_picker_path_62fa5a5">Path</string>
-    <string name="bkx_picker_pause_after_current_page_ac6f9b3">Pause loading</string>
+    <string name="bkx_picker_pause_after_current_page_ac6f9b3">Pause</string>
     <string name="bkx_picker_permission_was_observed_not_successful_provider_b17c812">Permission was observed, not successful provider access.</string>
     <string name="bkx_picker_persistent_access_possible_7f2cdb6">Persistent access possible</string>
     <string name="bkx_picker_persistent_access_required_5b7311b">Persistent access required</string>
@@ -442,4 +442,8 @@
     <string name="bkx_picker_invalid_projection">Search or filter exceeds the supported limits. Edit or clear it.</string>
     <string name="bkx_picker_projection_paused">Search and ordering paused. Resume to rebuild the complete index.</string>
     <string name="bkx_picker_resume_projection">Resume search and ordering</string>
+    <string name="bkx_picker_legacy_directory_limit">Older engine: search and ordering apply only to the current window. Update the engine for global directory search and sorting.</string>
+    <string name="bkx_picker_legacy_text_limit">This older engine exceeded the bounded directory text budget. Update the engine to browse this folder.</string>
+    <string name="bkx_picker_legacy_restart">Restart from first page</string>
+    <string name="bkx_picker_fmt_legacy_window">%1$s displayed · legacy window %2$s–%3$s of %4$s reported entries</string>
 </resources>

@@ -194,6 +194,32 @@ data class FilesystemPageRequest(val requestId: String, val path: String, val sh
 object FilesystemPaginationPolicy {
     const val PAGE_SIZE = 500
     const val MAX_INDEXED_ENTRIES = 500_000
+    // Older engines have no bounded global projection. Preserve their exact complete
+    // view for small folders; never accumulate an unbounded prefix or claim it is complete.
+    const val MAX_LEGACY_ROWS = 4_000
+    const val MAX_LEGACY_TEXT_CHARS = 4 * 1024 * 1024
+
+    fun legacyTextFits(previous: List<FilesystemBrowserEntry>, page: List<FilesystemBrowserEntry>, checkActive: () -> Unit = {}): Boolean {
+        var remaining = MAX_LEGACY_TEXT_CHARS.toLong()
+        for (rows in listOf(previous, page)) for (row in rows) {
+            checkActive()
+            remaining -= row.path.length.toLong() + row.name.length
+            if (remaining < 0) return false
+        }
+        return true
+    }
+
+    /** A new-generation projection can meet a replaced/older runtime. Only a valid,
+     * unprojected first response permits renegotiation. Never reuse its rows, fall back
+     * on a malformed v2 response, or downgrade an existing snapshot continuation. */
+    fun legacyProjectionFallback(offset: Int, received: Int, summary: String, requestedPath: String,
+        showHidden: Boolean, snapshotId: String?, mountIdentity: String?, metadata: StructuredDirectoryPage?,
+        projection: String, previousVersion: Int?, replay: Boolean): Boolean =
+        offset == 0 && !replay && previousVersion == null && projection.isNotEmpty() &&
+            (metadata == null || metadata.version == 1) &&
+            readPage(0, received, summary, null, requestedPath, showHidden, snapshotId, mountIdentity,
+                null, metadata)?.version?.let { it in 0..1 } == true
+
     private val countPrefix = Regex("^Listed ([0-9]+) of ([0-9]+) (entries in |remote entries\\.)")
     data class Page(val total: Int, val nextOffset: Int?, val resolvedPath: String? = null, val version: Int = 0)
 
@@ -202,8 +228,11 @@ object FilesystemPaginationPolicy {
         showHidden: Boolean, snapshotId: String?, mountIdentity: String?, previousResolvedPath: String?,
         metadata: StructuredDirectoryPage?, projection: String = "", previousVersion: Int? = null, replay: Boolean = false): Page? {
         if (metadata == null) {
-            if (previousResolvedPath != null || projection.isNotEmpty() || replay || previousVersion == 2) return null // no protocol downgrade mid-generation
-            return page(offset, received, summary, previousTotal, requestedPath)
+            if (projection.isNotEmpty() || replay || (previousVersion != null && previousVersion != 0) ||
+                (offset > 0 && (previousVersion != 0 || previousResolvedPath == null))) return null
+            return page(offset, received, summary, previousTotal, requestedPath)?.takeIf {
+                it.total <= MAX_INDEXED_ENTRIES && (previousResolvedPath == null || it.resolvedPath == previousResolvedPath)
+            }
         }
         // Mixing a legacy first page with a structured continuation would leave the
         // actual enumerated directory of the first page unbound. Require a refresh.
@@ -230,7 +259,10 @@ object FilesystemPaginationPolicy {
                 ((offset > 0 || replay) && previousTotal == null) ||
                 (previousTotal != null && previousTotal != metadata.total)) return null
             offset + received
-        } else checkedEnd(offset, received, metadata.total, previousTotal) ?: return null
+        } else {
+            if (metadata.total > MAX_INDEXED_ENTRIES) return null
+            checkedEnd(offset, received, metadata.total, previousTotal) ?: return null
+        }
         if (metadata.hasMore != (end < metadata.total)) return null
         return Page(metadata.total, end.takeIf { it < metadata.total }, metadata.resolvedPath, metadata.version)
     }
@@ -267,7 +299,26 @@ object FilesystemPaginationPolicy {
         if (remote) {
             if (tail.isNotEmpty()) return null
         } else if (!tail.startsWith('/') || !tail.endsWith('.') || tail.length < 2) return null
-        return Page(total, end.takeIf { it < total })
+        // The textual protocol is inherently weaker. When the path is known, bind
+        // the actual enumerated path for this generation and reject changes later.
+        val resolved = requestedPath?.let { if (remote) it else tail.dropLast(1) }
+        return Page(total, end.takeIf { it < total }, resolved)
+    }
+
+    /** Listing authority is confined to one directory, not just the picker target.
+     * Compare decoded remote URI segments and the exact enumerated local parent. */
+    fun immediateChild(path: String, directory: String): Boolean {
+        if (directory.startsWith("rclone://", ignoreCase = true)) {
+            val parent = runCatching { java.net.URI(directory.replace(" ", "%20")) }.getOrNull() ?: return false
+            val child = runCatching { java.net.URI(path.replace(" ", "%20")) }.getOrNull() ?: return false
+            if (!child.scheme.equals(parent.scheme, ignoreCase = true) || child.rawAuthority != parent.rawAuthority ||
+                child.rawQuery != null || child.rawFragment != null) return false
+            val prefix = parent.path.orEmpty().trimEnd('/') + "/"
+            val relative = child.path.orEmpty().takeIf { it.startsWith(prefix) }?.removePrefix(prefix) ?: return false
+            return relative.isNotEmpty() && relative !in listOf(".", "..") && '/' !in relative && '\\' !in relative
+        }
+        return path.startsWith('/') && path != "/" && path.substringAfterLast('/').isNotEmpty() &&
+            path.substringBeforeLast('/').ifEmpty { "/" } == directory.trimEnd('/').ifEmpty { "/" }
     }
 
     data class WindowPlan(val replace: Boolean, val starts: List<Int>, val count: Int)
@@ -275,10 +326,41 @@ object FilesystemPaginationPolicy {
      * without a fresh response bound to the same immutable index. */
     fun windowPlan(state: FilesystemBrowserUiState, offset: Int, continuation: Boolean, replay: Boolean): WindowPlan = when {
         !continuation -> WindowPlan(true, listOf(0), 1)
-        state.listingVersion != 2 -> WindowPlan(false, listOf(0), 1)
+        state.listingVersion != 2 -> if (state.legacyWindowed && state.windowPageCount >= state.windowCapacity)
+            WindowPlan(true, listOf(offset), 1) else WindowPlan(false, state.windowStarts, state.windowPageCount + 1)
         replay -> WindowPlan(true, state.windowStarts.dropLast(1), 1)
         state.windowPageCount >= state.windowCapacity -> WindowPlan(true, state.windowStarts + offset, 1)
         else -> WindowPlan(false, state.windowStarts, state.windowPageCount + 1)
+    }
+
+    data class AdmittedWindow(val entries: List<FilesystemBrowserEntry>, val plan: WindowPlan,
+        val legacyWindowed: Boolean, val legacyIdentities: LegacyDirectoryLedger)
+    data class Admission(val window: AdmittedWindow? = null, val textExceeded: Boolean = false)
+
+    /** A legacy engine can supply sequential fixed pages, but not an immutable globally
+     * projected index. Keep full local projection for small folders and bounded forward
+     * windows otherwise. All admitted identities remain covered across discarded windows.
+     * The bounded digest ledger is a conservative duplicate detector, not a storage grant. */
+    fun admitWindow(browser: FilesystemBrowserUiState, page: Page, offset: Int, continuation: Boolean,
+        plan: WindowPlan, pageEntries: List<FilesystemBrowserEntry>, checkActive: () -> Unit = {}): Admission {
+        if (page.resolvedPath != null && pageEntries.any { checkActive(); !immediateChild(it.path, page.resolvedPath) }) return Admission()
+        var effectivePlan = plan
+        var old = if (plan.replace) emptyList() else browser.entries
+        var windowed = false
+        var ledger = LegacyDirectoryLedger.empty()
+        if (page.version != 2) {
+            ledger = (if (continuation) browser.legacyIdentities else ledger).append(pageEntries, checkActive)
+                ?: return Admission()
+            windowed = (continuation && browser.legacyWindowed) || page.total > MAX_LEGACY_ROWS
+            if (!legacyTextFits(emptyList(), pageEntries, checkActive)) return Admission(textExceeded = true)
+            if (!legacyTextFits(old, pageEntries, checkActive)) {
+                windowed = true
+                effectivePlan = WindowPlan(true, listOf(offset), 1)
+                old = emptyList()
+            }
+        }
+        val entries = merge(old, pageEntries, checkActive) ?: return Admission()
+        return Admission(AdmittedWindow(entries, effectivePlan, windowed, ledger))
     }
 
     fun pauseProjection(state: FilesystemBrowserUiState, requestId: String, snapshotId: String, revision: Long): FilesystemBrowserUiState? =
@@ -345,6 +427,47 @@ internal class PagedFilesystemEntries private constructor(
     override fun iterator(): Iterator<FilesystemBrowserEntry> = chunks.asSequence().flatMap { it.rows.asSequence() }.iterator()
 }
 
+/** Compact immutable ledger for legacy paging. A 128-bit SHA-256 prefix binds each
+ * admitted comparison key; collisions fail closed. Two longs per identity, at most
+ * 500,000 identities (8 MB primitive storage); no old path or metadata objects retained.
+ * Build on the background dispatcher; cancellation leaves the old ledger untouched. */
+class LegacyDirectoryLedger private constructor(private val words: LongArray) {
+    val size: Int get() = words.size / 2
+    companion object { fun empty() = LegacyDirectoryLedger(LongArray(0)) }
+    private data class Digest(val first: Long, val second: Long) : Comparable<Digest> {
+        override fun compareTo(other: Digest): Int = first.compareTo(other.first).takeIf { it != 0 }
+            ?: second.compareTo(other.second)
+    }
+    fun append(rows: List<FilesystemBrowserEntry>, checkActive: () -> Unit): LegacyDirectoryLedger? {
+        if (rows.isEmpty()) return this
+        if (rows.size > FilesystemPaginationPolicy.MAX_INDEXED_ENTRIES - size) return null
+        val sha = java.security.MessageDigest.getInstance("SHA-256")
+        val additions = rows.map { row ->
+            checkActive()
+            val bytes = java.nio.ByteBuffer.wrap(sha.digest(StoragePathIdentity.key(row.path).toByteArray(Charsets.UTF_8)))
+            Digest(bytes.long, bytes.long)
+        }.sorted()
+        for (i in 1 until additions.size) if (additions[i] == additions[i - 1]) return null
+        val combined = LongArray(words.size + 2 * additions.size)
+        var a = 0; var b = 0; var out = 0
+        while (a < words.size || b < additions.size) {
+            if (out % 512 == 0) checkActive()
+            val next = additions.getOrNull(b)
+            val comparison = if (a == words.size) 1 else if (next == null) -1 else
+                words[a].compareTo(next.first).takeIf { it != 0 } ?: words[a+1].compareTo(next.second)
+            if (comparison == 0) return null
+            if (comparison < 0) {
+                combined[out++] = words[a++]; combined[out++] = words[a++]
+            } else {
+                val added = requireNotNull(next)
+                combined[out++] = added.first; combined[out++] = added.second; b++
+            }
+        }
+        checkActive()
+        return LegacyDirectoryLedger(combined)
+    }
+}
+
 data class FilesystemBrowserUiState(
     val open: Boolean = false,
     val target: FilesystemSelectionTarget? = null,
@@ -380,6 +503,8 @@ data class FilesystemBrowserUiState(
     // History holds only confirmed raw offsets, not discarded entry objects.
     val windowStarts: List<Int> = listOf(0),
     val windowPageCount: Int = 0,
+    val legacyWindowed: Boolean = false,
+    val legacyIdentities: LegacyDirectoryLedger = LegacyDirectoryLedger.empty(),
 ) {
     val currentVolume: StorageCatalogEntry? get() = RemovableVolumePolicy.containingMount(currentPath, storageCatalog)
     val storageEndpoint: StorageEndpoint? get() = currentVolume?.endpoint?.takeIf {

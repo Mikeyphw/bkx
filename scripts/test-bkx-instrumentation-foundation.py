@@ -96,11 +96,24 @@ class NativeFoundationTests(unittest.TestCase):
                 V.members(a,edition,abi)
 
     def test_badging_identity(self):
-        app="package: name='com.mikeyphw.bkx.android.instrumentation'\napplication-debuggable\n"
-        test="package: name='com.mikeyphw.bkx.android.instrumentation.test'\ninstrumentation: name='androidx.test.runner.AndroidJUnitRunner' targetPackage='com.mikeyphw.bkx.android.instrumentation'\n"
-        self.assertEqual(V.check_badging(app,test,'x86_64'),V.PACKAGE+'.instrumentation')
-        for a,b,abi in [(app,test,'arm64-v8a'),(app,test.replace('AndroidJUnitRunner','Other'),'x86_64'),(app.replace('application-debuggable',''),test,'x86_64')]:
-            with self.assertRaises(ValueError): V.check_badging(a,b,abi)
+        for abi in ('arm64-v8a', 'x86_64'):
+            package = V.PACKAGE + ('.instrumentation' if abi == 'x86_64' else '')
+            app = f"package: name='{package}'\napplication-debuggable\n"
+            test = f"package: name='{package}.test'\n"
+            node = f'    E: instrumentation (line=8)\n      A: android:targetPackage(0x01010021)="{package}" (Raw: "{package}")\n      A: android:name(0x01010003)="{V.RUNNER}" (Raw: "{V.RUNNER}")\n'
+            manifest = 'N: android=http://schemas.android.com/apk/res/android\n  E: manifest (line=2)\n' + node
+            self.assertEqual(V.check_badging(app,test,abi,manifest),package)
+            # Badging alone, even with a plausible runner line, is not proof.
+            fake = test + f"instrumentation: name='{V.RUNNER}' targetPackage='{package}'\n"
+            for bad in ('', manifest.replace(V.RUNNER,'Other'), manifest.replace(package,'foreign'),
+                        manifest+node, manifest.replace('android:name','android:label'),
+                        manifest.replace(' (Raw: "'+package+'")',' (Raw: "foreign")'),
+                        manifest + node.splitlines()[-1]+'\n',
+                        manifest.replace('    E: instrumentation','    E: application (line=5)\n      E: instrumentation')):
+                with self.subTest(abi=abi,bad=bad), self.assertRaises(ValueError):
+                    V.check_badging(app,fake,abi,bad)
+            for a,b in ((app.replace('application-debuggable',''),test),(app,test.replace('.test','.wrong'))):
+                with self.assertRaises(ValueError): V.check_badging(a,b,abi,manifest)
 
     def test_metadata(self):
         text='fixture: go1.27.2\n\tbuild\tGOOS=android\n\tbuild\tGOARCH=amd64\n\tbuild\tCGO_ENABLED=1\n\tbuild\t-buildmode=pie\n'

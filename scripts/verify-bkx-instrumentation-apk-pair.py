@@ -140,15 +140,51 @@ def inspect_native(apk, edition, abi, lock_path, generated=None):
         return hashes
 
 
-def check_badging(app_text, test_text, abi):
+def check_instrumentation_manifest(xml, package):
+    # Legacy aapt badging does not promise instrumentation metadata. Read the
+    # compiled manifest tree, requiring one direct manifest child and literals.
+    elements = []
+    stack = []
+    for line in xml.splitlines():
+        node = re.fullmatch(r'( *)E: ([^ ]+) \(line=\d+\)', line)
+        if node:
+            depth, name = len(node[1]), node[2]
+            while stack and stack[-1][0] >= depth:
+                stack.pop()
+            item = (depth, name, {})
+            if name == 'instrumentation':
+                require(len(stack) == 1 and stack[0][1] == 'manifest', 'Unexpected instrumentation nesting')
+                elements.append(item[2])
+            stack.append(item)
+            continue
+        if not stack or stack[-1][1] != 'instrumentation':
+            continue
+        attr = re.match(r'( *)A: android:(name|targetPackage)(?:\(0x[0-9a-fA-F]+\))?=', line)
+        if not attr:
+            continue
+        require(len(attr[1]) > stack[-1][0], 'Malformed instrumentation attribute depth')
+        field = attr[2]
+        literal = re.fullmatch(r'"([^"\r\n]+)"(?: \(Raw: "([^"\r\n]+)"\))?', line[attr.end():])
+        require(literal and (literal[2] is None or literal[1] == literal[2]), 'Nonliteral instrumentation attribute')
+        values = stack[-1][2]
+        require(field not in values, 'Duplicate instrumentation attribute')
+        values[field] = literal[1]
+    require(elements == [{'name': RUNNER, 'targetPackage': package}], 'Instrumentation runner or target mismatch')
+
+
+def check_badging(app_text, test_text, abi, test_manifest):
     package = PACKAGE + ('.instrumentation' if abi == 'x86_64' else '')
     pattern = r"^package: name='([^']+)'"
     require(re.findall(pattern, app_text, re.M) == [package], 'Application identity mismatch')
     require(re.findall(pattern, test_text, re.M) == [package + '.test'], 'Test package identity mismatch')
-    require(re.findall(r"^instrumentation: name='([^']+)' targetPackage='([^']+)'", test_text, re.M) == [(RUNNER, package)], 'Instrumentation runner or target mismatch')
+    check_instrumentation_manifest(test_manifest, package)
     require(re.search(r'^application-debuggable\s*$', app_text, re.M), 'Application must be a debug candidate')
     return package
 
+
+def check_apk_identity(aapt, app, test, abi):
+    return check_badging(run(aapt, 'dump', 'badging', app), run(aapt, 'dump', 'badging', test), abi,
+                         run(aapt, 'dump', 'xmltree', test, 'AndroidManifest.xml'))
 
 def cert(tool, apk):
     out = run(tool, 'verify', '--verbose', '--print-certs', apk)
@@ -162,7 +198,7 @@ def verify(args):
     tree = run('git', '-C', ROOT, 'rev-parse', 'HEAD^{tree}').strip()
     for path in (args.app, args.test):
         require(path.is_file() and not path.is_symlink(), 'Missing or nonregular APK')
-    package = check_badging(run(args.aapt, 'dump', 'badging', args.app), run(args.aapt, 'dump', 'badging', args.test), args.abi)
+    package = check_apk_identity(args.aapt, args.app, args.test, args.abi)
     app_cert, test_cert = cert(args.apksigner, args.app), cert(args.apksigner, args.test)
     require(app_cert == test_cert, 'App/test signer mismatch')
     lock = ROOT / 'config/bclone-android-source.lock'

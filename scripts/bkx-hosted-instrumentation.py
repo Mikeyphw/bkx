@@ -280,8 +280,7 @@ def pair_receipt(folder, edition, bind, tools=None):
         require(hashes == r['native_sha256'], 'Native member byte identity mismatch')
     if tools is not None:
         aapt, signer = (tools / n for n in ('aapt','apksigner'))
-        require(PAIR['check_badging'](PAIR['run'](aapt,'dump','badging',folder/'app.apk'),
-                PAIR['run'](aapt,'dump','badging',folder/'test.apk'),'x86_64') == PACKAGE, 'Package identity mismatch')
+        require(PAIR['check_apk_identity'](aapt,folder/'app.apk',folder/'test.apk','x86_64') == PACKAGE, 'Package identity mismatch')
         for name in ('app.apk','test.apk'):
             require(PAIR['cert'](signer,folder/name) == r['signing_certificate_sha256'], 'Signer mismatch')
     return r

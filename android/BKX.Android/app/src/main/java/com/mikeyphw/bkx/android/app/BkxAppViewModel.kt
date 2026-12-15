@@ -441,6 +441,7 @@ class BkxAppViewModel(
     ),
     private val storageCatalogProvider: suspend (BackendReadiness) -> List<StorageCatalogEntry> = { emptyList() },
     private val storageLibraryStore: StorageLibraryStore? = null,
+    private val pickerPreferenceStore: com.mikeyphw.bkx.android.core.files.PickerPreferenceStore? = null,
 ) : ViewModel() {
     private val checkBackendReadiness = CheckBackendReadinessUseCase(backendPort)
     private val operationProgressTracker = OperationProgressTracker()
@@ -454,8 +455,8 @@ class BkxAppViewModel(
     private val requestSequence = AtomicLong(0L)
     private val readinessSequence = AtomicLong(0L)
     private val storageCatalogSequence = AtomicLong(0L)
-    // Presentation preference retained across picker requests in this ViewModel.
-    private var filesystemShowHiddenPreference = true
+    // Durable presentation preference; the store is optional in headless ViewModel tests.
+    private var filesystemShowHiddenPreference = pickerPreferenceStore?.showHidden() ?: true
     private val filesystemPickerSequence = AtomicLong(0L)
     private val filesystemListingSequence = AtomicLong(0L)
     private var filesystemPresentationJob: Job? = null
@@ -707,6 +708,7 @@ class BkxAppViewModel(
                 if (browser.open && browser.currentPath.isNotBlank() && !browser.volumeVerificationPending &&
                     !(browser.catalogRefreshing && RemovableVolumePolicy.isObservedVolumePath(browser.currentPath))) {
                     filesystemShowHiddenPreference = !browser.showHidden
+                    pickerPreferenceStore?.setShowHidden(filesystemShowHiddenPreference)
                     // Invalidate the old listing before requesting a differently filtered page.
                     invalidateFilesystemListing()
                     _state.update { current -> current.copy(filesystemBrowser = current.filesystemBrowser.copy(
@@ -722,6 +724,7 @@ class BkxAppViewModel(
             is BkxHomeEvent.ForgetStorageVisit -> if (storageRequestActive(event.requestId)) changeStorageLibrary { it.forget(event.ref) }
             is BkxHomeEvent.ClearStorageVisits -> if (storageRequestActive(event.requestId)) changeStorageLibrary { it.clearRecent() }
             BkxHomeEvent.CloseFilesystemBrowser -> {
+                pickerPreferenceStore?.clearInterrupted(_state.value.filesystemBrowser.requestId)
                 filesystemPickerSequence.incrementAndGet()
                 invalidateFilesystemListing()
                 _state.update { it.copy(filesystemBrowser = FilesystemBrowserUiState()) }
@@ -777,6 +780,7 @@ class BkxAppViewModel(
 
 
     private fun navigate(transform: (BkxHomeUiState) -> BkxHomeUiState) {
+        pickerPreferenceStore?.clearInterrupted(_state.value.filesystemBrowser.requestId)
         val generation = routeSequence.incrementAndGet()
         filesystemPickerSequence.incrementAndGet()
         invalidateFilesystemListing()
@@ -1491,6 +1495,7 @@ class BkxAppViewModel(
         if (target.editor != !editorKey.isNullOrBlank()) return
         val boundary = GoogleDriveRcloneConfig.rootUri.takeIf { target == FilesystemSelectionTarget.RepositoryManagedDrive }
         if (boundary != null && !_state.value.googleDrive.connected) return
+        pickerPreferenceStore?.clearInterrupted(_state.value.filesystemBrowser.requestId)
         val path = StoragePickerPolicy.initialBrowsePath(target, initialPath, boundary)
         val folderOnlyOverride = if (target == FilesystemSelectionTarget.TransferSource && _state.value.transfer.draft.mode == com.mikeyphw.bkx.android.core.transfer.TransferMode.Sync) true else null
         filesystemPickerSequence.incrementAndGet()
@@ -1499,7 +1504,7 @@ class BkxAppViewModel(
             current.copy(editorStorageSelection = null, filesystemBrowser = FilesystemBrowserUiState(
                 open = true, target = target, currentPath = path, loading = path.isNotEmpty(), folderOnlyOverride = folderOnlyOverride,
                 showHidden = filesystemShowHiddenPreference,
-                requestId = nextRequestId("storage-picker"), editorKey = editorKey, boundary = boundary,
+                requestId = "storage-picker-${java.util.UUID.randomUUID()}", editorKey = editorKey, boundary = boundary,
             ))
         }
         readStorageLibrary()
@@ -1915,6 +1920,7 @@ class BkxAppViewModel(
                 filesystemBasketValidationJob = null
                 invalidateFilesystemListing()
                 onEvent(BkxHomeEvent.UpdateBackupDraft(next))
+                pickerPreferenceStore?.clearInterrupted(batch.requestId)
                 _state.update { it.copy(filesystemBrowser = FilesystemBrowserUiState()) }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) {
@@ -3163,6 +3169,7 @@ class BkxAppViewModelFactory(
     private val chrootctlImportCoordinator: ChrootctlImportCoordinator? = null,
     private val storageCatalogProvider: suspend (BackendReadiness) -> List<StorageCatalogEntry> = { emptyList() },
     private val storageLibraryStore: StorageLibraryStore? = null,
+    private val pickerPreferenceStore: com.mikeyphw.bkx.android.core.files.PickerPreferenceStore? = null,
 ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -3185,6 +3192,7 @@ class BkxAppViewModelFactory(
                 operationCoordinator = operationCoordinator,
                 storageCatalogProvider = storageCatalogProvider,
                 storageLibraryStore = storageLibraryStore,
+                pickerPreferenceStore = pickerPreferenceStore,
             ) as T
         }
         throw IllegalArgumentException("Unsupported ViewModel class: ${modelClass.name}")

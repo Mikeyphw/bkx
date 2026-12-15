@@ -48,11 +48,13 @@ import com.mikeyphw.bkx.android.feature.more.MoreScreen
 @Composable
 fun BkxAndroidApp(viewModel: BkxAppViewModel) {
     val state by viewModel.state.collectAsState()
+    val context = LocalContext.current
+    val pickerPreferences = remember(context.applicationContext) { com.mikeyphw.bkx.android.app.store.SharedPreferencesPickerStore(context) }
     BkxTheme(
         appearance = state.settings.appearance,
         dynamicColor = state.settings.dynamicColor,
     ) {
-        BkxProductApp(state = state, onEvent = viewModel::onEvent)
+        BkxProductApp(state = state, onEvent = viewModel::onEvent, pickerPreferences = pickerPreferences)
     }
 }
 
@@ -60,6 +62,7 @@ fun BkxAndroidApp(viewModel: BkxAppViewModel) {
 fun BkxProductApp(
     state: BkxHomeUiState,
     onEvent: (BkxHomeEvent) -> Unit,
+    pickerPreferences: com.mikeyphw.bkx.android.core.files.PickerPreferenceStore? = null,
 ) {
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
@@ -156,7 +159,7 @@ fun BkxProductApp(
         FilesystemBrowserDialog(state.filesystemBrowser, ::dispatch, providerBusy = state.providerImportInProgress,
             storageLibrary = state.storageLibrary, storageLibraryReady = state.storageLibraryReady,
             storageLibraryError = state.storageLibraryError, operationStates = state.recentRuns.map { it.status.name },
-            backupDraft = state.backupPlanning.draft)
+            backupDraft = state.backupPlanning.draft, pickerPreferences = pickerPreferences)
     }
 }
 

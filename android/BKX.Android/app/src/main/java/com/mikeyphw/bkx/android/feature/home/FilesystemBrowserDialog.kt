@@ -10,6 +10,13 @@ import com.mikeyphw.bkx.android.core.files.NativeBackupBatch
 import com.mikeyphw.bkx.android.core.files.NativeBackupBatchPolicy
 import com.mikeyphw.bkx.android.core.files.FilesystemBrowserEntry
 import com.mikeyphw.bkx.android.core.files.NativeSelectionBasket
+import com.mikeyphw.bkx.android.core.files.PickerDisplayPreferences
+import com.mikeyphw.bkx.android.core.files.PickerPreferenceStore
+import com.mikeyphw.bkx.android.core.files.PickerRecoveryCodec
+import com.mikeyphw.bkx.android.core.files.PickerInterruptedSession
+import com.mikeyphw.bkx.android.core.files.PickerRecoveredSource
+import com.mikeyphw.bkx.android.core.files.FilesystemEntryKind
+import com.mikeyphw.bkx.android.core.files.FilesystemSelectionTarget
 import androidx.compose.foundation.layout.heightIn
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -77,6 +84,7 @@ fun FilesystemBrowserDialog(
     storageLibraryError: String? = null,
     operationStates: List<String> = emptyList(),
     backupDraft: BackupPlanDraft? = null,
+    pickerPreferences: PickerPreferenceStore? = null,
 ) {
     // Register both launchers even when the dialog is closed, so stale activity results can be
     // discarded by request identity rather than accidentally delivered to a newly opened picker.
@@ -153,11 +161,11 @@ fun FilesystemBrowserDialog(
         externalScanComplete = true
     }
     var newFolderName by remember(state.requestId, state.currentPath) { mutableStateOf("") }
-    var manualPath by rememberSaveable(state.requestId, state.currentPath) { mutableStateOf(state.currentPath) }
-    var locationsRequested by rememberSaveable(state.requestId) { mutableStateOf(state.currentPath.isBlank()) }
-    var showManual by rememberSaveable(state.requestId) { mutableStateOf(false) }
-    var locationPageName by rememberSaveable(state.requestId) { mutableStateOf(StorageLocationPage.Main.name) }
-    val locationPage = StorageLocationPage.valueOf(locationPageName)
+    var manualPath by key(state.requestId, state.currentPath) { rememberSaveable { mutableStateOf(state.currentPath) } }
+    var locationsRequested by key(state.requestId) { rememberSaveable { mutableStateOf(state.currentPath.isBlank()) } }
+    var showManual by key(state.requestId) { rememberSaveable { mutableStateOf(false) } }
+    var locationPageName by key(state.requestId) { rememberSaveable { mutableStateOf(StorageLocationPage.Main.name) } }
+    val locationPage = StorageLocationPage.entries.firstOrNull { it.name == locationPageName } ?: StorageLocationPage.Main
     fun openLocationPage(page: StorageLocationPage) { locationPageName = page.name }
     var repairRef by remember(state.requestId) { mutableStateOf<StorageLocationRef?>(null) }
     var diagnosticCopyResult by remember(state.requestId) { mutableStateOf<String?>(null) }
@@ -170,11 +178,21 @@ fun FilesystemBrowserDialog(
         onEvent(BkxHomeEvent.PinStorageLocation(state.requestId, providerUri, pendingRepair, if (providerUri == null) currentRef else null))
         repairRef = null
     }
-    var batchMode by remember(state.requestId, target) { mutableStateOf(false) }
-    var batchEntries by remember(state.requestId, target) { mutableStateOf<List<FilesystemBrowserEntry>>(emptyList()) }
-    var showBasket by remember(state.requestId, target) { mutableStateOf(false) }
-    var bulkSelectionError by remember(state.requestId, target) { mutableStateOf<String?>(null) }
-    fun clearBatch() { batchMode = false; batchEntries = emptyList(); showBasket = false; bulkSelectionError = null }
+    val draftKey = remember(backupDraft) { backupDraft?.let { PickerRecoveryCodec.draftKey(it.fingerprint()) } }
+    // No provider URI, outstanding activity result, listing token or verification status is persisted.
+    val initialRecovery = remember(state.requestId, target, draftKey, pickerPreferences) {
+        if (target == FilesystemSelectionTarget.BackupSource && backupDraft != null) pickerPreferences?.interrupted() else null
+    }
+    var recoveryOffer by remember(state.requestId, target, draftKey) { mutableStateOf(initialRecovery) }
+    var batchMode by remember(state.requestId, target, draftKey) { mutableStateOf(false) }
+    var batchEntries by remember(state.requestId, target, draftKey) { mutableStateOf<List<FilesystemBrowserEntry>>(emptyList()) }
+    var showBasket by remember(state.requestId, target, draftKey) { mutableStateOf(false) }
+    var bulkSelectionError by remember(state.requestId, target, draftKey) { mutableStateOf<String?>(null) }
+    var recoveryError by remember(state.requestId, target, draftKey) { mutableStateOf<String?>(null) }
+    fun clearBatch() {
+        pickerPreferences?.clearInterrupted(state.requestId)
+        batchMode = false; batchEntries = emptyList(); showBasket = false; bulkSelectionError = null; recoveryError = null
+    }
     val providerIdle = !providerBusy && pendingTree == null && pendingDocument == null
     val providerAvailable = providerIdle && !batchMode && !state.basketVerificationPending
     val navigation = StoragePickerNavigationPolicy.resolve(state)
@@ -213,14 +231,17 @@ fun FilesystemBrowserDialog(
             onEvent(BkxHomeEvent.FilesystemPickerError(id, if (external == null) "Android could not open the document picker. Try another location." else "The selected file app could not be opened. Use the Android file picker or another location."))
         }
     }
-    var sortName by rememberSaveable(state.requestId) { mutableStateOf(StorageSort.Listing.name) }
-    var descending by rememberSaveable(state.requestId) { mutableStateOf(false) }
-    var foldersFirst by rememberSaveable(state.requestId) { mutableStateOf(false) }
-    var filterName by rememberSaveable(state.requestId) { mutableStateOf(StorageKindFilter.All.name) }
-    // Search text is directory-local; it does not follow the user to a different path.
-    var query by remember(state.requestId, state.currentPath) { mutableStateOf("") }
+    val display = remember(state.requestId, target, pickerPreferences) { pickerPreferences?.display(target.name) ?: PickerDisplayPreferences() }
+    var sortName by key(state.requestId, target) { rememberSaveable { mutableStateOf(display.sort) } }
+    var descending by key(state.requestId, target) { rememberSaveable { mutableStateOf(display.descending) } }
+    var foldersFirst by key(state.requestId, target) { rememberSaveable { mutableStateOf(display.foldersFirst) } }
+    var filterName by key(state.requestId, target) { rememberSaveable { mutableStateOf(display.filter) } }
+    // Search text is directory-local; it never becomes a durable display preference.
+    var query by key(state.requestId, state.currentPath) { rememberSaveable { mutableStateOf("") } }
     var showViewOptions by remember(state.requestId, state.currentPath) { mutableStateOf(false) }
-    val viewOptions = StorageViewOptions(query, StorageSort.valueOf(sortName), descending, foldersFirst, StorageKindFilter.valueOf(filterName))
+    val viewOptions = StorageViewOptions(query, StorageSort.entries.firstOrNull { it.name == sortName } ?: StorageSort.Listing,
+        descending, foldersFirst, StorageKindFilter.entries.firstOrNull { it.name == filterName } ?: StorageKindFilter.All)
+    fun persistDisplay() { pickerPreferences?.setDisplay(target.name, PickerDisplayPreferences(sortName, descending, foldersFirst, filterName)) }
     val showCurrentEntries = StorageListingStatusPolicy.canShowEntries(state)
     // Pause is bound to this folder, visibility and view configuration. Applying new options or
     // navigating starts a new scan, never reviving a cancelled page for an older listing.
@@ -258,17 +279,95 @@ fun FilesystemBrowserDialog(
     }
     val selectedKeys = remember(batchEntries) { batchEntries.mapTo(mutableSetOf()) { NativeSelectionBasket.identity(it.path) } }
     val batchRemaining = backupDraft?.let(NativeBackupBatchPolicy::remaining) ?: 0
+    fun persistBasket(entries: List<FilesystemBrowserEntry>, directory: String, expectedOwner: String? = state.requestId): Boolean {
+        val store = pickerPreferences ?: return true
+        val binding = draftKey ?: return false
+        if (entries.isEmpty()) { store.clearInterrupted(state.requestId); recoveryError = null; return true }
+        val record = PickerInterruptedSession(state.requestId, binding, System.currentTimeMillis(), directory,
+            entries.map { PickerRecoveredSource(it.path, it.kind == FilesystemEntryKind.Directory, it.sizeBytes, it.modifiedAtEpochMillis) })
+        val saved = runCatching {
+            require(NativeBackupBatchPolicy.recoveryPathAllowed(state, directory) && entries.all { NativeBackupBatchPolicy.recoveryPathAllowed(state, it.path) })
+            store.saveInterrupted(record, expectedOwner)
+        }.getOrDefault(false)
+        // A failed new save must not leave a smaller, older basket silently recoverable.
+        // An ownership transfer failure never erases the other request's record.
+        if (!saved && expectedOwner == state.requestId) store.clearInterrupted(state.requestId)
+        recoveryError = if (saved) null else "Selection is available now, but could not be saved for recovery."
+        return saved
+    }
     fun updateBasket(candidate: () -> List<FilesystemBrowserEntry>) {
         if (!batchActive || state.basketVerificationPending) return
         try {
             batchEntries = NativeSelectionBasket.requireDisjoint(candidate()) { it.path }
             bulkSelectionError = null
+            // When reviewing from a non-native location retain the last safe browse hint.
+            val directory = state.currentPath.takeIf { NativeBackupBatchPolicy.available(state) && NativeBackupBatchPolicy.recoveryPathAllowed(state, it) }
+                ?: pickerPreferences?.interrupted()?.takeIf { it.owner == state.requestId }?.directory
+                ?: batchEntries.firstOrNull()?.path?.substringBeforeLast('/')
+                ?: state.currentPath
+            persistBasket(batchEntries, directory)
         } catch (error: IllegalArgumentException) {
             bulkSelectionError = error.message ?: "Selection cannot be added."
         }
     }
     fun bulkSelect(invert: Boolean) = updateBasket {
         NativeSelectionBasket.bulk(batchEntries, directoryView.entries.filter { it in eligibleBatchEntries }, batchRemaining, invert) { it.path }
+    }
+    val offeredEntries = remember(recoveryOffer, state.target, state.open, state.catalogRefreshing,
+        state.storageCatalog, state.volumeVerificationPending, state.basketVerificationPending, backupDraft) {
+        val offer = recoveryOffer
+        if (offer == null || backupDraft == null) null else runCatching {
+            NativeBackupBatchPolicy.recoveryEntries(state, backupDraft, offer, System.currentTimeMillis())
+        }.getOrNull()
+    }
+    fun resumeSelection() {
+        val offer = recoveryOffer ?: return
+        val draft = backupDraft ?: return
+        if (!providerIdle || batchMode || state.basketVerificationPending) return
+        // Recheck at click time, including expiry, current draft and mount observations.
+        val entries = runCatching { NativeBackupBatchPolicy.recoveryEntries(state, draft, offer, System.currentTimeMillis()) }.getOrElse {
+            recoveryError = "This interrupted selection is no longer available. Discard it or reopen the picker."
+            return
+        }
+        if (!persistBasket(entries, offer.directory, offer.owner)) return
+        recoveryOffer = null
+        batchEntries = entries
+        batchMode = true
+        showBasket = true
+        // A new request must browse the recovered directory through the normal listing route.
+        // Activity recreation keeps the ViewModel's live directory and in-flight listing.
+        if (offer.owner != state.requestId) navigate(offer.directory)
+        else if (state.currentPath.isBlank()) navigate(offer.directory)
+        else locationsRequested = false
+    }
+    fun discardRecovery() {
+        recoveryOffer?.let { pickerPreferences?.clearInterrupted(it.owner) }
+        recoveryOffer = null
+        recoveryError = null
+    }
+    // Activity recreation keeps the same live request. Reclaim its own basket without replaying
+    // any operation; a new request (including process death) always requires the Resume action.
+    LaunchedEffect(state.requestId, recoveryOffer, offeredEntries, providerIdle) {
+        if (recoveryOffer?.owner == state.requestId && offeredEntries != null && providerIdle && !batchMode) resumeSelection()
+    }
+    // Remember the last successfully listed native folder, never a failed or pending route.
+    LaunchedEffect(state.requestId, state.currentPath, state.listingRevision, batchActive, batchEntries, state.basketVerificationPending) {
+        if (batchActive && batchEntries.isNotEmpty() && NativeBackupBatchPolicy.available(state) && NativeBackupBatchPolicy.recoveryPathAllowed(state, state.currentPath)) {
+            val previous = pickerPreferences?.interrupted()?.takeIf { it.owner == state.requestId }
+            if (previous != null && previous.directory != state.currentPath) persistBasket(batchEntries, state.currentPath)
+        }
+    }
+    val recoveryControls: @Composable () -> Unit = {
+        if (recoveryOffer != null && !batchActive) {
+            Text(if (offeredEntries != null) "An interrupted selection can be recovered for review. Sources must be verified again."
+                else "An interrupted selection is unavailable for this draft or storage route.", style = MaterialTheme.typography.bodySmall)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(onClick = ::resumeSelection, enabled = offeredEntries != null && providerIdle,
+                    modifier = Modifier.weight(1f).testTag("storage-resume-selection")) { Text("Resume selection") }
+                TextButton(onClick = ::discardRecovery, modifier = Modifier.weight(1f).testTag("storage-discard-selection")) { Text("Discard") }
+            }
+        }
+        recoveryError?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.testTag("storage-recovery-error")) }
     }
     val canConfirmBatch = batchActive && resultsAvailable && providerIdle && !state.basketVerificationPending && backupDraft != null &&
         runCatching { NativeBackupBatchPolicy.prepareBasket(state, backupDraft, NativeBackupBatch(state.requestId, state.currentPath, state.showHidden, batchEntries)) }.isSuccess
@@ -318,6 +417,7 @@ fun FilesystemBrowserDialog(
             ) {
                 if (locationPage == StorageLocationPage.Main) {
                     item {
+                        if (locationsRequested) recoveryControls()
                         storageLibraryError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                         state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                         if (pendingRepair != null) {
@@ -485,6 +585,7 @@ fun FilesystemBrowserDialog(
                     StorageAccessPolicy.current(state)?.let { access ->
                         key(state.requestId, state.currentPath) { StorageAccessIndicator(access) }
                     }
+                    if (!locationsRequested) recoveryControls()
                     if (batchActive) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Text("${batchEntries.size} selected · ${(batchRemaining - batchEntries.size).coerceAtLeast(0)} remaining", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
@@ -502,7 +603,7 @@ fun FilesystemBrowserDialog(
                             Text("Verifying selected sources…", modifier = Modifier.testTag("storage-basket-verifying"))
                         }
                         state.basketValidationError?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.testTag("storage-basket-error")) }
-                    } else if (canBatch && eligibleBatchEntries.isNotEmpty()) {
+                    } else if (canBatch && eligibleBatchEntries.isNotEmpty() && recoveryOffer == null) {
                         TextButton(onClick = { batchMode = true }, modifier = Modifier.testTag("storage-batch-start")) { Text("Select files and folders") }
                     }
                     storageLibraryError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
@@ -554,6 +655,7 @@ fun FilesystemBrowserDialog(
                             StorageListingAction.ClearFilter -> {
                                 query = ""
                                 filterName = StorageKindFilter.All.name
+                                persistDisplay()
                             }
                         }
                     }
@@ -601,10 +703,10 @@ fun FilesystemBrowserDialog(
     }
     Dialog(
         onDismissRequest = {
-            if (state.basketVerificationPending) onEvent(BkxHomeEvent.CloseFilesystemBrowser)
+            if (state.basketVerificationPending) { clearBatch(); onEvent(BkxHomeEvent.CloseFilesystemBrowser) }
             else if (batchActive) clearBatch()
             else if (locationPage != StorageLocationPage.Main) openLocationPage(StorageLocationPage.Main)
-            else onEvent(BkxHomeEvent.CloseFilesystemBrowser)
+            else { clearBatch(); onEvent(BkxHomeEvent.CloseFilesystemBrowser) }
         },
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
@@ -616,7 +718,7 @@ fun FilesystemBrowserDialog(
             title = title,
             locationsRequested = locationsRequested,
             onToggleLocations = { locationsRequested = !locationsRequested; openLocationPage(StorageLocationPage.Main) },
-            onCancel = { if (batchActive && !state.basketVerificationPending) clearBatch() else onEvent(BkxHomeEvent.CloseFilesystemBrowser) },
+            onCancel = { if (batchActive && !state.basketVerificationPending) clearBatch() else { clearBatch(); onEvent(BkxHomeEvent.CloseFilesystemBrowser) } },
             allowFolderSelection = target.allowCurrentFolder,
             canUseFolder = resultsAvailable && !batchActive && !state.basketVerificationPending && state.canUseCurrentFolder,
             onUseFolder = { onEvent(BkxHomeEvent.SelectFilesystemPath(state.currentPath, true)) },
@@ -663,6 +765,7 @@ fun FilesystemBrowserDialog(
         descending = next.descending
         foldersFirst = next.foldersFirst
         filterName = next.filter.name
+        persistDisplay()
         showViewOptions = false
     })
     if (confirmClearRecent) {

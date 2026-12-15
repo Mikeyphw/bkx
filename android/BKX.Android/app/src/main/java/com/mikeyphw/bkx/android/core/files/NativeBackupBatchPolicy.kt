@@ -40,6 +40,23 @@ object NativeBackupBatchPolicy {
             (entry.kind == FilesystemEntryKind.Directory || state.canSelect(entry.path, false)) &&
             !alreadyAdded(draft, entry.path)
 
+    fun recoveryPathAllowed(state: FilesystemBrowserUiState, path: String): Boolean =
+        validPath(state, path) && !SavedStoragePolicy.isPrivateTransientPath(path)
+
+    /** A recovered session is only a proposal. The currently observed catalog and draft must
+     * still admit every path. Final submission always uses prepareBasket and fresh stat calls. */
+    fun recoveryEntries(state: FilesystemBrowserUiState, draft: BackupPlanDraft,
+        session: PickerInterruptedSession, now: Long): List<FilesystemBrowserEntry> {
+        require(state.open && state.requestId.isNotBlank() && state.target == FilesystemSelectionTarget.BackupSource && !state.folderOnly &&
+            !state.catalogRefreshing && !state.volumeVerificationPending && !state.basketVerificationPending)
+        require(PickerRecoveryCodec.decode(PickerRecoveryCodec.encode(session), now) == session)
+        require(session.draftKey == PickerRecoveryCodec.draftKey(draft.fingerprint()))
+        require(recoveryPathAllowed(state, session.directory) && draft.sources.all { it.kind == BackupSourceKind.Filesystem })
+        require(session.entries.size <= remaining(draft) && session.entries.all { recoveryPathAllowed(state, it.path) && !alreadyAdded(draft, it.path) })
+        return session.entries.map { item -> FilesystemBrowserEntry(item.path, item.path.substringAfterLast('/'),
+            if (item.directory) FilesystemEntryKind.Directory else FilesystemEntryKind.File, item.size, item.modified) }
+    }
+
     /** Validate the basket envelope and every independent path before dispatching stat requests.
      * The currently viewed directory is a request binding, not the parent of every source. */
     fun prepareBasket(state: FilesystemBrowserUiState, draft: BackupPlanDraft, batch: NativeBackupBatch): List<FilesystemBrowserEntry> {

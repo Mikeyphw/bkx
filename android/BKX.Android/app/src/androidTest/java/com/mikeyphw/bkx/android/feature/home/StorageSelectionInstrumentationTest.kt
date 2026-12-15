@@ -85,4 +85,60 @@ class StorageSelectionInstrumentationTest {
                 events.filterIsInstance<BkxHomeEvent.SelectNativeBackupBatch>())
         }
     }
+    @Test fun interruptedSelectionNeedsExplicitResumeAndFreshListing() {
+        val draft = BackupPlanDraft()
+        val old = PickerInterruptedSession("old-request", PickerRecoveryCodec.draftKey(draft.fingerprint()), System.currentTimeMillis(),
+            root, listOf(PickerRecoveredSource(a.path, false, null, null)))
+        val preferences = TestPickerPreferences(old)
+        val model = mutableStateOf(state().copy(requestId = "new-request"))
+        val events = mutableListOf<BkxHomeEvent>()
+        composeRule.setContent { MaterialTheme { FilesystemBrowserDialog(model.value, { event ->
+            events.add(event)
+            if (event is BkxHomeEvent.NavigateFilesystem) model.value = model.value.copy(listedPath = null, loading = true, entries = emptyList())
+        }, backupDraft = draft, pickerPreferences = preferences) } }
+        composeRule.onNodeWithTag("storage-picker-directory-list").performScrollToIndex(0)
+        composeRule.onNodeWithTag("storage-resume-selection").assertIsEnabled()
+        composeRule.runOnIdle { check(events.none { it is BkxHomeEvent.SelectNativeBackupBatch || it is BkxHomeEvent.NavigateFilesystem }) }
+        composeRule.onNodeWithTag("storage-resume-selection").performClick()
+        composeRule.onNodeWithText("Done").performClick()
+        composeRule.onNodeWithTag("storage-picker-confirm-batch").assertIsNotEnabled()
+        composeRule.runOnIdle {
+            check(preferences.interrupted()?.owner == "new-request")
+            model.value = model.value.copy(listedPath = root, loading = false, entries = listOf(a,b))
+        }
+        composeRule.onNodeWithTag("storage-picker-confirm-batch").assertIsEnabled().performClick()
+        composeRule.runOnIdle {
+            assertEquals(listOf(BkxHomeEvent.SelectNativeBackupBatch(NativeBackupBatch("new-request", root, true, listOf(a)))),
+                events.filterIsInstance<BkxHomeEvent.SelectNativeBackupBatch>())
+        }
+    }
+
+    @Test fun incompatibleInterruptedDraftCanBeDiscardedWithoutNavigation() {
+        val draft = BackupPlanDraft()
+        val old = PickerInterruptedSession("old-request", PickerRecoveryCodec.draftKey(draft.copy(archiveName = "old").fingerprint()),
+            System.currentTimeMillis(), root, listOf(PickerRecoveredSource(a.path, false, null, null)))
+        val preferences = TestPickerPreferences(old)
+        val events = mutableListOf<BkxHomeEvent>()
+        composeRule.setContent { MaterialTheme { FilesystemBrowserDialog(state().copy(requestId = "new-request"), { events.add(it) },
+            backupDraft = draft, pickerPreferences = preferences) } }
+        composeRule.onNodeWithTag("storage-picker-directory-list").performScrollToIndex(0)
+        composeRule.onNodeWithTag("storage-resume-selection").assertIsNotEnabled()
+        composeRule.onNodeWithTag("storage-discard-selection").performClick()
+        composeRule.onNodeWithTag("storage-batch-start").assertIsEnabled()
+        composeRule.runOnIdle { check(preferences.interrupted() == null); check(events.none { it is BkxHomeEvent.NavigateFilesystem || it is BkxHomeEvent.SelectNativeBackupBatch }) }
+    }
+
+    private class TestPickerPreferences(private var record: PickerInterruptedSession?) : PickerPreferenceStore {
+        override fun showHidden() = true
+        override fun setShowHidden(value: Boolean) = Unit
+        override fun display(target: String) = PickerDisplayPreferences()
+        override fun setDisplay(target: String, value: PickerDisplayPreferences) = Unit
+        override fun interrupted() = record
+        override fun saveInterrupted(value: PickerInterruptedSession, expectedOwner: String?): Boolean {
+            if (!PickerRecoveryCodec.canSave(record?.owner, value.owner, expectedOwner)) return false
+            record = value
+            return true
+        }
+        override fun clearInterrupted(owner: String) { if (record?.owner == owner) record = null }
+    }
 }

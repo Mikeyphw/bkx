@@ -25,6 +25,7 @@ class MainActivity : ComponentActivity() {
             archiveRootsProvider = { rooted -> DefaultBackendGraph.archiveSearchRoots(this, rooted) },
             storageCatalogProvider = { readiness -> DefaultBackendGraph.storageCatalog(this, readiness) },
             storageLibraryStore = com.mikeyphw.bkx.android.app.store.SharedPreferencesStorageLibraryStore(this),
+            pickerPreferenceStore = com.mikeyphw.bkx.android.app.store.SharedPreferencesPickerStore(this),
             requestBaseDirectoryPath = filesDir.resolve("bkx/requests").absolutePath,
             applicationRuntime = DefaultBackendGraph.applicationRuntime(this),
             chrootctlReadinessPort = DefaultBackendGraph.chrootctlReadinessPort(this),

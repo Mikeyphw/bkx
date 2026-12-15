@@ -40,7 +40,7 @@ internal fun StorageDirectoryViewDialog(
         title = { Text("Search and sort") },
         text = {
             Column(Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Searches and sorts this folder across all pages. Loading may take time for large or remote folders; you can pause and resume.", style = MaterialTheme.typography.bodySmall)
+                Text("Searches and sorts this folder across all pages. Sort and kind choices are remembered for this picker; search text is folder-local. Loading may take time for large or remote folders; you can pause and resume.", style = MaterialTheme.typography.bodySmall)
                 OutlinedTextField(value = draft.query, onValueChange = { draft = draft.copy(query = it.take(256)) },
                     label = { Text("Find by name") }, singleLine = true, modifier = Modifier.fillMaxWidth().testTag("storage-search-query"))
                 StorageViewChoice("Sort by", draft.sort, StorageSort.values().toList(), { it.label }, "storage-sort-choice") { draft = draft.copy(sort = it) }

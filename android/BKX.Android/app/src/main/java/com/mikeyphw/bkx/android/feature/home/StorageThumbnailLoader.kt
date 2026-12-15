@@ -3,6 +3,7 @@ package com.mikeyphw.bkx.android.feature.home
 import com.mikeyphw.bkx.android.core.files.StoragePathIdentity
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.system.Os
 import android.system.OsConstants
@@ -50,8 +51,13 @@ internal class StorageThumbnailLoader {
         if (File(observedRoot).canonicalPath != canonicalRoot) return null
         val expected = canonicalRoot + key.path.removePrefix(observedRoot)
         if (File(key.path).canonicalPath != expected) return null
+        // Android exposes O_CLOEXEC through OsConstants from API 27. The kernel
+        // flag is available on API 24–26 too (Linux UAPI, both supported ABIs).
+        // Keep it in open(), rather than setting FD_CLOEXEC after opening: the
+        // latter would leave a race with concurrent native process launches.
+        val closeOnExec = if (Build.VERSION.SDK_INT >= 27) OsConstants.O_CLOEXEC else LINUX_O_CLOEXEC
         val fd = Os.open(key.path, OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW or
-            OsConstants.O_NONBLOCK or OsConstants.O_CLOEXEC, 0)
+            OsConstants.O_NONBLOCK or closeOnExec, 0)
         try {
             ParcelFileDescriptor.dup(fd).use { opened ->
                 if (Os.readlink("/proc/self/fd/${opened.fd}") != expected) return null
@@ -81,5 +87,9 @@ internal class StorageThumbnailLoader {
         } finally { Os.close(fd) }
     }
 
-    private companion object { val gate = Semaphore(2) }
+    private companion object {
+        // Linux asm-generic/fcntl.h: O_CLOEXEC = 02000000 (octal).
+        const val LINUX_O_CLOEXEC = 0x80000
+        val gate = Semaphore(2)
+    }
 }

@@ -2,8 +2,8 @@ package com.mikeyphw.bkx.android.feature.home
 
 import android.content.Context
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLocale
 import com.mikeyphw.bkx.android.R
 import com.mikeyphw.bkx.android.core.files.StorageCapability
 import com.mikeyphw.bkx.android.core.files.CapabilityState
@@ -13,9 +13,8 @@ import java.util.Locale
 /** Android presentation translation only. Policy values and persisted identities remain unchanged. */
 @Composable
 internal fun storageText(): StorageText {
-    val configuration = LocalConfiguration.current
     val context = LocalContext.current
-    return StorageText(context, configuration.locales[0] ?: Locale.getDefault())
+    return StorageText(context, LocalLocale.current.platformLocale)
 }
 
 internal class StorageText(private val context: Context, locale: Locale) {

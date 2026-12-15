@@ -1,0 +1,296 @@
+package com.mikeyphw.bkx.android.embedded
+
+import android.content.Context
+import android.os.Parcel
+import androidx.lifecycle.viewModelScope
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import com.mikeyphw.bkx.android.app.BkxAppViewModel
+import com.mikeyphw.bkx.android.app.BkxHomeEvent
+import com.mikeyphw.bkx.android.core.backend.BackendReadiness
+import com.mikeyphw.bkx.android.core.bridge.BridgeJson
+import com.mikeyphw.bkx.android.core.bridge.BridgeRequestEnvelope
+import com.mikeyphw.bkx.android.core.bridge.BridgeResultStatus
+import com.mikeyphw.bkx.android.core.files.DirectoryProjectionCriteria
+import com.mikeyphw.bkx.android.core.files.FilesystemBrowserUiState
+import com.mikeyphw.bkx.android.core.files.FilesystemSelectionTarget
+import com.mikeyphw.bkx.android.core.operations.InMemoryOperationStateStore
+import com.mikeyphw.bkx.android.core.runs.InMemoryRunSummaryStore
+import com.mikeyphw.bkx.android.core.settings.BkxSettings
+import com.mikeyphw.bkx.android.core.settings.InMemorySettingsStore
+import com.mikeyphw.bkx.android.core.settings.RootAccessMode
+import com.mikeyphw.bkx.android.root.RootBkxServiceClient
+import java.io.File
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/** Real on-device ViewModel -> backend JSON/files -> route -> packaged Go session.
+ * Root qualification is opt-in, must use an already authorized debug installation,
+ * and never falls back to local execution. No existing user files are selected. */
+@RunWith(AndroidJUnit4::class)
+class ProductionDirectoryIntegrationTest {
+    private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
+    private val context: Context get() = instrumentation.targetContext
+
+    @Test fun appOwnedProjectionAndReplay() = runBlocking {
+        exerciseProjection(RootAccessMode.Disabled)
+    }
+
+    @Test fun privilegedBinderProjectionAndReplay() = runBlocking {
+        requireRootQualification()
+        exerciseProjection(RootAccessMode.Required)
+    }
+
+    @Test fun privilegedBinderEarlyCancellationAndIndependentRequest() = runBlocking {
+        requireRootQualification()
+        val client = RootBkxServiceClient(context)
+        val fixture = fixtureDirectory()
+        try {
+            assertTrue("Root must already be authorized", client.rootAvailable())
+            fixture.resolve("kept.zip").writeText("directory integration fixture")
+            val cancelledId = "device-cancel-${UUID.randomUUID()}"
+            val ack = BridgeJson.parseFinalResult(client.cancelJson(cancelledId), cancelledId)
+            assertEquals(BridgeResultStatus.Success, ack.status)
+            fun listing(id: String) = BridgeRequestEnvelope(requestId = id, operation = "filesystem.list", payload = buildJsonObject {
+                put("path", fixture.path)
+                put("limit", 64)
+                put("offset", 0)
+                put("show_hidden", true)
+                put("directory_page_metadata", true)
+                put("directory_adaptive_pages", true)
+                put("directory_snapshot_id", UUID.randomUUID().toString())
+            })
+            val cancelled = BridgeJson.parseFinalResult(client.executeCancellableJson(BridgeJson.encodeRequest(listing(cancelledId))) { false }, cancelledId)
+            assertEquals(BridgeResultStatus.Cancelled, cancelled.status)
+            assertTrue(cancelled.artifacts.isEmpty())
+            val next = listing("device-next-${UUID.randomUUID()}")
+            val raw = client.executeCancellableJson(BridgeJson.encodeRequest(next)) { false }
+            val result = BridgeJson.parseFinalResult(raw, next.requestId)
+            assertEquals(result.summary, BridgeResultStatus.Success, result.status)
+            assertEquals(2, result.directoryPage?.version)
+            assertEquals(listOf(fixture.resolve("kept.zip").path), result.artifacts.map { it.path })
+        } finally {
+            withContext(NonCancellable + Dispatchers.Main.immediate) { client.release() }
+            fixture.deleteRecursively()
+        }
+    }
+
+    /** The active root Binder transaction and the blocked waiter use the same
+     * real client and UID-0 service. Fail if overlap cannot actually be witnessed;
+     * a finished operation is not evidence of in-flight cancellation. */
+    @Test fun privilegedBinderActiveCancellationAndQueuedSupersession() = runBlocking {
+        requireRootQualification()
+        val client = RootBkxServiceClient(context)
+        val fixture = fixtureDirectory()
+        try {
+            assertTrue("Root must already be authorized", client.rootAvailable())
+            client.readinessJson()
+            val large = fixture.resolve("large").also { check(it.mkdir()) }
+            val small = fixture.resolve("small").also { check(it.mkdir()) }
+            check(small.resolve("kept.zip").createNewFile())
+            withContext(Dispatchers.IO) {
+                repeat(12000) { check(large.resolve("item-$it.zip").createNewFile()) }
+            }
+            fun request(path: File) = BridgeRequestEnvelope(requestId = "device-active-${UUID.randomUUID()}",
+                operation = "filesystem.list", payload = buildJsonObject {
+                    put("path", path.path); put("limit", 64); put("offset", 0); put("show_hidden", true)
+                    put("directory_page_metadata", true); put("directory_adaptive_pages", true)
+                    put("directory_snapshot_id", UUID.randomUUID().toString())
+                })
+            val active = request(large)
+            val running = async(Dispatchers.IO) {
+                BridgeJson.parseFinalResult(client.executeCancellableJson(BridgeJson.encodeRequest(active)) { false }, active.requestId)
+            }
+            withTimeout(30_000) {
+                while (true) {
+                    check(!running.isCompleted) { "Listing ended before active Binder progress could be witnessed" }
+                    val progress = BridgeJson.parseProgress(client.progressCancellableJson(active.requestId), active.requestId)
+                    if (progress != null && progress.phase !in setOf("success", "failure", "cancelled")) break
+                    delay(10)
+                }
+            }
+            val waiter = request(small)
+            val observedWait = CompletableDeferred<Unit>()
+            val superseded = AtomicBoolean(false)
+            val queued = async(Dispatchers.IO) {
+                val raw = client.executeCancellableJson(BridgeJson.encodeRequest(waiter)) {
+                    observedWait.complete(Unit)
+                    superseded.get()
+                }
+                BridgeJson.parseFinalResult(raw, waiter.requestId)
+            }
+            withTimeout(10_000) { observedWait.await() }
+            assertFalse("Active listing must still own the serialized root lane", running.isCompleted)
+            assertFalse("Waiter must not already be terminal", queued.isCompleted)
+            superseded.set(true)
+            val rejected = withTimeout(10_000) { queued.await() }
+            assertEquals(BridgeResultStatus.Cancelled, rejected.status)
+            assertTrue(rejected.artifacts.isEmpty())
+            assertFalse("Waiter supersession must not finish the active listing", running.isCompleted)
+            val ack = BridgeJson.parseFinalResult(client.cancelCancellableJson(active.requestId), active.requestId)
+            assertEquals(BridgeResultStatus.Success, ack.status)
+            val cancelled = withTimeout(60_000) { running.await() }
+            assertEquals("An acknowledgement alone does not prove cancellation", BridgeResultStatus.Cancelled, cancelled.status)
+            assertTrue(cancelled.artifacts.isEmpty())
+            val fresh = request(small)
+            val result = BridgeJson.parseFinalResult(client.executeCancellableJson(BridgeJson.encodeRequest(fresh)) { false }, fresh.requestId)
+            assertEquals(result.summary, BridgeResultStatus.Success, result.status)
+            assertEquals(listOf(small.resolve("kept.zip").path), result.artifacts.map { it.path })
+        } finally {
+            withContext(NonCancellable + Dispatchers.Main.immediate) { client.release() }
+            withContext(NonCancellable + Dispatchers.IO) { fixture.deleteRecursively() }
+        }
+    }
+
+    private fun requireRootQualification() {
+        assumeTrue("Root acceptance requires explicit operator opt-in (-e bkxRootQualification true)",
+            InstrumentationRegistry.getArguments().getString("bkxRootQualification") == "true")
+    }
+
+    private fun fixtureDirectory(): File = context.filesDir.resolve("stgui13m-device-${UUID.randomUUID()}").canonicalFile.also {
+        check(it.mkdir()) { "Cannot create isolated fixture directory" }
+    }
+
+    private suspend fun exerciseProjection(mode: RootAccessMode) {
+        val fixture = fixtureDirectory()
+        val requests = context.cacheDir.resolve("stgui13m-requests-${UUID.randomUUID()}")
+        val gateway = GoNativeGateway(context)
+        val rootClient = RootBkxServiceClient(context)
+        var vm: BkxAppViewModel? = null
+        try {
+            assertTrue("Packaged Android Go executable is required", gateway.isAvailable())
+            if (mode == RootAccessMode.Required) assertTrue("Root must already be authorized", rootClient.rootAvailable())
+            // Long canonical paths force byte-budget adaptation before the row limit.
+            // Each component is below the filesystem name limit; no external storage grants.
+            var root = fixture
+            repeat(5) { index ->
+                root = root.resolve("segment-$index-" + "a".repeat(150)).also { check(it.mkdir()) }
+            }
+            // More than one projected page, no external storage permissions needed.
+            val expected = (0 until 1202 step 2).map { String.format(Locale.ROOT, "item-%04d.ZIP", it) }.reversed()
+            for (i in 0 until 1202) {
+                val name = String.format(Locale.ROOT, "item-%04d.%s", i, if (i % 2 == 0) "ZIP" else "txt")
+                check(root.resolve(name).createNewFile())
+            }
+            val other = root.resolve("other").also { check(it.mkdir()) }
+            check(other.resolve("only.txt").createNewFile())
+            val backend = EmbeddedBkxBackend(RootAwareGateway(gateway, rootClient) { mode })
+            val active = withContext(Dispatchers.Main.immediate) {
+                BkxAppViewModel(backend, InMemoryRunSummaryStore(), InMemoryOperationStateStore(),
+                    InMemorySettingsStore(BkxSettings(rootAccessMode = mode)), requestBaseDirectoryPath = requests.path)
+            }
+            vm = active
+            val readiness = withTimeout(60_000) { active.state.first { it.readiness !is BackendReadiness.Checking && !it.isRefreshing }.readiness }
+            assertTrue(readiness.message, readiness is BackendReadiness.Ready)
+            assertEquals(mode == RootAccessMode.Required, (readiness as BackendReadiness.Ready).isRoot)
+            suspend fun event(value: BkxHomeEvent) = withContext(Dispatchers.Main.immediate) { active.onEvent(value) }
+            suspend fun listing(path: String, matches: (FilesystemBrowserUiState) -> Boolean): FilesystemBrowserUiState {
+                val state = withTimeout(90_000) { active.state.first { it.filesystemBrowser.let { browser ->
+                    browser.currentPath == path && (browser.error != null || (browser.listingCurrent && matches(browser)))
+                } }.filesystemBrowser }
+                assertTrue(state.error.orEmpty(), state.error == null)
+                return state
+            }
+            event(BkxHomeEvent.OpenFilesystemBrowser(FilesystemSelectionTarget.BackupSource, root.path))
+            val initial = listing(root.path) { true }
+            assertEquals(2, initial.listingVersion)
+            assertEquals(1203, initial.listingTotal)
+            val criteria = DirectoryProjectionCriteria("zip", "Files", "Name", true, false, setOf("zip"), null, null, null, null)
+            val wire = requireNotNull(criteria.wire())
+            event(BkxHomeEvent.SetFilesystemProjection(initial.requestId, root.path, initial.showHidden, wire, criteria))
+            val first = listing(root.path) { it.listingProjection == wire && !it.projectionLoading }
+            assertEquals(2, first.listingVersion)
+            assertEquals(expected.size, first.listingTotal)
+            assertTrue(first.entries.isNotEmpty())
+            assertEquals(expected.take(first.entries.size), first.entries.map { it.name })
+            assertTrue("Long paths must trigger byte-bounded adaptation", first.entries.size < 500)
+            val next = requireNotNull(first.nextPageRequest())
+            assertEquals(first.entries.size, next.offset)
+            event(BkxHomeEvent.LoadFilesystemPage(next))
+            val second = listing(root.path) { it.windowStart == next.offset }
+            assertEquals(expected.drop(next.offset).take(second.entries.size), second.entries.map { it.name })
+            assertEquals(first.listingSnapshotId, second.listingSnapshotId)
+            val replay = requireNotNull(second.previousWindowRequest())
+            event(BkxHomeEvent.LoadFilesystemPage(replay))
+            val again = listing(root.path) { it.windowStart == 0 }
+            assertEquals(first.entries, again.entries)
+            assertEquals(first.listingSnapshotId, again.listingSnapshotId)
+            var currentPage = again
+            val observed = currentPage.entries.map { it.name }.toMutableList()
+            while (currentPage.nextPageRequest() != null) {
+                val continuation = requireNotNull(currentPage.nextPageRequest())
+                assertEquals(observed.size, continuation.offset)
+                event(BkxHomeEvent.LoadFilesystemPage(continuation))
+                currentPage = listing(root.path) { it.windowStart == continuation.offset }
+                observed.addAll(currentPage.entries.map { it.name })
+                assertEquals(first.listingSnapshotId, currentPage.listingSnapshotId)
+                assertTrue(observed.size <= expected.size)
+            }
+            assertEquals(expected, observed)
+            // Real request/result files must be strict, matching protocol documents,
+            // not a mock result injected into the ViewModel state.
+            val published = requests.listFiles().orEmpty().mapNotNull { dir ->
+                val requestFile = dir.resolve("request.json")
+                val resultFile = dir.resolve("result.json")
+                if (!requestFile.isFile || !resultFile.isFile) null else {
+                    val request = BridgeJson.json.decodeFromString(BridgeRequestEnvelope.serializer(), requestFile.readText())
+                    if (request.operation != "filesystem.list") null else {
+                        val raw = resultFile.readText()
+                        // AIDL String uses UTF-16 Parcel encoding, not UTF-8 JSON bytes.
+                        // Leave headroom above the 256 KiB artifact budget for the envelope.
+                        val parcel = Parcel.obtain()
+                        try {
+                            parcel.writeString(raw)
+                            assertTrue("Oversized directory reply: ${parcel.dataSize()} bytes", parcel.dataSize() <= 576 * 1024)
+                        } finally { parcel.recycle() }
+                        request to BridgeJson.parseFinalResult(raw, request.requestId)
+                    }
+                }
+            }
+            assertTrue("Expected initial, projected, continuation and replay result files", published.size >= 4)
+            assertTrue(published.all { (_, result) -> result.status == BridgeResultStatus.Success && result.directoryPage?.version == 2 })
+            assertTrue(published.any { (request, _) -> request.payload["directory_replay"]?.toString() == "true" })
+            val obsolete = requireNotNull(again.nextPageRequest())
+            event(BkxHomeEvent.NavigateFilesystem(other.path))
+            val current = listing(other.path) { true }
+            assertEquals(listOf("only.txt"), current.entries.map { it.name })
+            event(BkxHomeEvent.LoadFilesystemPage(obsolete))
+            val unchanged = active.state.value.filesystemBrowser
+            assertEquals(current.listingRevision, unchanged.listingRevision)
+            assertEquals(current.entries, unchanged.entries)
+            assertNotNull(unchanged.listingSnapshotId)
+            assertFalse(unchanged.canSelect(root.resolve(expected.first()).path, false))
+        } finally {
+            withContext(NonCancellable + Dispatchers.Main.immediate) {
+                vm?.onEvent(BkxHomeEvent.CloseFilesystemBrowser)
+                vm?.viewModelScope?.cancel()
+                rootClient.release()
+            }
+            withContext(NonCancellable + Dispatchers.IO) {
+                gateway.close()
+                fixture.deleteRecursively()
+                requests.deleteRecursively()
+            }
+        }
+    }
+}

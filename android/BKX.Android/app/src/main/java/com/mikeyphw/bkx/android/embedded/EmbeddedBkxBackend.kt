@@ -11,6 +11,7 @@ import com.mikeyphw.bkx.android.core.bridge.BridgeResultEnvelope
 import java.io.File
 import java.io.IOException
 import com.mikeyphw.bkx.android.core.state.BkxAtomicFilePublisher
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -51,6 +52,8 @@ class EmbeddedBkxBackend(
             }
         } catch (exc: RootAccessRequiredException) {
             BackendReadiness.RootPermissionRequired
+        } catch (exc: CancellationException) {
+            throw exc
         } catch (exc: Exception) {
             BackendReadiness.ProbeFailed("Embedded BKX startup failed: ${exc.message ?: exc::class.java.simpleName}")
         }
@@ -95,6 +98,8 @@ class EmbeddedBkxBackend(
             BridgeJson.parseFinalResult(resultJson, expectedRequestId = request.requestId)
             publish(files.resultFilePath, resultJson)
             BackendSubmission(request.requestId, accepted = true, readiness = readiness)
+        } catch (exc: CancellationException) {
+            throw exc
         } catch (exc: Exception) {
             BackendSubmission(request.requestId, accepted = false, readiness = BackendReadiness.ProbeFailed(
                 "Embedded BKX execution failed before result publication: ${exc.message ?: exc::class.java.simpleName}"))
@@ -110,6 +115,8 @@ class EmbeddedBkxBackend(
         try {
             publish(cancelFilePath, BridgeJson.encodeCancel(com.mikeyphw.bkx.android.core.bridge.BridgeCancelEnvelope(requestId = requestId)))
             BackendSubmission(requestId, accepted = true, readiness = BackendReadiness.Checking)
+        } catch (exc: CancellationException) {
+            throw exc
         } catch (exc: Exception) {
             BackendSubmission(requestId, accepted = false, readiness = BackendReadiness.ProbeFailed("Could not record directory cancellation."))
         }
@@ -118,6 +125,8 @@ class EmbeddedBkxBackend(
     override suspend fun progress(requestId: String): BridgeProgressEnvelope? = withContext(ioDispatcher) {
         try {
             BridgeJson.parseProgress(gateway.progressJson(requestId), expectedRequestId = requestId)
+        } catch (exc: CancellationException) {
+            throw exc
         } catch (_: Exception) {
             null
         }
@@ -133,6 +142,8 @@ class EmbeddedBkxBackend(
             publish(cancelFilePath, BridgeJson.encodeCancel(com.mikeyphw.bkx.android.core.bridge.BridgeCancelEnvelope(requestId = requestId)))
             val accepted = acknowledgement.status == com.mikeyphw.bkx.android.core.bridge.BridgeResultStatus.Success
             BackendSubmission(requestId, accepted = accepted, readiness = if (accepted) readiness else BackendReadiness.ProbeFailed(acknowledgement.summary))
+        } catch (exc: CancellationException) {
+            throw exc
         } catch (exc: Exception) {
             BackendSubmission(
                 requestId = requestId,

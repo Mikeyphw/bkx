@@ -26,6 +26,11 @@ import com.mikeyphw.bkx.android.core.files.PickerRecoveredSource
 import com.mikeyphw.bkx.android.core.files.FilesystemEntryKind
 import com.mikeyphw.bkx.android.core.files.FilesystemSelectionTarget
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.input.ImeAction
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -710,6 +715,8 @@ fun FilesystemBrowserDialog(
         }
     }
     val browseContent: @Composable () -> Unit = {
+        val focusManager = LocalFocusManager.current
+        val keyboard = LocalSoftwareKeyboardController.current
         Column(Modifier.fillMaxSize()) {
             StoragePickerNavigationBar(
                 navigation = navigation,
@@ -740,6 +747,8 @@ fun FilesystemBrowserDialog(
                 Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     OutlinedTextField(value = inlineQuery, onValueChange = { inlineQuery = it.take(256) },
                         label = { Text(copy.get(R.string.bkx_picker_find_in_this_folder_18374b8)) }, singleLine = true, enabled = !state.basketVerificationPending,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus(); keyboard?.hide() }),
                         modifier = Modifier.weight(1f).testTag("storage-inline-search"))
                     TextButton(onClick = { showViewOptions = true }, enabled = !state.basketVerificationPending,
                         modifier = Modifier.testTag("storage-inline-filters")) { Text(copy.get(R.string.bkx_picker_filters_546ebb8)) }

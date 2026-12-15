@@ -83,6 +83,10 @@ class StorageDirectoryRowInstrumentationTest {
         composeRule.setContent { BkxTheme { Column(Modifier.width(280.dp)) {
             for (entry in listOf(folder, link, file)) StorageDirectoryEntryRow(entry, state(), { opened.add(it) }, { chosen.add(it) })
         } } }
+        val instrumentation = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation()
+        instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_DPAD_DOWN)
+        instrumentation.waitForIdleSync()
+        composeRule.runOnIdle { check(!composeRule.activity.window.decorView.isInTouchMode) { "Keyboard input mode not established" } }
         val first = composeRule.onNodeWithTag("storage-entry:${folder.path}")
         first.performSemanticsAction(SemanticsActions.RequestFocus)
         first.assertIsFocused().performKeyInput { pressKey(Key.Enter) }

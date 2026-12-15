@@ -4,6 +4,12 @@ import android.content.Context
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Parcel
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.graphics.luminance
+import com.mikeyphw.bkx.android.app.ui.theme.BkxTheme
 import androidx.lifecycle.viewModelScope
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -63,7 +69,7 @@ class ProductionDirectoryIntegrationTest {
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
     private val context: Context get() = instrumentation.targetContext
 
-    /** Assert actual Android resources rather than trusting shell settings alone. */
+    /** Observe a resumed real Activity and the actual Compose palette, not the launcher. */
     @Test fun instrumentationProfileMatchesDevice() {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue("Matrix-only test", args.getString("bkxIqProfile") != null)
@@ -71,14 +77,60 @@ class ProductionDirectoryIntegrationTest {
         val api = requireNotNull(args.getString("bkxIqApi")).toInt()
         check(profile in setOf("standard", "compact", "landscape", "dark"))
         assertEquals(api, Build.VERSION.SDK_INT)
-        val cfg = context.resources.configuration
-        assertEquals(320, cfg.densityDpi)
-        assertEquals(if (profile == "compact") 1.6f else 1.0f, cfg.fontScale, 0.01f)
-        assertEquals(if (profile == "landscape") Configuration.ORIENTATION_LANDSCAPE else Configuration.ORIENTATION_PORTRAIT, cfg.orientation)
-        assertEquals(if (profile == "dark") Configuration.UI_MODE_NIGHT_YES else Configuration.UI_MODE_NIGHT_NO,
-            cfg.uiMode and Configuration.UI_MODE_NIGHT_MASK)
-        val expectedWidth = when (profile) { "compact" -> 320; "landscape" -> 840; else -> 390 }
-        assertTrue("Unexpected app viewport: ${cfg.screenWidthDp}dp", cfg.screenWidthDp in (expectedWidth - 80)..expectedWidth)
+        val landscape = profile == "landscape"
+        val dark = profile == "dark"
+        val rotation = if (landscape) android.app.UiAutomation.ROTATION_FREEZE_90 else android.app.UiAutomation.ROTATION_FREEZE_0
+        fun lockRotation() { check(instrumentation.uiAutomation.setRotation(rotation)) { "Matrix rotation freeze refused" } }
+        lockRotation()
+        val palette = java.util.concurrent.atomic.AtomicReference<Pair<Boolean, Float>?>(null)
+        androidx.test.core.app.ActivityScenario.launch(androidx.activity.ComponentActivity::class.java).use { scenario ->
+            var contentActivity: androidx.activity.ComponentActivity? = null
+            val expectedWidth = when (profile) { "compact" -> 320; "landscape" -> 840; else -> 390 }
+            val expectedHeight = when (profile) { "compact" -> 720; "landscape" -> 390; else -> 840 }
+            val expectedFont = if (profile == "compact") 1.6f else 1.0f
+            val expectedOrientation = if (landscape) Configuration.ORIENTATION_LANDSCAPE else Configuration.ORIENTATION_PORTRAIT
+            val expectedNight = if (dark) Configuration.UI_MODE_NIGHT_YES else Configuration.UI_MODE_NIGHT_NO
+            var stable = 0
+            var witness = "unobserved"
+            for (sample in 0 until 60) {
+                instrumentation.waitForIdleSync()
+                var matches = false
+                scenario.onActivity { activity ->
+                    if (contentActivity !== activity) {
+                        contentActivity = activity
+                        palette.set(null)
+                        activity.setContent {
+                            BkxTheme(dynamicColor = false) {
+                                val systemDark = isSystemInDarkTheme()
+                                val luminance = MaterialTheme.colorScheme.surface.luminance()
+                                SideEffect { palette.set(systemDark to luminance) }
+                            }
+                        }
+                    }
+                    val cfg = activity.resources.configuration
+                    @Suppress("DEPRECATION")
+                    val display = activity.windowManager.defaultDisplay
+                    val real = android.graphics.Point()
+                    @Suppress("DEPRECATION")
+                    display.getRealSize(real)
+                    val theme = palette.get()
+                    val night = cfg.uiMode and Configuration.UI_MODE_NIGHT_MASK
+                    witness = "orientation=${cfg.orientation},rotation=${display.rotation},size=${real.x}x${real.y},viewport=${cfg.screenWidthDp}x${cfg.screenHeightDp},density=${cfg.densityDpi},font=${cfg.fontScale},night=$night,palette=$theme"
+                    matches = activity.hasWindowFocus() && cfg.densityDpi == 320 &&
+                        kotlin.math.abs(cfg.fontScale - expectedFont) < 0.01f && cfg.orientation == expectedOrientation &&
+                        display.rotation == (if (landscape) android.view.Surface.ROTATION_90 else android.view.Surface.ROTATION_0)
+                    matches = matches && real.x == expectedWidth * 2 && real.y == expectedHeight * 2 &&
+                        cfg.screenWidthDp in (expectedWidth - 80)..expectedWidth &&
+                        cfg.screenHeightDp in (expectedHeight - 100)..expectedHeight && night == expectedNight &&
+                        theme != null && theme.first == dark && (theme.second < 0.5f) == dark
+                }
+                stable = if (matches) stable + 1 else 0
+                if (stable == 2) return
+                if (sample == 10 || sample == 25) lockRotation()
+                android.os.SystemClock.sleep(250)
+            }
+            throw AssertionError("Matrix Activity configuration did not converge: $witness")
+        }
     }
 
     @Test fun appOwnedProjectionAndReplay() = runBlocking {

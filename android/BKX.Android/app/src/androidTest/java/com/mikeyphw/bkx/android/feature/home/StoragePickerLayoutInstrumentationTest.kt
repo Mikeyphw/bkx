@@ -2,6 +2,11 @@ package com.mikeyphw.bkx.android.feature.home
 
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.runtime.SideEffect
 import androidx.compose.foundation.layout.size
 import com.mikeyphw.bkx.android.app.ui.theme.BkxTheme
 import androidx.compose.material3.Text
@@ -88,24 +93,37 @@ class StoragePickerLayoutInstrumentationTest {
     @Test fun narrowLargeTextKeepsConfirmationAndCancelReachable() {
         var confirmations = 0
         var cancellations = 0
+        var safeHeight = 0f
         composeRule.setContent {
             BkxTheme {
                 val density = LocalDensity.current.density
                 CompositionLocalProvider(LocalDensity provides Density(density, fontScale = 1.5f)) {
-                    Box(Modifier.size(320.dp, 480.dp)) {
-                        StoragePickerLayout(
-                            title = "Choose destination", locationsRequested = false,
-                            onToggleLocations = {}, onCancel = { cancellations++ }, allowFolderSelection = true,
-                            canUseFolder = true, onUseFolder = { confirmations++ }, currentFolderLabel = "/storage/emulated/0/Long folder name",
-                            locations = {}, browser = { Text("Files", Modifier.testTag("fixture-browser")) },
-                        )
+                    // Consume real insets outside the controlled fixture, rather than subtracting
+                    // the system bars again from a nominal 480dp content height.
+                    BoxWithConstraints(Modifier.windowInsetsPadding(WindowInsets.safeDrawing)) {
+                        val height = minOf(maxHeight, 480.dp)
+                        SideEffect { safeHeight = height.value }
+                        Box(Modifier.size(320.dp, height)) {
+                            StoragePickerLayout(
+                                title = "Choose destination", locationsRequested = false,
+                                onToggleLocations = {}, onCancel = { cancellations++ }, allowFolderSelection = true,
+                                canUseFolder = true, onUseFolder = { confirmations++ }, currentFolderLabel = "/storage/emulated/0/Long folder name",
+                                locations = {}, browser = { Text("Files", Modifier.testTag("fixture-browser")) },
+                            )
+                        }
                     }
                 }
             }
         }
-        composeRule.onNodeWithTag("storage-picker-stacked-actions").assertIsDisplayed()
+        val height = composeRule.runOnIdle { safeHeight }
+        val landscape = composeRule.activity.resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+        if (!landscape) check(height >= 479f) { "Tall narrow fixture did not receive its safe content height: $height" }
+        else check(height in 210f..390f) { "Unexpected landscape safe content height: $height" }
+        if (height >= 410f) composeRule.onNodeWithTag("storage-picker-stacked-actions").assertIsDisplayed()
+        else composeRule.onNodeWithTag("storage-picker-stacked-actions").assertDoesNotExist()
         composeRule.onNodeWithTag("fixture-browser").assertIsDisplayed()
-        composeRule.onNodeWithContentDescription("Selected folder: /storage/emulated/0/Long folder name").assertIsDisplayed()
+        if (height >= 330f) composeRule.onNodeWithContentDescription("Selected folder: /storage/emulated/0/Long folder name").assertIsDisplayed()
+        else composeRule.onNodeWithTag("storage-picker-confirmation-path").assertDoesNotExist()
         composeRule.onNodeWithTag("storage-picker-confirm-folder").assertIsDisplayed().performClick()
         composeRule.onNodeWithTag("storage-picker-cancel").assertIsDisplayed().performClick()
         composeRule.runOnIdle { assertEquals(1, confirmations); assertEquals(1, cancellations) }

@@ -10,6 +10,8 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performImeAction
+import androidx.compose.ui.test.ComposeTimeoutException
 import androidx.lifecycle.viewModelScope
 import androidx.test.platform.app.InstrumentationRegistry
 import com.mikeyphw.bkx.android.app.BkxAppViewModel
@@ -38,6 +40,7 @@ import org.junit.Test
 class ProductionDirectoryComposeInstrumentationTest {
     @get:Rule val composeRule = createAndroidComposeRule<ComponentActivity>()
 
+    @OptIn(androidx.compose.ui.test.ExperimentalTestApi::class)
     @Test fun nativeSearchAndNavigationRoundTrip() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val metrics = InstrumentationBaselineMetrics(context)
@@ -71,11 +74,16 @@ class ProductionDirectoryComposeInstrumentationTest {
                 }
             }
             fun waitFor(path: String, total: Int, projected: Boolean) {
-                composeRule.waitUntil(timeoutMillis = 60_000) {
-                    active.state.value.filesystemBrowser.let {
-                        it.currentPath == path && it.listingCurrent && !it.projectionLoading &&
-                            it.listingTotal == total && it.listingProjection.isNotEmpty() == projected
+                try {
+                    composeRule.waitUntil(timeoutMillis = 60_000) {
+                        active.state.value.filesystemBrowser.let {
+                            it.currentPath == path && it.listingCurrent && !it.projectionLoading &&
+                                it.listingTotal == total && it.listingProjection.isNotEmpty() == projected
+                        }
                     }
+                } catch (exc: ComposeTimeoutException) {
+                    val observed = active.state.value.filesystemBrowser
+                    throw AssertionError("Directory convergence failed: targetMatched=${observed.currentPath == path}, current=${observed.listingCurrent}, loading=${observed.loading}, projectionLoading=${observed.projectionLoading}, total=${observed.listingTotal}, projected=${observed.listingProjection.isNotEmpty()}, hasError=${observed.error != null}", exc)
                 }
             }
             waitFor(fixture.path, 552, false)
@@ -86,6 +94,7 @@ class ProductionDirectoryComposeInstrumentationTest {
             val searchStart = metrics.now()
             composeRule.onNodeWithTag("storage-inline-search").performTextInput(match.name)
             waitFor(fixture.path, 1, true)
+            composeRule.onNodeWithTag("storage-inline-search").performImeAction()
             assertEquals(listOf(match.path), active.state.value.filesystemBrowser.entries.map { it.path })
             metrics.elapsed("search_ns", searchStart)
             val scrollStart = metrics.now()
@@ -96,9 +105,10 @@ class ProductionDirectoryComposeInstrumentationTest {
             waitFor(fixture.path, 552, false)
             composeRule.onNodeWithTag("storage-inline-search").performTextInput("nested-folder")
             waitFor(fixture.path, 1, true)
+            composeRule.onNodeWithTag("storage-inline-search").performImeAction()
             composeRule.onNodeWithTag("storage-picker-directory-list").performScrollToIndex(2)
             val navigationStart = metrics.now()
-            composeRule.onNodeWithTag("storage-entry:${nested.path}").performClick()
+            composeRule.onNodeWithTag("storage-entry:${nested.path}").assertIsDisplayed().performClick()
             waitFor(nested.path, 1, false)
             metrics.elapsed("navigation_ns", navigationStart)
             assertEquals(listOf("child.txt"), active.state.value.filesystemBrowser.entries.map { it.name })

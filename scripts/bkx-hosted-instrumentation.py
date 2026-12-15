@@ -397,32 +397,93 @@ def device(api=36):
     return {'serial':SERIAL,'api':api,'abi':'x86_64','emulator':True,'shell_uid':2000,'fingerprint':fingerprint}
 
 
-def profile_observation(profile):
+class ProfileMismatch(ValueError):
+    """A recognized configuration mismatch, never an ADB transport failure."""
+
+
+def profile_observation(profile, api=36):
     cfg=PROFILES[profile]
-    def shell(*args): return adb('shell',*args).stdout.strip()
-    require(f"Override size: {cfg['width']}x{cfg['height']}" in shell('wm','size').splitlines(),'Viewport readback mismatch')
-    require(f"Override density: {cfg['density']}" in shell('wm','density').splitlines(),'Density readback mismatch')
-    require(shell('settings','get','system','font_scale')==cfg['font'],'Font readback mismatch')
-    require(shell('settings','get','system','accelerometer_rotation')=='0','Unlocked rotation')
-    require(shell('settings','get','system','user_rotation')==str(cfg['rotation']),'Rotation readback mismatch')
-    require(shell('cmd','uimode','night')==f"Night mode: {cfg['night']}",'Theme readback mismatch')
+    def shell(*args):
+        result=adb('shell',*args,timeout=10)
+        require(not result.stderr.strip(), 'Configuration query transport warning/error')
+        return result.stdout.strip()
+    def match(ok, field, actual=None):
+        if not ok:
+            # Only export bounded, known configuration values; no arbitrary shell output.
+            detail=f' ({actual})' if actual is not None else ''
+            raise ProfileMismatch(f'{field} readback mismatch{detail}')
+    match(f"Override size: {cfg['width']}x{cfg['height']}" in shell('wm','size').splitlines(),'Viewport')
+    match(f"Override density: {cfg['density']}" in shell('wm','density').splitlines(),'Density')
+    font=shell('settings','get','system','font_scale')
+    match(font==cfg['font'],'Font')
+    match(shell('settings','get','system','accelerometer_rotation')=='0','Rotation lock')
+    match(shell('settings','get','system','user_rotation')==str(cfg['rotation']),'Rotation')
+    if api>=36:
+        match(shell('wm','user-rotation')==f"lock {cfg['rotation']}",'WindowManager rotation lock')
+    night=shell('cmd','uimode','night')
+    mode=re.fullmatch(r'Night mode: (yes|no|auto|custom_schedule|custom_bedtime|unknown)',night)
+    match(mode is not None and mode[1]==cfg['night'],'Theme',f"expected={cfg['night']} observed={mode[1] if mode else 'unrecognized'}")
     return dict(cfg)
 
 
-def configure_profile(profile):
+def request_profile_lock(profile, api):
+    cfg=PROFILES[profile]
+    for args in [('settings','put','system','accelerometer_rotation','0'),
+                 ('settings','put','system','user_rotation',str(cfg['rotation']))]:
+        adb('shell',*args,timeout=10)
+    if api>=36:
+        adb('shell','wm','user-rotation','lock',str(cfg['rotation']),timeout=10)
+    adb('shell','cmd','uimode','night',cfg['night'],timeout=10)
+
+
+def settle_profile(profile, api, *, reassert=False):
+    # HookLab's stable-sample approach: repair only requested settings, before
+    # executing a test. Post-test checks observe without mutating the environment.
+    deadline=time.monotonic()+30
+    stable=0
+    last=ProfileMismatch('Configuration did not converge')
+    for poll in range(40):
+        if poll==10 and reassert:
+            request_profile_lock(profile,api)
+            stable=0
+        try:
+            value=profile_observation(profile,api)
+            stable+=1
+            if stable==2: return value
+        except ProfileMismatch as exc:
+            last=exc
+            stable=0
+        if time.monotonic()>=deadline: break
+        time.sleep(.25)
+    raise last
+
+
+def configure_profile(profile, api=36):
     cfg=PROFILES[profile]
     for args in [('wm','size',f"{cfg['width']}x{cfg['height']}"),('wm','density',str(cfg['density'])),
-                 ('settings','put','system','font_scale',cfg['font']),('settings','put','system','accelerometer_rotation','0'),
-                 ('settings','put','system','user_rotation',str(cfg['rotation'])),('cmd','uimode','night',cfg['night'])]:
-        adb('shell',*args)
-    # Wait for asynchronous settings readback, not for instrumentation success.
-    deadline=time.monotonic()+15
-    while True:
-        try: return profile_observation(profile)
-        except ValueError:
-            if time.monotonic()>=deadline: raise
-            time.sleep(.25)
+                 ('settings','put','system','font_scale',cfg['font'])]:
+        adb('shell',*args,timeout=10)
+    request_profile_lock(profile,api)
+    return settle_profile(profile,api,reassert=True)
 
+
+def await_process_absence():
+    # ADB exit 1 with empty stdout/stderr is the only admitted absence result.
+    # Never mistake transport errors or a malformed process query for process death.
+    stable=0
+    for _ in range(20):
+        result=adb('shell','pidof',PACKAGE,timeout=10,check=False)
+        value=result.stdout.strip()
+        require(not result.stderr.strip(),'Restart process query transport failure')
+        if result.returncode==1 and not value:
+            stable+=1
+            if stable==2: return stable
+        else:
+            require(result.returncode==0 and re.fullmatch(r'[1-9][0-9]*(?:\s+[1-9][0-9]*)*',value) is not None,
+                    'Restart process query invalid')
+            stable=0
+        time.sleep(.25)
+    raise ValueError('Test process did not become stably absent')
 
 def failure_diagnostics(out):
     # Only retain exception class names and log tags, never whole logcat lines.
@@ -459,7 +520,7 @@ def run_case(folder, out, edition, bind, tools, campaign="foundation", case=None
         verified_target = True
         if case:
             stage = 'profile-configuration'
-            state['profile_before']=configure_profile(case['profile'])
+            state['profile_before']=configure_profile(case['profile'],case['api'])
         stage = 'installation'
         for name,pkg in (('app.apk',PACKAGE),('test.apk',PACKAGE+'.test')):
             # A failed install can still leave state; cleanup only packages proven absent before this run.
@@ -468,10 +529,14 @@ def run_case(folder, out, edition, bind, tools, campaign="foundation", case=None
             p = adb('install','-t',folder/name,timeout=180)
             require('Success' in p.stdout.splitlines(),'APK installation not acknowledged')
         expected = {PACKAGE:r['app_sha256'],PACKAGE+'.test':r['test_apk_sha256']}
+        if case:
+            stage = 'post-install-profile'
+            request_profile_lock(case['profile'],case['api'])
+            state['profile_before']=settle_profile(case['profile'],case['api'],reassert=True)
         def observe():
             require(target() == state['device'],'Device identity changed')
             require(installed_path(PRODUCTION) is None and installed_path(PRODUCTION+'.test') is None,'Production APK unexpectedly present')
-            if case: profile_observation(case['profile'])
+            if case: settle_profile(case['profile'],case['api'])
             actual = {pkg:installed_hash(pkg) for pkg in expected}
             require(actual == expected,'Installed APK bytes differ')
             return actual
@@ -485,15 +550,20 @@ def run_case(folder, out, edition, bind, tools, campaign="foundation", case=None
             logfile = out/f'test-{i+1}.txt'
             args=[]
             if case:
+                stage = 'pre-test-profile'
+                settle_profile(case['profile'],case['api'],reassert=True)
                 args=['-e','bkxIqProfile',case['profile'],'-e','bkxIqApi',str(case['api'])]
                 if test in RESTART_ROSTER:
                     args += ['-e','bkxIqRestartNonce',nonce_for(case,'picker-process-restart')]
                     if test==RESTART_ROSTER[1]:
                         require(roster[i-1]==RESTART_ROSTER[0],'Restart order mismatch')
+                        stage = 'process-restart'
                         adb('shell','am','force-stop',PACKAGE)
+                        state['restart_absence_samples']=await_process_absence()
                 if test in METRICS:
                     adb('shell','run-as',PACKAGE,'rm','-f','files/bkx-iq-metrics.json')
                     args += ['-e','bkxIqNonce',nonce_for(case,test)]
+            stage = 'instrumentation-transport'
             started=time.monotonic_ns()
             try:
                 p = adb('shell','am','instrument','-w','-r','-e','class',test,*args,RUNNER,timeout=180,check=False)
@@ -522,12 +592,14 @@ def run_case(folder, out, edition, bind, tools, campaign="foundation", case=None
             stage = 'installed-identity'
             observe()
         state['installed_after'] = observe()
-        if case: state['profile_after']=profile_observation(case['profile'])
+        if case: state['profile_after']=settle_profile(case['profile'],case['api'])
         state['status'] = 'PASS'
     except (OSError,ValueError,KeyError,TypeError,zipfile.BadZipFile,subprocess.SubprocessError) as exc:
         state['status'] = 'FAIL'
         state['error'] = str(exc)[:500]
         state['failure_kind'] = stage
+        if state['tests'] and stage.startswith('instrumentation-'):
+            state['failure_test'] = state['tests'][-1]['test_id']
         if verified_target:
             try:
                 if target() == state['device']:
@@ -557,7 +629,7 @@ def run_case(folder, out, edition, bind, tools, campaign="foundation", case=None
                 state['error'] = 'Owned package cleanup could not be verified'
             state['status'] = 'FAIL'
         dump(out/'execution.json',state)
-    require(state['status'] == 'PASS','Hosted execution failed; see bounded evidence')
+    require(state['status'] == 'PASS',f"Hosted execution failed at {state.get('failure_kind','unknown')}; see bounded evidence")
 
 
 def verify(folder,out,edition,bind,campaign="foundation",case=None):
@@ -576,6 +648,9 @@ def verify(folder,out,edition,bind,campaign="foundation",case=None):
     if case:
         require(case['edition']==edition and campaign=='stgui13m' and s.get('matrix_case')==case,'Wrong matrix case')
         require(s.get('profile_before')==PROFILES[case['profile']]==s.get('profile_after'),'Profile evidence mismatch')
+        if RESTART_ROSTER[1] in roster:
+            require(type(s.get('restart_absence_samples')) is int and s['restart_absence_samples']==2,'Missing stable process-absence witness')
+        else: require('restart_absence_samples' not in s,'Unexpected process-absence witness')
     else: require('matrix_case' not in s,'Matrix receipt cannot satisfy nonmatrix campaign')
     d = s['device']
     require(all(d.get(k)==v for k,v in {'serial':SERIAL,'api':case['api'] if case else 36,'abi':'x86_64','emulator':True,'shell_uid':2000}.items()) and

@@ -84,6 +84,7 @@ class MatrixContracts(unittest.TestCase):
                 m=out/f'metrics-{i}.json';H.dump(m,{'nonce':H.nonce_for(case,test),'metrics':{k:42 for k in H.METRICS[test]}})
                 entry['metrics_sha256']=H.sha(m)
             state['tests'].append(entry)
+        if H.RESTART_ROSTER[1] in case['roster']: state['restart_absence_samples']=2
         H.dump(out/'execution.json',state)
         return folder,out,state
 
@@ -130,12 +131,41 @@ class MatrixContracts(unittest.TestCase):
     def test_profile_readback_refuses_mismatch(self):
         responses={('wm','size'):'Physical size: 1080x2400\nOverride size: 640x1440',('wm','density'):'Override density: 320',
             ('settings','get','system','font_scale'):'1.6',('settings','get','system','accelerometer_rotation'):'0',
-            ('settings','get','system','user_rotation'):'0',('cmd','uimode','night'):'Night mode: no'}
+            ('settings','get','system','user_rotation'):'0',('wm','user-rotation'):'lock 0',('cmd','uimode','night'):'Night mode: no'}
         def fake(*args,**kw):return subprocess.CompletedProcess(args,0,responses[args[1:]],'')
         with patch.object(H,'adb',side_effect=fake):
             self.assertEqual(H.profile_observation('compact'),H.PROFILES['compact'])
             responses[('settings','get','system','font_scale')]='1.0'
             with self.assertRaises(ValueError):H.profile_observation('compact')
+
+    def test_profile_convergence_and_transport_refusal(self):
+        ok=H.PROFILES['standard']; mismatch=H.ProfileMismatch('Theme readback mismatch')
+        with patch.object(H,'profile_observation',side_effect=[mismatch,ok,mismatch,ok,ok]),patch.object(H.time,'sleep'),patch.object(H,'request_profile_lock') as lock:
+            self.assertEqual(H.settle_profile('standard',36,reassert=True),ok)
+            lock.assert_not_called()
+        with patch.object(H,'profile_observation',side_effect=[mismatch]*10+[ok,ok]),patch.object(H.time,'sleep'),patch.object(H,'request_profile_lock') as lock:
+            self.assertEqual(H.settle_profile('standard',36,reassert=True),ok)
+            lock.assert_called_once_with('standard',36)
+        with patch.object(H,'profile_observation',side_effect=mismatch),patch.object(H.time,'sleep'),patch.object(H,'request_profile_lock') as lock:
+            with self.assertRaises(H.ProfileMismatch):H.settle_profile('standard',36)
+            lock.assert_not_called()
+        with patch.object(H,'profile_observation',side_effect=ValueError('ADB failed')) as obs,patch.object(H,'request_profile_lock') as lock:
+            with self.assertRaisesRegex(ValueError,'ADB failed'):H.settle_profile('standard',36,reassert=True)
+            self.assertEqual(obs.call_count,1);lock.assert_not_called()
+
+    def test_process_absence_requires_two_clean_consecutive_samples(self):
+        def result(rc,stdout='',stderr=''):return subprocess.CompletedProcess([],rc,stdout,stderr)
+        with patch.object(H,'adb',side_effect=[result(1),result(0,'123'),result(1),result(1)]),patch.object(H.time,'sleep'):
+            self.assertEqual(H.await_process_absence(),2)
+        for bad in (result(1,'','device offline'),result(2),result(0,'oops'),result(1,'123')):
+            with patch.object(H,'adb',return_value=bad),patch.object(H.time,'sleep'),self.assertRaises(ValueError):H.await_process_absence()
+        with patch.object(H,'adb',return_value=result(0,'123')),patch.object(H.time,'sleep'),self.assertRaisesRegex(ValueError,'stably absent'):
+            H.await_process_absence()
+        case=H.select_case(self.plan,'lite-api29-standard-4');folder,out,state=self.synthetic_case(case)
+        H.verify(folder,out,'lite',BIND,'stgui13m',case)
+        for value in (None,True,1,3):
+            state['restart_absence_samples']=value;H.dump(out/'execution.json',state)
+            with self.assertRaises(ValueError):H.verify(folder,out,'lite',BIND,'stgui13m',case)
 
     def test_runner_matrix_metrics_restart_and_cleanup(self):
         for id in ('embedded-api36-standard-1','lite-api29-standard-4'):
@@ -158,11 +188,12 @@ class MatrixContracts(unittest.TestCase):
                         self.assertEqual(args[args.index('bkxIqRestartNonce')+1],H.nonce_for(case,'picker-process-restart'))
                 elif args[:3]==('shell','am','force-stop'):
                     self.assertEqual(args[-1],H.PACKAGE);answer=''
+                elif args==('shell','pidof',H.PACKAGE):return subprocess.CompletedProcess(args,1,'','')
                 elif args[:3]==('shell','run-as',H.PACKAGE):measurement.clear();answer=''
                 elif args[:3]==('exec-out','run-as',H.PACKAGE):answer=H.json.dumps(measurement)
                 else:raise AssertionError(args)
                 return subprocess.CompletedProcess(args,0,answer,'')
-            with patch.object(H,'pair_receipt',return_value=r),patch.object(H,'device',return_value={**DEVICE,'api':case['api']}),patch.object(H,'installed_path',side_effect=lambda p:'/fake/base.apk' if p in installed else None),patch.object(H,'installed_hash',side_effect=lambda p:installed[p]),patch.object(H,'adb',side_effect=fake_adb),patch.object(H,'configure_profile',return_value=H.PROFILES[case['profile']]),patch.object(H,'profile_observation',return_value=H.PROFILES[case['profile']]):
+            with patch.object(H,'pair_receipt',return_value=r),patch.object(H,'device',return_value={**DEVICE,'api':case['api']}),patch.object(H,'installed_path',side_effect=lambda p:'/fake/base.apk' if p in installed else None),patch.object(H,'installed_hash',side_effect=lambda p:installed[p]),patch.object(H,'adb',side_effect=fake_adb),patch.object(H,'configure_profile',return_value=H.PROFILES[case['profile']]),patch.object(H,'profile_observation',return_value=H.PROFILES[case['profile']]),patch.object(H,'request_profile_lock'),patch.object(H.time,'sleep'):
                 H.run_case(folder,out,edition,BIND,self.root,'stgui13m',case)
             self.assertEqual(installed,{})
             H.verify(folder,out,edition,BIND,'stgui13m',case)
@@ -171,6 +202,7 @@ class MatrixContracts(unittest.TestCase):
                 prep=next(i for i,e in enumerate(events) if H.RESTART_ROSTER[0] in e)
                 verify=next(i for i,e in enumerate(events) if H.RESTART_ROSTER[1] in e)
                 self.assertLess(prep,stop);self.assertLess(stop,verify)
+                self.assertEqual(events[stop+1:stop+3],[('shell','pidof',H.PACKAGE)]*2)
 
     def test_baseline_never_combines_distinct_system_images(self):
         for c in self.plan['cases']:

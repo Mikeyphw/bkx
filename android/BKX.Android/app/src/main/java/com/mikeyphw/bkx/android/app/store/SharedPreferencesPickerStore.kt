@@ -24,11 +24,18 @@ class SharedPreferencesPickerStore(context: Context, preferenceName: String = "b
         if (decoded == null && prefs.contains("interrupted")) prefs.edit().remove("interrupted").apply()
         decoded
     }
-    override fun saveInterrupted(value: PickerInterruptedSession, expectedOwner: String?): Boolean = synchronized(lock) {
+    override fun saveInterrupted(value: PickerInterruptedSession, expectedOwner: String?): Boolean =
+        saveInterruptedInternal(value, expectedOwner, durable = false)
+
+    /** For explicit off-main-thread durable recovery qualification. Interactive writes stay asynchronous. */
+    internal fun saveInterruptedDurably(value: PickerInterruptedSession, expectedOwner: String? = value.owner): Boolean =
+        saveInterruptedInternal(value, expectedOwner, durable = true)
+
+    private fun saveInterruptedInternal(value: PickerInterruptedSession, expectedOwner: String?, durable: Boolean): Boolean = synchronized(lock) {
         val current = interrupted()
         if (!PickerRecoveryCodec.canSave(current?.owner, value.owner, expectedOwner)) return@synchronized false
-        prefs.edit().putString("interrupted", PickerRecoveryCodec.encode(value)).apply()
-        true
+        val edit = prefs.edit().putString("interrupted", PickerRecoveryCodec.encode(value))
+        if (durable) edit.commit() else { edit.apply(); true }
     }
     override fun clearInterrupted(owner: String) {
         synchronized(lock) {

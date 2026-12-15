@@ -1,11 +1,12 @@
 package dirsnapshot
 
 import (
+	"bkx/internal/dirtext"
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 )
 
@@ -25,11 +26,50 @@ type Projection struct {
 	MaxModified  *int64   `json:"max_modified"`
 }
 
+// encoding/json accepts lone UTF-16 surrogates by replacing them with U+FFFD.
+// A literal query must not silently change identity; reject only malformed pairs.
+func validScalarEscapes(raw string) bool {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '\\' {
+			continue
+		}
+		i++
+		if i >= len(raw) {
+			return false
+		}
+		if raw[i] != 'u' {
+			continue
+		}
+		if i+4 >= len(raw) {
+			return false
+		}
+		cp, err := strconv.ParseUint(raw[i+1:i+5], 16, 16)
+		if err != nil {
+			return false
+		}
+		i += 4
+		if cp >= 0xdc00 && cp <= 0xdfff {
+			return false
+		}
+		if cp >= 0xd800 && cp <= 0xdbff {
+			if i+6 >= len(raw) || raw[i+1:i+3] != "\\u" {
+				return false
+			}
+			low, err := strconv.ParseUint(raw[i+3:i+7], 16, 16)
+			if err != nil || low < 0xdc00 || low > 0xdfff {
+				return false
+			}
+			i += 6
+		}
+	}
+	return true
+}
+
 func ParseProjection(raw string) (*Projection, error) {
 	if raw == "" {
 		return nil, nil
 	}
-	if len(raw) > 4096 || !utf8.ValidString(raw) {
+	if len(raw) > 4096 || !utf8.ValidString(raw) || !validScalarEscapes(raw) {
 		return nil, fmt.Errorf("invalid directory projection")
 	}
 	var p *Projection
@@ -63,7 +103,7 @@ func ParseProjection(raw string) (*Projection, error) {
 				return nil, fmt.Errorf("invalid extension")
 			}
 			for _, r := range part {
-				if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' && r != '-' {
+				if !dirtext.Alnum(r) && r != '_' && r != '-' {
 					return nil, fmt.Errorf("invalid extension")
 				}
 			}
@@ -77,7 +117,7 @@ func ParseProjection(raw string) (*Projection, error) {
 	if p.MinSize != nil && p.MaxSize != nil && *p.MinSize >= *p.MaxSize || p.MinModified != nil && p.MaxModified != nil && *p.MinModified > *p.MaxModified {
 		return nil, fmt.Errorf("invalid projection range")
 	}
-	p.Query = strings.TrimSpace(p.Query)
+	p.Query = dirtext.Trim(p.Query)
 	return p, nil
 }
 func (p *Projection) matches(r diskRecord) bool {
@@ -103,10 +143,10 @@ func (p *Projection) matches(r diskRecord) bool {
 		if o.Kind != "file" {
 			return false
 		}
-		name := strings.ToLower(o.Name)
+		name := dirtext.Fold(o.Name)
 		match := false
 		for _, ext := range p.Extensions {
-			suffix := "." + strings.ToLower(ext)
+			suffix := "." + dirtext.Fold(ext)
 			if len(name) > len(suffix) && strings.HasSuffix(name, suffix) {
 				match = true
 				break
@@ -132,8 +172,7 @@ func (p *Projection) matches(r diskRecord) bool {
 // Match literal names using Unicode simple case folding, without regex work or
 // locale-specific filesystem access. The backend is authoritative for projections.
 func containsFold(s, q string) bool {
-	fold := func(r rune) rune { return unicode.ToLower(unicode.ToUpper(r)) }
-	return strings.Contains(strings.Map(fold, s), strings.Map(fold, q))
+	return strings.Contains(dirtext.Fold(s), dirtext.Fold(q))
 }
 func cmpInt(a, b int64) int {
 	if a < b {
@@ -174,7 +213,7 @@ func typeKey(o Order) string {
 	ext := ""
 	if o.Kind == "file" {
 		if i := strings.LastIndex(o.Name, "."); i >= 0 {
-			ext = strings.ToLower(o.Name[i+1:])
+			ext = dirtext.Fold(o.Name[i+1:])
 		}
 	}
 	return kind + ":" + ext
@@ -189,7 +228,7 @@ func (p *Projection) less(a, b diskRecord) bool {
 	case "Listing":
 		return orderLess(a, b)
 	case "Name":
-		n = strings.Compare(strings.ToLower(x.Name), strings.ToLower(y.Name))
+		n = strings.Compare(dirtext.Fold(x.Name), dirtext.Fold(y.Name))
 		if p.Descending {
 			n = -n
 		}
@@ -220,7 +259,7 @@ func (p *Projection) less(a, b diskRecord) bool {
 	if n != 0 {
 		return n < 0
 	}
-	if n = strings.Compare(strings.ToLower(x.Name), strings.ToLower(y.Name)); n != 0 {
+	if n = strings.Compare(dirtext.Fold(x.Name), dirtext.Fold(y.Name)); n != 0 {
 		return n < 0
 	}
 	if x.Name != y.Name {

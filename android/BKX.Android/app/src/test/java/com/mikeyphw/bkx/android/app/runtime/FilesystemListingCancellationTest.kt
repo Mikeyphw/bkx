@@ -62,4 +62,14 @@ class FilesystemListingCancellationTest {
         queued.finish()
         check(queued.isSuperseded())
     }
+    @Test fun supersessionBeforeCoordinatorRegistrationSuppressesDispatch() {
+        val cancelled=AtomicBoolean(true)
+        val late=FilesystemListingCancellation(cancelled::get)
+        assertFalse(late.beginDispatch()); assertTrue(late.isSuperseded())
+        cancelled.set(false); assertTrue(late.isSuperseded())
+        val during=FilesystemListingCancellation(cancelled::get)
+        assertTrue(during.beginDispatch()); cancelled.set(true)
+        assertTrue(during.isSuperseded()); assertTrue(during.supersede()); during.finish()
+        assertTrue(during.isSuperseded()); assertFalse(during.supersede())
+    }
 }

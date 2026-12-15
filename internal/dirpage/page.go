@@ -70,3 +70,12 @@ func (r Request) Build(resolved, route string, limit, returned, total int, more 
 		MountIdentity: r.MountIdentity, ShowHidden: r.Hidden, RequestedLimit: r.Limit, EffectiveLimit: limit,
 		Offset: r.Offset, Returned: returned, Total: total, HasMore: more, Projection: r.Projection}, nil
 }
+
+// KnownMetadata keeps the directory wire contract nonnegative. Historical timestamps
+// or unknown sizes must remain unknown, not become misleading zero values.
+func KnownMetadata(value *int64) *int64 {
+	if value != nil && *value < 0 {
+		return nil
+	}
+	return value
+}

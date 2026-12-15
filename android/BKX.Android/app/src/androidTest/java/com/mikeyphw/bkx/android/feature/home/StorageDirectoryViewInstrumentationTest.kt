@@ -65,73 +65,89 @@ class StorageDirectoryViewInstrumentationTest {
         }
     }
 
-    @Test fun inlineSearchFiltersAndClearsWithoutPageRequest() {
+    @Test fun inlineSearchFiltersAndClearsWithoutUiPageRequest() {
         val root = "/storage/emulated/0"
         val rows = listOf(FilesystemBrowserEntry("$root/needle.zip", "needle.zip", FilesystemEntryKind.File),
             FilesystemBrowserEntry("$root/other.txt", "other.txt", FilesystemEntryKind.File))
-        val state = FilesystemBrowserUiState(open = true, target = FilesystemSelectionTarget.BackupSource,
-            currentPath = root, listedPath = root, requestId = "inline", entries = rows)
+        val model = mutableStateOf(FilesystemBrowserUiState(open = true, target = FilesystemSelectionTarget.BackupSource,
+            currentPath = root, listedPath = root, requestId = "inline", entries = rows, listingSnapshotId = "initial", listingTotal = rows.size))
+        val projections = mutableListOf<String>()
         val pages = mutableListOf<FilesystemPageRequest>()
-        composeRule.setContent { MaterialTheme { FilesystemBrowserDialog(state, { if (it is BkxHomeEvent.LoadFilesystemPage) pages.add(it.page) }) } }
+        // Presentation fixture: the real legacy disk index is exercised in LegacyDirectoryProjectionTest.
+        composeRule.setContent { MaterialTheme { FilesystemBrowserDialog(model.value, { event ->
+            when (event) {
+                is BkxHomeEvent.LoadFilesystemPage -> pages.add(event.page)
+                is BkxHomeEvent.SetFilesystemProjection -> {
+                    check(event.requestId == model.value.requestId && event.path == root)
+                    projections.add(event.projection)
+                    val criteria = event.criteria
+                    val filtered = if (event.projection.isEmpty()) rows else rows.filter(requireNotNull(criteria)::matches)
+                    model.value = model.value.copy(entries = filtered, listingTotal = filtered.size,
+                        listingProjection = event.projection, localProjectionCriteria = criteria.takeIf { event.projection.isNotEmpty() },
+                        localProjectionComplete = event.projection.isNotEmpty(), listingRevision = model.value.listingRevision + 1)
+                }
+                else -> Unit
+            }
+        }) } }
         composeRule.onNodeWithTag("storage-inline-search").performTextInput("needle")
-        composeRule.waitUntil(timeoutMillis = 5000) { composeRule.onAllNodes(hasTestTag("storage-view-summary")).fetchSemanticsNodes().isNotEmpty() }
+        composeRule.waitUntil(timeoutMillis = 5000) { model.value.localProjectionComplete && model.value.entries.size == 1 }
         composeRule.onNodeWithTag("storage-picker-directory-list").performScrollToIndex(2)
         composeRule.onNodeWithTag("storage-entry:${rows[0].path}").assertIsDisplayed()
         composeRule.onNodeWithTag("storage-inline-clear").performClick()
+        composeRule.waitUntil(timeoutMillis = 5000) { model.value.listingProjection.isEmpty() && model.value.entries.size == 2 }
         composeRule.onNodeWithTag("storage-picker-directory-list").performScrollToIndex(3)
         composeRule.onNodeWithTag("storage-entry:${rows[1].path}").assertIsDisplayed()
-        composeRule.runOnIdle { check(pages.isEmpty()) }
+        composeRule.runOnIdle { check(pages.isEmpty() && projections.size == 2) }
     }
 
-    @Test fun fullDirectorySearchCancelsAndRetriesPausedPage() {
+    @Test fun fullDirectorySearchCancelsAndRestartsProjection() {
         val root = "/storage/emulated/0"
         fun row(name: String) = FilesystemBrowserEntry("$root/$name", name, FilesystemEntryKind.File)
         val first = (0 until 500).map { row("part-$it") }
-        val second = (500 until 1000).map { row("part-$it") }
         val match = row("needle.zip")
         val model = mutableStateOf(FilesystemBrowserUiState(open = true, target = FilesystemSelectionTarget.BackupSource,
             currentPath = root, listedPath = root, requestId = "full-search", entries = first,
             nextOffset = 500, listingTotal = 1001, listingRevision = 1, listingSnapshotId = "test-snapshot"))
-        val pages = mutableListOf<FilesystemPageRequest>()
+        val events = mutableListOf<BkxHomeEvent>()
         composeRule.setContent { MaterialTheme {
             FilesystemBrowserDialog(model.value, { event ->
-                if (event is BkxHomeEvent.LoadFilesystemPage) {
-                    check(event.page == model.value.nextPageRequest())
-                    pages.add(event.page)
-                    model.value = model.value.copy(loading = true, listedPath = null, nextOffset = null, loadingPage = event.page)
-                } else if (event is BkxHomeEvent.PauseFilesystemPage) {
-                    FilesystemPaginationPolicy.pauseContinuation(model.value, event.page, model.value.listingRevision + 1)?.let { model.value = it }
+                when (event) {
+                    is BkxHomeEvent.SetFilesystemProjection -> {
+                        check(event.requestId == model.value.requestId && event.path == root && event.criteria?.matches(match) == true)
+                        events.add(event)
+                        model.value = model.value.copy(entries = emptyList(), loading = true, listedPath = null,
+                            nextOffset = null, listingProjection = event.projection, localProjectionCriteria = event.criteria,
+                            localProjectionComplete = false, projectionLoading = true, listingSnapshotId = "scan-1")
+                    }
+                    is BkxHomeEvent.PauseFilesystemProjection -> {
+                        events.add(event)
+                        model.value = requireNotNull(FilesystemPaginationPolicy.pauseProjection(model.value, event.requestId, event.snapshotId, 2))
+                    }
+                    is BkxHomeEvent.ResumeFilesystemProjection -> {
+                        check(event.requestId == "full-search" && event.snapshotId == "scan-1")
+                        events.add(event)
+                        model.value = model.value.copy(loading = true, projectionPaused = false, projectionLoading = true, listingSnapshotId = "scan-2")
+                    }
+                    else -> Unit
                 }
             })
         } }
-        composeRule.onNodeWithTag("storage-picker-more").performClick()
-        composeRule.onNodeWithTag("storage-view-options").performClick()
-        composeRule.onNodeWithTag("storage-search-query").performTextInput("needle")
-        composeRule.onNodeWithTag("storage-view-apply").performClick()
-        composeRule.runOnIdle { check(pages.map { it.offset } == listOf(500)) }
+        composeRule.onNodeWithTag("storage-inline-search").performTextInput("needle")
+        composeRule.waitUntil(timeoutMillis = 5000) { model.value.projectionLoading }
         composeRule.onNodeWithTag("storage-picker-directory-list").performScrollToIndex(1)
-        composeRule.onNodeWithTag("storage-full-scan").assertIsDisplayed()
+        composeRule.onNodeWithTag("storage-full-projection").assertIsDisplayed()
         composeRule.onNodeWithTag("storage-picker-confirm-folder").assertIsNotEnabled()
-        composeRule.onNodeWithTag("storage-pause-scan").performClick()
+        composeRule.onNodeWithTag("storage-pause-projection").performClick()
+        composeRule.runOnIdle { check(model.value.projectionPaused && model.value.entries.isEmpty() && !model.value.loading) }
+        composeRule.onNodeWithTag("storage-picker-confirm-folder").assertIsNotEnabled()
+        composeRule.onNodeWithTag("storage-resume-projection").performClick()
         composeRule.runOnIdle {
-            check(model.value.nextOffset == 500 && model.value.entries == first && !model.value.loading)
-        }
-        composeRule.waitUntil(timeoutMillis = 5000) { composeRule.onAllNodes(hasTestTag("storage-resume-scan")).fetchSemanticsNodes().isNotEmpty() }
-        composeRule.runOnIdle { check(pages.map { it.offset } == listOf(500)) }
-        composeRule.onNodeWithTag("storage-resume-scan").performClick()
-        composeRule.runOnIdle {
-            check(pages.map { it.offset } == listOf(500, 500))
-            model.value = model.value.copy(entries = first + second, loading = false, listedPath = root,
-                nextOffset = 1000, listingRevision = 3, loadingPage = null)
-        }
-        composeRule.runOnIdle {
-            check(pages.map { it.offset } == listOf(500, 500, 1000))
-            model.value = model.value.copy(entries = first + second + match, loading = false,
-                listedPath = root, nextOffset = null, listingRevision = 4, loadingPage = null)
+            check(events.size == 3 && model.value.listingSnapshotId == "scan-2")
+            model.value = model.value.copy(entries = listOf(match), loading = false, listedPath = root,
+                nextOffset = null, listingTotal = 1, listingRevision = 3, projectionLoading = false, localProjectionComplete = true)
         }
         composeRule.waitUntil(timeoutMillis = 5000) { composeRule.onAllNodes(hasTestTag("storage-view-summary")).fetchSemanticsNodes().isNotEmpty() }
         composeRule.onNodeWithTag("storage-picker-directory-list").performScrollToIndex(2)
         composeRule.onNodeWithTag("storage-entry:${match.path}").assertIsDisplayed()
-        composeRule.runOnIdle { check(pages.size == 3) }
     }
 }

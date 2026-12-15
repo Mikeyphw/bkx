@@ -10,6 +10,15 @@ class NativeBackupBasketPolicyTest {
     private val state = FilesystemBrowserUiState(open = true, target = FilesystemSelectionTarget.BackupSource,
         requestId = "basket", currentPath = folder, listedPath = folder, entries = listOf(a))
     private val batch = NativeBackupBatch("basket", folder, true, listOf(a,b))
+    @Test fun incompleteLocalProjectionCannotAdmitBasketBetweenPages() {
+        val criteria = DirectoryProjectionCriteria("a", "All", "Name", false, false, emptySet(), null, null, null, null)
+        val pending = state.copy(localProjectionCriteria = criteria, projectionLoading = true)
+        check(pending.listingCurrent && pending.projectionIncomplete)
+        check(!NativeBackupBatchPolicy.available(pending))
+        check(runCatching { NativeBackupBatchPolicy.prepareBasket(pending, BackupPlanDraft(), batch) }.isFailure)
+        val complete = pending.copy(projectionLoading = false, localProjectionComplete = true)
+        check(NativeBackupBatchPolicy.prepareBasket(complete, BackupPlanDraft(), batch) == batch.entries)
+    }
     @Test fun verifiesBothDirectoriesBeforeAtomicCommit() {
         val draft = BackupPlanDraft()
         check(NativeBackupBatchPolicy.prepareBasket(state, draft, batch) == listOf(a,b))

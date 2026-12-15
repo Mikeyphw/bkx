@@ -181,3 +181,39 @@ func TestCancelledProjectionCannotPublishPartialIndex(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestExceptionalUnicodeProjection(t *testing.T) {
+	for _, pair := range [][2]string{{"İ", "ı"}, {"Σ", "ς"}, {"K", "k"}, {"ẞ", "ß"}, {"𐐀", "𐐨"}, {"Ა", "ა"}} {
+		if !containsFold(pair[0], pair[1]) {
+			t.Fatalf("%q did not match %q", pair[0], pair[1])
+		}
+	}
+	var c DiskCache[string]
+	defer c.Close()
+	k := key("unicode")
+	k.Adaptive = true
+	k.Projection = `{"kind":"All","sort":"Name","extensions":[]}`
+	names := []string{"𐀀", "\ue000", "ς", "Σ", "σ", "İ", "ı", "I", "K", "K", "k", "𐐨", "𐐀"}
+	expected := []string{"I", "İ", "ı", "K", "k", "K", "Σ", "ς", "σ", "\ue000", "𐀀", "𐐀", "𐐨"}
+	rows, total, e := c.Page(k, 0, time.Now(), nil, func(emit Emit[string]) error {
+		for _, n := range names {
+			if e := emit(n, Order{Name: n, Kind: "file"}, n); e != nil {
+				return e
+			}
+		}
+		return nil
+	})
+	if e != nil || total != len(names) || fmt.Sprint(rows) != fmt.Sprint(expected) {
+		t.Fatal(rows, total, e)
+	}
+	for _, raw := range []string{`{"kind":"All","sort":"Name","query":"\ud800"}`, `{"kind":"All","sort":"Name","query":"\udc00"}`, `{"kind":"All","sort":"Name","query":"\ud800\u0041"}`} {
+		if _, e := ParseProjection(raw); e == nil {
+			t.Fatal("accepted invalid surrogate", raw)
+		}
+	}
+	for _, raw := range []string{`{"kind":"All","sort":"Name","query":"\ud801\udc00"}`, `{"kind":"All","sort":"Name","query":"\\ud800"}`} {
+		if _, e := ParseProjection(raw); e != nil {
+			t.Fatal(e)
+		}
+	}
+}

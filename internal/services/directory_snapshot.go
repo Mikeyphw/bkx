@@ -224,6 +224,13 @@ func directoryListResult(request dirpage.Request, resolved, route string, limit,
 	if err != nil {
 		return Result{}, berror.Validation(err.Error(), nil)
 	}
+	// Do not mutate the immutable snapshot's backing slice. Negative metadata is
+	// unknown to the Android bridge and must be omitted from the wire response.
+	artifacts = append([]Artifact(nil), artifacts...)
+	for i := range artifacts {
+		artifacts[i].SizeBytes = dirpage.KnownMetadata(artifacts[i].SizeBytes)
+		artifacts[i].ModifiedAtEpochMillis = dirpage.KnownMetadata(artifacts[i].ModifiedAtEpochMillis)
+	}
 	result := success(summary, nil, artifacts)
 	result.DirectoryPage = page
 	return result, nil

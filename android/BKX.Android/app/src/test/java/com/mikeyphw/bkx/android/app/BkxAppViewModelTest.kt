@@ -14,6 +14,17 @@ import com.mikeyphw.bkx.android.core.backup.BackupDestinationSelection
 import com.mikeyphw.bkx.android.core.backup.BackupPlanDraft
 import com.mikeyphw.bkx.android.core.backup.BackupPlanPreview
 import com.mikeyphw.bkx.android.core.backup.BackupSourceSelection
+import com.mikeyphw.bkx.android.core.backend.BackendPort
+import com.mikeyphw.bkx.android.core.backend.BackendSubmission
+import com.mikeyphw.bkx.android.core.bridge.BridgeArtifact
+import com.mikeyphw.bkx.android.core.bridge.BridgeJson
+import com.mikeyphw.bkx.android.core.bridge.BridgeRequestEnvelope
+import com.mikeyphw.bkx.android.core.bridge.BridgeRequestFiles
+import com.mikeyphw.bkx.android.core.files.DirectoryProjectionCriteria
+import com.mikeyphw.bkx.android.core.files.FilesystemSelectionTarget
+import java.io.File
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.int
 import com.mikeyphw.bkx.android.core.backend.BackendReadiness
 import com.mikeyphw.bkx.android.core.backend.FakeBackendPort
 import com.mikeyphw.bkx.android.core.operations.InMemoryOperationStateStore
@@ -378,6 +389,71 @@ class BkxAppViewModelTest {
             "Expected saved job failure message to preserve backend error detail, got: ${savedJobState.lastActionMessage}",
             savedJobState.lastActionMessage.orEmpty().contains("bad job"),
         )
+    }
+
+    @Test fun legacyProjectionUsesBoundedRawPagesAndReplaysLocalIndex() = runTest(dispatcher) {
+        val root = "/storage/emulated/0/legacy"
+        val total = 4161
+        val rawRequests = mutableListOf<Pair<Int, Int>>()
+        val fallback = FakeBackendPort()
+        val backend = object : BackendPort by fallback {
+            override suspend fun submit(request: BridgeRequestEnvelope, files: BridgeRequestFiles): BackendSubmission {
+                var summary = "OK"
+                var artifacts = emptyList<BridgeArtifact>()
+                if (request.operation == "filesystem.list") {
+                    val offset = request.payload.getValue("offset").jsonPrimitive.int
+                    val limit = request.payload.getValue("limit").jsonPrimitive.int
+                    rawRequests.add(offset to limit)
+                    check("directory_projection" !in request.payload)
+                    artifacts = (offset until minOf(total, offset + limit)).map {
+                        BridgeArtifact("file", "$root/item-${it.toString().padStart(5, '0')}.zip", sizeBytes = it.toLong())
+                    }
+                    val more = if (offset + artifacts.size < total) " More entries are available." else ""
+                    summary = "Listed ${artifacts.size} of $total entries in $root.$more"
+                }
+                val result = BridgeResultEnvelope(BridgeJson.SUPPORTED_PROTOCOL_VERSION, request.requestId,
+                    BridgeResultStatus.Success, summary, artifacts = artifacts)
+                File(files.resultFilePath).apply { parentFile?.mkdirs(); writeText(BridgeJson.json.encodeToString(BridgeResultEnvelope.serializer(), result)) }
+                return BackendSubmission(request.requestId, true, fallback.checkReadiness())
+            }
+            override suspend fun submitCancellableListing(request: BridgeRequestEnvelope, files: BridgeRequestFiles,
+                superseded: () -> Boolean): BackendSubmission {
+                check(!superseded())
+                return submit(request, files)
+            }
+        }
+        val directory = Files.createTempDirectory("bkx-legacy-projection-vm").toFile()
+        val vm = BkxAppViewModel(backend, InMemoryRunSummaryStore(), InMemoryOperationStateStore(), InMemorySettingsStore(),
+            requestBaseDirectoryPath = directory.absolutePath)
+        try {
+            advanceUntilIdle()
+            vm.onEvent(BkxHomeEvent.OpenFilesystemBrowser(FilesystemSelectionTarget.BackupSource, root))
+            waitUntil(15000) { vm.state.value.filesystemBrowser.listingCurrent }
+            val initial = vm.state.value.filesystemBrowser
+            check(initial.entries.size == 500 && initial.listingTotal == total)
+            val criteria = DirectoryProjectionCriteria("zip", "Files", "Name", true, false, emptySet(), null, null, null, null)
+            vm.onEvent(BkxHomeEvent.SetFilesystemProjection(initial.requestId, root, initial.showHidden, requireNotNull(criteria.wire()), criteria))
+            waitUntil(60000) { vm.state.value.filesystemBrowser.let { it.localProjectionComplete || it.error != null } }
+            val first = vm.state.value.filesystemBrowser
+            check(first.localProjectionComplete) { first.error.orEmpty() }
+            check(first.listingTotal == total && first.entries.size <= 500 && first.entries.first().name == "item-04160.zip")
+            check(rawRequests.drop(1) == (0 until total step 64).map { it to 64 })
+            val rawCount = rawRequests.size
+            vm.onEvent(BkxHomeEvent.LoadFilesystemPage(requireNotNull(first.nextPageRequest())))
+            waitUntil(15000) { vm.state.value.filesystemBrowser.let { it.listingCurrent && it.windowStart > 0 } }
+            val second = vm.state.value.filesystemBrowser
+            check(second.entries.first().name == "item-${(total - 1 - first.entries.size).toString().padStart(5, '0')}.zip")
+            vm.onEvent(BkxHomeEvent.LoadFilesystemPage(requireNotNull(second.previousWindowRequest())))
+            waitUntil(15000) { vm.state.value.filesystemBrowser.let { it.listingCurrent && it.windowStart == 0 } }
+            check(vm.state.value.filesystemBrowser.entries == first.entries && rawRequests.size == rawCount)
+            vm.onEvent(BkxHomeEvent.LoadFilesystemPage(requireNotNull(first.nextPageRequest())))
+            advanceUntilIdle()
+            check(vm.state.value.filesystemBrowser.windowStart == 0 && rawRequests.size == rawCount)
+        } finally {
+            vm.onEvent(BkxHomeEvent.CloseFilesystemBrowser)
+            advanceUntilIdle()
+            directory.deleteRecursively()
+        }
     }
 
     private fun viewModel(

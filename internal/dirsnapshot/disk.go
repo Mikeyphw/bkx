@@ -8,11 +8,11 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
+	"bkx/internal/dirtext"
 	"bkx/internal/listcancel"
 )
 
@@ -246,7 +246,7 @@ func orderLess(a, b diskRecord) bool {
 	if a.Order.Directory != b.Order.Directory {
 		return a.Order.Directory
 	}
-	x, y := strings.ToLower(a.Order.Name), strings.ToLower(b.Order.Name)
+	x, y := dirtext.Fold(a.Order.Name), dirtext.Fold(b.Order.Name)
 	if x != y {
 		return x < y
 	}

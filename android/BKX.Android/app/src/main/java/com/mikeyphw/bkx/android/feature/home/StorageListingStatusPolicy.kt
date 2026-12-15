@@ -49,7 +49,7 @@ internal object StorageListingStatusPolicy {
                 (mount?.endpoint as? StorageEndpoint.RemovableVolume)?.mountIdentity != null)
     }
 
-    fun canShowEntries(state: FilesystemBrowserUiState): Boolean = state.listingCurrent &&
+    fun canShowEntries(state: FilesystemBrowserUiState): Boolean = state.listingCurrent && !state.projectionIncomplete &&
         state.currentPath.isNotBlank() && allowedPath(state) && !state.volumeVerificationPending &&
         !(state.catalogRefreshing && RemovableVolumePolicy.isObservedVolumePath(state.currentPath)) && readableVolume(state)
 

@@ -4,7 +4,8 @@ import com.mikeyphw.bkx.android.core.files.FilesystemBrowserEntry
 import com.mikeyphw.bkx.android.core.files.FilesystemBrowserUiState
 import com.mikeyphw.bkx.android.core.files.FilesystemEntryKind
 import com.mikeyphw.bkx.android.core.files.RemovableVolumePolicy
-import java.util.Locale
+import com.mikeyphw.bkx.android.core.files.DirectoryText
+import com.mikeyphw.bkx.android.core.files.DirectoryProjectionCriteria
 
 internal enum class StorageSort(val label: String) {
     Listing("Original order"), Name("Name"), Modified("Modified date"), Size("Size"), Type("Type")
@@ -24,44 +25,26 @@ internal data class StorageViewOptions(
     val metadata: Boolean = true,
     val advanced: StorageAdvancedFilter = StorageAdvancedFilter(),
 ) {
-    val filtered: Boolean get() = query.isNotBlank() || filter != StorageKindFilter.All || advanced.active
+    val filtered: Boolean get() = DirectoryText.trim(query).isNotEmpty() || filter != StorageKindFilter.All || advanced.active
     val customized: Boolean get() = listingOptions() != StorageViewOptions()
     /** Presentation changes never restart a directory scan or reorder results. */
     fun listingOptions(): StorageViewOptions = copy(layout = StorageLayout.List, thumbnails = false, metadata = true)
     val requiresCompleteListing: Boolean get() = filtered || sort != StorageSort.Listing || foldersFirst
 
-    /** Canonical JSON string is echoed by the backend and bound to a snapshot key.
-     * No display-only settings or paths may enter the projection. */
-    fun backendProjection(): String? {
-        if (!requiresCompleteListing) return ""
+    fun criteria(): DirectoryProjectionCriteria? {
+        if (!advanced.valid || !DirectoryText.valid(query) || query.toByteArray(Charsets.UTF_8).size > 1024) return null
         val tokens = StorageAdvancedFilter.extensionTokens(advanced.extensions) ?: return null
-        if (!advanced.valid || query.toByteArray(Charsets.UTF_8).size > 1024) return null
-        fun quote(s: String): String = buildString {
-            append('"')
-            for (c in s) when (c) {
-                '"' -> append("\\\"")
-                '\\' -> append("\\\\")
-                else -> if (c.code < 32) append("\\u" + c.code.toString(16).padStart(4, '0')) else append(c)
-            }
-            append('"')
-        }
         val size = advanced.size.takeIf { it != StorageSizeFilter.Any }
         val age = advanced.age.takeIf { it != StorageAgeFilter.Any }
-        val cutoff = age?.let { (advanced.anchorMillis - it.days * 86_400_000L).coerceAtLeast(0L) }
-        return buildString {
-            append("{\"query\":").append(quote(query.trim()))
-            append(",\"kind\":").append(quote(filter.name))
-            append(",\"sort\":").append(quote(sort.name))
-            append(",\"descending\":").append(descending && sort != StorageSort.Listing)
-            append(",\"folders_first\":").append(foldersFirst)
-            append(",\"extensions\":").append(tokens.sorted().joinToString(",", "[", "]", transform = ::quote))
-            append(",\"min_size\":").append(size?.minimum)
-            append(",\"max_size_exclusive\":").append(size?.maximumExclusive)
-            append(",\"min_modified\":").append(cutoff)
-            append(",\"max_modified\":").append(advanced.anchorMillis.takeIf { age != null })
-            append('}')
-        }.takeIf { it.toByteArray(Charsets.UTF_8).size <= 4096 }
+        return DirectoryProjectionCriteria(DirectoryText.trim(query), filter.name, sort.name, descending && sort != StorageSort.Listing,
+            foldersFirst, tokens, size?.minimum, size?.maximumExclusive,
+            age?.let { (advanced.anchorMillis - it.days * 86_400_000L).coerceAtLeast(0L) }, advanced.anchorMillis.takeIf { age != null })
     }
+
+    /** Canonical JSON string is echoed by the backend and bound to a snapshot key.
+     * No display-only settings or paths may enter the projection. */
+    fun backendProjection(): String? = if (!requiresCompleteListing) "" else criteria()?.wire()
+
 }
 internal data class StorageDirectoryView(val entries: List<FilesystemBrowserEntry>, val loadedCount: Int, val more: Boolean, val indexed: Boolean = false, val windowStart: Int = 0, val windowEnd: Int = 0, val legacyWindowed: Boolean = false) {
     val summary: String get() = if (legacyWindowed) "${entries.size} displayed · legacy window $windowStart–$windowEnd of $loadedCount · Global search and ordering unavailable" else if (indexed) "${entries.size} displayed · indexed rows $windowStart–$windowEnd of $loadedCount" else if (more) "${entries.size} of $loadedCount loaded entries · More entries available (incomplete)"
@@ -76,13 +59,13 @@ internal object StorageDirectoryViewPolicy {
     /** Only dispatch another page when the current view needs a complete directory and the
      * user has not paused loading. Stale/invalid/removable states never produce a request. */
     fun automaticPage(state: FilesystemBrowserUiState, options: StorageViewOptions, paused: Boolean) =
-        if (state.listingVersion != 2 && !state.legacyWindowed && options.requiresCompleteListing && !paused && StorageListingStatusPolicy.canShowEntries(state)) state.nextPageRequest() else null
+        if (!state.indexedListing && state.localProjectionCriteria == null && !state.legacyWindowed && options.requiresCompleteListing && !paused && StorageListingStatusPolicy.canShowEntries(state)) state.nextPageRequest() else null
 
     fun resolve(state: FilesystemBrowserUiState, options: StorageViewOptions, deferPartial: Boolean = false, checkActive: () -> Unit = {}): StorageDirectoryView {
         if (!StorageListingStatusPolicy.canShowEntries(state)) {
             return StorageDirectoryView(emptyList(), 0, false)
         }
-        if (state.listingVersion == 2) {
+        if (state.indexedListing) {
             // Global ordering and filtering already ran against the bounded disk index.
             // Never re-sort the local window or claim that its admitted count is the raw total.
             if (options.backendProjection() != state.listingProjection) return StorageDirectoryView(emptyList(), 0, false)
@@ -101,44 +84,13 @@ internal object StorageDirectoryViewPolicy {
             return localView(state.entries)
         }
         checkActive()
-        val query = options.query.trim()
-        val advancedMatches = options.advanced.predicate()
-        val matched = state.entries.filter { entry ->
-            checkActive()
-            advancedMatches(entry) && (query.isEmpty() || entry.name.contains(query, ignoreCase = true)) && when (options.filter) {
-                StorageKindFilter.All -> true
-                StorageKindFilter.Folders -> entry.kind == FilesystemEntryKind.Directory
-                StorageKindFilter.Files -> entry.kind == FilesystemEntryKind.File
-                StorageKindFilter.Other -> !entry.selectable
-            }
-        }
+        val criteria = options.criteria() ?: return localView(emptyList())
+        val matched = state.entries.filter { entry -> checkActive(); criteria.matches(entry) }
         val ordered = if (options.sort == StorageSort.Listing && !options.foldersFirst) matched else matched.sortedWith { a, b ->
-            checkActive()
-            val folders = if (options.foldersFirst) (a.kind != FilesystemEntryKind.Directory).compareTo(b.kind != FilesystemEntryKind.Directory) else 0
-            if (folders != 0) folders else {
-                val by = when (options.sort) {
-                    StorageSort.Listing -> 0 // stable sort preserves the original sequence within each group
-                    StorageSort.Name -> direction(a.name.lowercase(Locale.ROOT).compareTo(b.name.lowercase(Locale.ROOT)), options.descending)
-                    StorageSort.Modified -> compareKnown(a.modifiedAtEpochMillis?.takeIf { a.selectable && it >= 0 }, b.modifiedAtEpochMillis?.takeIf { b.selectable && it >= 0 }, options.descending)
-                    StorageSort.Size -> compareKnown(a.sizeBytes?.takeIf { a.kind == FilesystemEntryKind.File && it >= 0 }, b.sizeBytes?.takeIf { b.kind == FilesystemEntryKind.File && it >= 0 }, options.descending)
-                    StorageSort.Type -> direction(typeKey(a).compareTo(typeKey(b)), options.descending)
-                }
-                if (by != 0 || options.sort == StorageSort.Listing) by
-                else compareValuesBy(a, b, { it.name.lowercase(Locale.ROOT) }, { it.name }, { it.path })
-            }
+            checkActive(); criteria.compare(a, b)
         }
         checkActive()
         return localView(ordered)
     }
 
-    private fun direction(value: Int, descending: Boolean): Int = if (descending) -value.sign() else value.sign()
-    private fun Int.sign(): Int = compareTo(0)
-    private fun compareKnown(a: Long?, b: Long?, descending: Boolean): Int = when {
-        a == null && b == null -> 0
-        a == null -> 1
-        b == null -> -1
-        else -> direction(a.compareTo(b), descending)
-    }
-    private fun typeKey(entry: FilesystemBrowserEntry): String = entry.kind.name + ":" +
-        if (entry.kind == FilesystemEntryKind.File && '.' in entry.name) entry.name.substringAfterLast('.').lowercase(Locale.ROOT) else ""
 }

@@ -94,6 +94,7 @@ class BkxOperationCoordinator(
         recordInHistory: Boolean,
         manageForeground: Boolean = true,
         publication: ProviderDestinationSelection? = null,
+        listingSuperseded: () -> Boolean = { false },
     ): OperationOutcome {
         val stageOnly = request.payload["saf_stage_only"]?.jsonPrimitive?.booleanOrNull == true
         if ((publication != null) != (stageOnly && request.operation == "backup.create") ||
@@ -105,7 +106,7 @@ class BkxOperationCoordinator(
         val candidate = CompletableDeferred<OperationOutcome>()
         val fingerprint = requestFingerprint(request) + (publication?.uri?.let { "|provider:${it.length}:$it" } ?: "")
         val slot = ExecutionSlot(fingerprint, candidate, publication,
-            listingCancellation = if (request.operation == "filesystem.list" && !recordInHistory) FilesystemListingCancellation() else null)
+            listingCancellation = if (request.operation == "filesystem.list" && !recordInHistory) FilesystemListingCancellation(listingSuperseded) else null)
         val existing = executions.putIfAbsent(request.requestId, slot)
         if (existing != null) {
             return if (existing.requestFingerprint == fingerprint) {
@@ -299,7 +300,7 @@ class BkxOperationCoordinator(
                 } ?: taskerConditionPublisher?.operationFailed(request, null, failure)
                 OperationOutcome.Failed(failure)
             } else {
-                val engineResult = if (submission == null) {
+                val engineResult = if (submission == null || slot.listingCancellation?.isSuperseded() == true) {
                     BridgeResultEnvelope(request.protocolVersion, request.requestId, BridgeResultStatus.Cancelled, "Directory listing superseded before dispatch.")
                 } else {
                     backendPort.readFinalResult(File(files.resultFilePath).readText())

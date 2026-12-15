@@ -1,12 +1,13 @@
 package com.mikeyphw.bkx.android.app.runtime
 
 /** Per-request arbitration between queued dispatch, supersession and completion. */
-internal class FilesystemListingCancellation {
+internal class FilesystemListingCancellation(private val externallySuperseded: () -> Boolean = { false }) {
     private enum class State { Queued, Dispatched, Superseded, Finished, SupersededFinished }
     private var state = State.Queued
 
     @Synchronized fun beginDispatch(): Boolean {
         if (state != State.Queued) return false
+        if (externallySuperseded()) { state = State.Superseded; return false }
         state = State.Dispatched
         return true
     }
@@ -18,7 +19,7 @@ internal class FilesystemListingCancellation {
         State.Superseded, State.Finished, State.SupersededFinished -> false
     }
 
-    @Synchronized fun isSuperseded(): Boolean = state == State.Superseded || state == State.SupersededFinished
+    @Synchronized fun isSuperseded(): Boolean = state == State.Superseded || state == State.SupersededFinished || (state != State.Finished && externallySuperseded())
 
     @Synchronized fun finish() { state = if (isSuperseded()) State.SupersededFinished else State.Finished }
 }

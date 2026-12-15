@@ -12,7 +12,7 @@ data class NativeBackupBatch(val requestId: String, val directory: String, val s
 
 object NativeBackupBatchPolicy {
     fun available(state: FilesystemBrowserUiState): Boolean = state.requestId.isNotBlank() &&
-        state.target == FilesystemSelectionTarget.BackupSource && !state.folderOnly && state.listingCurrent &&
+        state.target == FilesystemSelectionTarget.BackupSource && !state.folderOnly && state.listingCurrent && !state.projectionIncomplete &&
         !state.volumeVerificationPending && !state.basketVerificationPending && native(state.currentPath, state)
 
     private fun native(path: String, state: FilesystemBrowserUiState): Boolean =
@@ -62,7 +62,7 @@ object NativeBackupBatchPolicy {
     fun prepareBasket(state: FilesystemBrowserUiState, draft: BackupPlanDraft, batch: NativeBackupBatch): List<FilesystemBrowserEntry> {
         require(state.open && state.requestId.isNotBlank() && batch.requestId == state.requestId &&
             batch.directory == state.currentPath && batch.showHidden == state.showHidden &&
-            state.target == FilesystemSelectionTarget.BackupSource && !state.folderOnly && state.listingCurrent &&
+            state.target == FilesystemSelectionTarget.BackupSource && !state.folderOnly && state.listingCurrent && !state.projectionIncomplete &&
             !state.volumeVerificationPending && !state.basketVerificationPending) { "Selection is no longer current. Reopen the folder and review the basket." }
         require(draft.sources.all { it.kind == BackupSourceKind.Filesystem }) { "Remove the incompatible source before adding files." }
         require(batch.entries.isNotEmpty() && batch.entries.size <= remaining(draft)) { "Choose no more than ${remaining(draft)} additional sources." }

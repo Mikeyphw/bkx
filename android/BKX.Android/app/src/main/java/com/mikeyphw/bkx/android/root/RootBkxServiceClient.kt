@@ -190,22 +190,29 @@ class RootBkxServiceClient(
         call(EXECUTE_TIMEOUT_MS) { it.executeJson(requestJson) }
     }
 
-    suspend fun executeCancellableJson(requestJson: String, superseded: () -> Boolean): String = executeMutex.withLock {
+    suspend fun executeCancellableJson(requestJson: String, superseded: () -> Boolean): String {
         val request = com.mikeyphw.bkx.android.core.bridge.BridgeJson.json.decodeFromString(
             com.mikeyphw.bkx.android.core.bridge.BridgeRequestEnvelope.serializer(), requestJson)
-        if (superseded()) return@withLock routeResult(request.requestId, com.mikeyphw.bkx.android.core.bridge.BridgeResultStatus.Cancelled)
         val isolated = com.mikeyphw.bkx.android.embedded.RuntimeRequestFailurePolicy.preserveSharedRuntime(request.operation,
             (request.payload["operation"] as? kotlinx.serialization.json.JsonPrimitive)?.content)
-        call(EXECUTE_TIMEOUT_MS, invalidateOnFailure = !isolated) { service ->
-            val committed = synchronized(routeLock) {
-                if (superseded()) false else { check(routeRequests.put(request.requestId, service) == null); true }
+        fun cancelled() = routeResult(request.requestId, com.mikeyphw.bkx.android.core.bridge.BridgeResultStatus.Cancelled)
+        suspend fun dispatch(): String {
+            if (superseded()) return cancelled()
+            return call(EXECUTE_TIMEOUT_MS, invalidateOnFailure = !isolated) { service ->
+                val committed = synchronized(routeLock) {
+                    if (superseded()) false else { check(routeRequests.put(request.requestId, service) == null); true }
+                }
+                // Once committed, actually dispatch to this service even if the
+                // cancellation arrives first. Its early-cancel registry will consume it.
+                if (!committed) cancelled()
+                else try { service.executeJson(requestJson) }
+                finally { synchronized(routeLock) { routeRequests.remove(request.requestId) } }
             }
-            // Once committed, actually dispatch to this service even if the
-            // cancellation arrives first. Its early-cancel registry will consume it.
-            if (!committed) routeResult(request.requestId, com.mikeyphw.bkx.android.core.bridge.BridgeResultStatus.Cancelled)
-            else try { service.executeJson(requestJson) }
-            finally { synchronized(routeLock) { routeRequests.remove(request.requestId) } }
         }
+        if (!isolated) return executeMutex.withLock { dispatch() }
+        // A read-only listing or route probe must be able to leave the queue while
+        // an unrelated long privileged backup holds the serialized execution lock.
+        return withSupersedableRootQueue(executeMutex, superseded, ::cancelled, ::dispatch)
     }
 
     private fun routeResult(id: String, status: com.mikeyphw.bkx.android.core.bridge.BridgeResultStatus): String =

@@ -193,9 +193,10 @@ data class FilesystemPageRequest(val requestId: String, val path: String, val sh
  * retain a conservative legacy reader; never downgrade an established structured listing. */
 object FilesystemPaginationPolicy {
     const val PAGE_SIZE = 500
+    const val LEGACY_PROJECTION_PAGE_SIZE = 64
     const val MAX_INDEXED_ENTRIES = 500_000
-    // Older engines have no bounded global projection. Preserve their exact complete
-    // view for small folders; never accumulate an unbounded prefix or claim it is complete.
+    // Ordinary legacy browsing retains bounded windows. Explicit global projections
+    // are captured by LegacyDirectoryProjection instead of accumulating a prefix.
     const val MAX_LEGACY_ROWS = 4_000
     const val MAX_LEGACY_TEXT_CHARS = 4 * 1024 * 1024
 
@@ -214,11 +215,11 @@ object FilesystemPaginationPolicy {
      * on a malformed v2 response, or downgrade an existing snapshot continuation. */
     fun legacyProjectionFallback(offset: Int, received: Int, summary: String, requestedPath: String,
         showHidden: Boolean, snapshotId: String?, mountIdentity: String?, metadata: StructuredDirectoryPage?,
-        projection: String, previousVersion: Int?, replay: Boolean): Boolean =
+        projection: String, previousVersion: Int?, replay: Boolean, pageSize: Int = PAGE_SIZE): Boolean =
         offset == 0 && !replay && previousVersion == null && projection.isNotEmpty() &&
             (metadata == null || metadata.version == 1) &&
             readPage(0, received, summary, null, requestedPath, showHidden, snapshotId, mountIdentity,
-                null, metadata)?.version?.let { it in 0..1 } == true
+                null, metadata, pageSize = pageSize)?.version?.let { it in 0..1 } == true
 
     private val countPrefix = Regex("^Listed ([0-9]+) of ([0-9]+) (entries in |remote entries\\.)")
     data class Page(val total: Int, val nextOffset: Int?, val resolvedPath: String? = null, val version: Int = 0)
@@ -226,11 +227,12 @@ object FilesystemPaginationPolicy {
     /** No display-summary parsing or inference about symbolic-link equivalence. */
     fun readPage(offset: Int, received: Int, summary: String, previousTotal: Int?, requestedPath: String,
         showHidden: Boolean, snapshotId: String?, mountIdentity: String?, previousResolvedPath: String?,
-        metadata: StructuredDirectoryPage?, projection: String = "", previousVersion: Int? = null, replay: Boolean = false): Page? {
+        metadata: StructuredDirectoryPage?, projection: String = "", previousVersion: Int? = null, replay: Boolean = false, pageSize: Int = PAGE_SIZE): Page? {
+        if (pageSize !in 1..PAGE_SIZE) return null
         if (metadata == null) {
             if (projection.isNotEmpty() || replay || (previousVersion != null && previousVersion != 0) ||
                 (offset > 0 && (previousVersion != 0 || previousResolvedPath == null))) return null
-            return page(offset, received, summary, previousTotal, requestedPath)?.takeIf {
+            return page(offset, received, summary, previousTotal, requestedPath, pageSize)?.takeIf {
                 it.total <= MAX_INDEXED_ENTRIES && (previousResolvedPath == null || it.resolvedPath == previousResolvedPath)
             }
         }
@@ -246,40 +248,41 @@ object FilesystemPaginationPolicy {
             (metadata.version == 1 && (projection.isNotEmpty() || replay)) || metadata.projection != projection ||
             (metadata.version == 2 && snapshotId.isNullOrEmpty()) || metadata.requestedPath != requestedPath || metadata.route != route ||
             metadata.showHidden != showHidden || metadata.snapshotId != snapshotId.orEmpty() ||
-            metadata.mountIdentity != mountIdentity.orEmpty() || metadata.requestedLimit != PAGE_SIZE ||
-            metadata.effectiveLimit != PAGE_SIZE || metadata.offset != offset || metadata.returned != received ||
+            metadata.mountIdentity != mountIdentity.orEmpty() || metadata.requestedLimit != pageSize ||
+            metadata.effectiveLimit != pageSize || metadata.offset != offset || metadata.returned != received ||
             (previousResolvedPath != null && metadata.resolvedPath != previousResolvedPath)) return null
         if (route == "native") {
             if (!metadata.resolvedPath.startsWith('/') || metadata.resolvedPath.any { it == '\u0000' }) return null
         } else if (metadata.resolvedPath != requestedPath) return null
         val end = if (metadata.version == 2) {
             if (metadata.total !in 0..MAX_INDEXED_ENTRIES || offset < 0 || offset > metadata.total || (offset > 0 && offset == metadata.total) ||
-                received !in 0..PAGE_SIZE || received > metadata.total - offset ||
+                received !in 0..pageSize || received > metadata.total - offset ||
                 (received == 0 && offset < metadata.total) ||
                 ((offset > 0 || replay) && previousTotal == null) ||
                 (previousTotal != null && previousTotal != metadata.total)) return null
             offset + received
         } else {
             if (metadata.total > MAX_INDEXED_ENTRIES) return null
-            checkedEnd(offset, received, metadata.total, previousTotal) ?: return null
+            checkedEnd(offset, received, metadata.total, previousTotal, pageSize) ?: return null
         }
         if (metadata.hasMore != (end < metadata.total)) return null
         return Page(metadata.total, end.takeIf { it < metadata.total }, metadata.resolvedPath, metadata.version)
     }
 
-    private fun checkedEnd(offset: Int, received: Int, total: Int, previousTotal: Int?): Int? {
-        if (offset < 0 || offset % PAGE_SIZE != 0 || received !in 0..PAGE_SIZE ||
+    private fun checkedEnd(offset: Int, received: Int, total: Int, previousTotal: Int?, pageSize: Int): Int? {
+        if (offset < 0 || offset % pageSize != 0 || received !in 0..pageSize ||
             (offset > 0 && previousTotal == null) || total < 0 || offset > total || (offset > 0 && offset == total) ||
-            (previousTotal != null && previousTotal != total) || received != minOf(PAGE_SIZE, total - offset)) return null
+            (previousTotal != null && previousTotal != total) || received != minOf(pageSize, total - offset)) return null
         return offset + received
     }
 
-    fun page(offset: Int, received: Int, summary: String, previousTotal: Int?, requestedPath: String? = null): Page? {
+    fun page(offset: Int, received: Int, summary: String, previousTotal: Int?, requestedPath: String? = null, pageSize: Int = PAGE_SIZE): Page? {
+        if (pageSize !in 1..PAGE_SIZE) return null
         val counts = countPrefix.find(summary) ?: return null
         val reported = counts.groupValues[1].toIntOrNull() ?: return null
         val total = counts.groupValues[2].toIntOrNull() ?: return null
         if (reported != received) return null
-        val end = checkedEnd(offset, received, total, previousTotal) ?: return null
+        val end = checkedEnd(offset, received, total, previousTotal, pageSize) ?: return null
         val remote = counts.groupValues[3] == "remote entries."
         if (requestedPath != null && remote != requestedPath.startsWith("rclone://", ignoreCase = true)) return null
         val marker = " More entries are available."
@@ -317,7 +320,7 @@ object FilesystemPaginationPolicy {
             val relative = child.path.orEmpty().takeIf { it.startsWith(prefix) }?.removePrefix(prefix) ?: return false
             return relative.isNotEmpty() && relative !in listOf(".", "..") && '/' !in relative && '\\' !in relative
         }
-        return path.startsWith('/') && path != "/" && path.substringAfterLast('/').isNotEmpty() &&
+        return path.startsWith('/') && path != "/" && path.substringAfterLast('/').let { it.isNotEmpty() && it !in listOf(".", "..") } &&
             path.substringBeforeLast('/').ifEmpty { "/" } == directory.trimEnd('/').ifEmpty { "/" }
     }
 
@@ -326,7 +329,7 @@ object FilesystemPaginationPolicy {
      * without a fresh response bound to the same immutable index. */
     fun windowPlan(state: FilesystemBrowserUiState, offset: Int, continuation: Boolean, replay: Boolean): WindowPlan = when {
         !continuation -> WindowPlan(true, listOf(0), 1)
-        state.listingVersion != 2 -> if (state.legacyWindowed && state.windowPageCount >= state.windowCapacity)
+        !state.indexedListing -> if (state.legacyWindowed && state.windowPageCount >= state.windowCapacity)
             WindowPlan(true, listOf(offset), 1) else WindowPlan(false, state.windowStarts, state.windowPageCount + 1)
         replay -> WindowPlan(true, state.windowStarts.dropLast(1), 1)
         state.windowPageCount >= state.windowCapacity -> WindowPlan(true, state.windowStarts + offset, 1)
@@ -342,14 +345,17 @@ object FilesystemPaginationPolicy {
      * windows otherwise. All admitted identities remain covered across discarded windows.
      * The bounded digest ledger is a conservative duplicate detector, not a storage grant. */
     fun admitWindow(browser: FilesystemBrowserUiState, page: Page, offset: Int, continuation: Boolean,
-        plan: WindowPlan, pageEntries: List<FilesystemBrowserEntry>, checkActive: () -> Unit = {}): Admission {
-        if (page.resolvedPath != null && pageEntries.any { checkActive(); !immediateChild(it.path, page.resolvedPath) }) return Admission()
+        plan: WindowPlan, pageEntries: List<FilesystemBrowserEntry>, identityRows: List<FilesystemBrowserEntry> = pageEntries, trackLegacyIdentities: Boolean = true, checkActive: () -> Unit = {}): Admission {
+        if (identityRows.any { checkActive(); !DirectoryText.valid(it.path) || !DirectoryText.valid(it.name) ||
+                (page.resolvedPath != null && !immediateChild(it.path, page.resolvedPath)) }) return Admission()
+        val rawKeys = HashSet<String>(identityRows.size)
+        if (identityRows.any { checkActive(); !rawKeys.add(StoragePathIdentity.key(it.path)) }) return Admission()
         var effectivePlan = plan
         var old = if (plan.replace) emptyList() else browser.entries
         var windowed = false
         var ledger = LegacyDirectoryLedger.empty()
         if (page.version != 2) {
-            ledger = (if (continuation) browser.legacyIdentities else ledger).append(pageEntries, checkActive)
+            if (trackLegacyIdentities) ledger = (if (continuation) browser.legacyIdentities else ledger).append(identityRows, checkActive)
                 ?: return Admission()
             windowed = (continuation && browser.legacyWindowed) || page.total > MAX_LEGACY_ROWS
             if (!legacyTextFits(emptyList(), pageEntries, checkActive)) return Admission(textExceeded = true)
@@ -496,6 +502,7 @@ data class FilesystemBrowserUiState(
     val basketValidationError: String? = null,
     val navigationHistory: StorageNavigationHistory = StorageNavigationHistory(),
     val listingVersion: Int = 0,
+    val listingPageSize: Int = FilesystemPaginationPolicy.PAGE_SIZE,
     val listingProjection: String = "",
     val projectionLoading: Boolean = false,
     val projectionPaused: Boolean = false,
@@ -503,9 +510,12 @@ data class FilesystemBrowserUiState(
     // History holds only confirmed raw offsets, not discarded entry objects.
     val windowStarts: List<Int> = listOf(0),
     val windowPageCount: Int = 0,
+    val localProjectionCriteria: DirectoryProjectionCriteria? = null,
+    val localProjectionComplete: Boolean = false,
     val legacyWindowed: Boolean = false,
     val legacyIdentities: LegacyDirectoryLedger = LegacyDirectoryLedger.empty(),
 ) {
+    val indexedListing: Boolean get() = listingVersion == 2 || localProjectionComplete
     val currentVolume: StorageCatalogEntry? get() = RemovableVolumePolicy.containingMount(currentPath, storageCatalog)
     val storageEndpoint: StorageEndpoint? get() = currentVolume?.endpoint?.takeIf {
         it is StorageEndpoint.RemovableVolume && it.mountPath == AndroidPathPolicy.canonicalize(currentPath)
@@ -518,10 +528,11 @@ data class FilesystemBrowserUiState(
     val isRemote: Boolean get() = currentPath.startsWith("rclone://", ignoreCase = true)
     val folderOnly: Boolean get() = folderOnlyOverride ?: target?.folderOnly ?: false
     val listingCurrent: Boolean get() = open && !loading && error == null && listedPath == currentPath
+    val projectionIncomplete: Boolean get() = localProjectionCriteria != null && !localProjectionComplete && projectionLoading
     fun nextPageRequest(): FilesystemPageRequest? {
         val offset = nextOffset ?: return null
         val selectedTarget = target ?: return null
-        if (requestId.isBlank() || offset <= 0 || (listingVersion != 2 && offset % FilesystemPaginationPolicy.PAGE_SIZE != 0) ||
+        if (requestId.isBlank() || offset <= 0 || (!indexedListing && (listingPageSize !in 1..FilesystemPaginationPolicy.PAGE_SIZE || offset % listingPageSize != 0)) ||
             listingTotal?.let { offset < it } != true || !listingCurrent || volumeVerificationPending ||
             !StoragePickerPolicy.acceptsPath(selectedTarget, currentPath, boundary)) return null
         if (RemovableVolumePolicy.isObservedVolumePath(currentPath)) {
@@ -534,7 +545,7 @@ data class FilesystemBrowserUiState(
     val windowStart: Int get() = windowStarts.lastOrNull() ?: 0
     val windowCapacity: Int get() = if (listingProjection.isEmpty()) 4 else 1
     fun previousWindowRequest(): FilesystemPageRequest? {
-        if (listingVersion != 2 || windowStarts.size < 2 || !listingCurrent || listingSnapshotId == null ||
+        if (!indexedListing || windowStarts.size < 2 || !listingCurrent || listingSnapshotId == null ||
             requestId.isBlank() || target?.let { StoragePickerPolicy.acceptsPath(it, currentPath, boundary) } != true ||
             volumeVerificationPending || (RemovableVolumePolicy.isObservedVolumePath(currentPath) &&
                 (catalogRefreshing || !RemovableVolumePolicy.usable(RemovableVolumePolicy.observedSelection(currentPath, storageCatalog), destination = false)))) return null
@@ -542,7 +553,7 @@ data class FilesystemBrowserUiState(
     }
     val choices: List<StoragePickerChoice> get() = target?.let { StoragePickerPolicy.catalogChoices(it, storageCatalog, boundary) }.orEmpty()
     val selectionIssue: String? get() = target?.let { StoragePickerPolicy.selectionIssue(it, currentPath, boundary, storageCatalog) }
-    val canUseCurrentFolder: Boolean get() = listingCurrent && target?.allowCurrentFolder == true && selectionIssue == null && !volumeVerificationPending &&
+    val canUseCurrentFolder: Boolean get() = !projectionIncomplete && listingCurrent && target?.allowCurrentFolder == true && selectionIssue == null && !volumeVerificationPending &&
         (!RemovableVolumePolicy.isObservedVolumePath(currentPath) || !catalogRefreshing)
 
     // A listing is immutable for its lifetime. Index once, reject ambiguous paths rather than
@@ -562,7 +573,7 @@ data class FilesystemBrowserUiState(
 
     fun canSelect(path: String, isDirectory: Boolean): Boolean {
         val selectedTarget = target ?: return false
-        if (!listingCurrent || volumeVerificationPending || (catalogRefreshing && RemovableVolumePolicy.isObservedVolumePath(path)) || (folderOnly && !isDirectory) || (isDirectory && !selectedTarget.allowCurrentFolder)) return false
+        if (projectionIncomplete || !listingCurrent || volumeVerificationPending || (catalogRefreshing && RemovableVolumePolicy.isObservedVolumePath(path)) || (folderOnly && !isDirectory) || (isDirectory && !selectedTarget.allowCurrentFolder)) return false
         if (StoragePickerPolicy.selectionIssue(selectedTarget, path, boundary, storageCatalog) != null) return false
         return if (isDirectory) path == currentPath && canUseCurrentFolder else
             uniqueEntry(path)?.kind == FilesystemEntryKind.File

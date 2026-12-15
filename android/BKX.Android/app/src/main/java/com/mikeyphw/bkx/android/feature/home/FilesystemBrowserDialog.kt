@@ -346,17 +346,18 @@ fun FilesystemBrowserDialog(
             StorageAgeFilter.entries.firstOrNull { it.name == ageFilterName } ?: StorageAgeFilter.Any, ageAnchor))
     val listingOptions = viewOptions.listingOptions()
     fun persistDisplay() { pickerPreferences?.setDisplay(target.name, PickerDisplayPreferences(sortName, descending, foldersFirst, filterName, layoutName, thumbnails, metadata)) }
-    val backendIndexed = state.listingVersion == 2
+    val backendIndexed = state.indexedListing
+    val managedProjection = backendIndexed || state.localProjectionCriteria != null || state.listingCurrent
     val desiredProjection = remember(listingOptions) { listingOptions.backendProjection() }
-    val projectionInvalid = backendIndexed && desiredProjection == null
-    val projectionPending = backendIndexed && desiredProjection != state.listingProjection
-    LaunchedEffect(state.requestId, state.currentPath, state.showHidden, backendIndexed, desiredProjection,
+    val projectionInvalid = managedProjection && desiredProjection == null
+    val projectionPending = managedProjection && desiredProjection != state.listingProjection
+    LaunchedEffect(state.requestId, state.currentPath, state.showHidden, managedProjection, desiredProjection,
         state.listingProjection, state.listingCurrent, state.projectionLoading, state.projectionPaused, state.error,
         state.basketVerificationPending, state.volumeVerificationPending, state.catalogRefreshing, queryPending) {
-        if (backendIndexed && desiredProjection != null && projectionPending && !queryPending &&
+        if (managedProjection && desiredProjection != null && projectionPending && !queryPending &&
             (state.listingCurrent || state.projectionLoading || state.projectionPaused || state.error != null) &&
             !state.basketVerificationPending && !state.volumeVerificationPending && !state.catalogRefreshing) {
-            onEvent(BkxHomeEvent.SetFilesystemProjection(state.requestId, state.currentPath, state.showHidden, desiredProjection))
+            onEvent(BkxHomeEvent.SetFilesystemProjection(state.requestId, state.currentPath, state.showHidden, desiredProjection, listingOptions.criteria()))
         }
     }
     val showCurrentEntries = StorageListingStatusPolicy.canShowEntries(state)
@@ -366,14 +367,14 @@ fun FilesystemBrowserDialog(
     LaunchedEffect(scanPaused, state.loadingPage) {
         if (scanPaused) state.loadingPage?.let { onEvent(BkxHomeEvent.PauseFilesystemPage(it)) }
     }
-    val autoPage = StorageDirectoryViewPolicy.automaticPage(state, viewOptions, scanPaused || queryPending || state.basketVerificationPending)
-    val scanning = !backendIndexed && !state.legacyWindowed && (autoPage != null || (viewOptions.requiresCompleteListing && !scanPaused && state.loading &&
+    val autoPage = StorageDirectoryViewPolicy.automaticPage(state, viewOptions, scanPaused || queryPending || projectionPending || state.basketVerificationPending)
+    val scanning = !backendIndexed && state.localProjectionCriteria == null && !projectionPending && !state.legacyWindowed && (autoPage != null || (viewOptions.requiresCompleteListing && !scanPaused && state.loading &&
         state.listingTotal != null && state.error == null && !state.volumeVerificationPending &&
         !(state.catalogRefreshing && RemovableVolumePolicy.isObservedVolumePath(state.currentPath))))
     LaunchedEffect(autoPage) {
         if (autoPage != null) onEvent(BkxHomeEvent.LoadFilesystemPage(autoPage))
     }
-    val needsProjection = !backendIndexed && showCurrentEntries && viewOptions.requiresCompleteListing && !scanning && !queryPending
+    val needsProjection = !backendIndexed && state.localProjectionCriteria == null && !projectionPending && showCurrentEntries && viewOptions.requiresCompleteListing && !scanning && !queryPending
     // A whole-folder sort can be large. Keep it off the UI dispatcher, and publish only into
     // the remembered state for this exact listing revision and view configuration.
     var projectedView by remember(state.requestId, state.currentPath, state.showHidden, state.listingRevision,
@@ -385,11 +386,11 @@ fun FilesystemBrowserDialog(
     val projecting = needsProjection && projectedView == null
     val directoryView = if (queryPending) StorageDirectoryView(emptyList(), state.entries.size, state.nextOffset != null)
         else if (needsProjection) projectedView ?: StorageDirectoryView(emptyList(), state.entries.size, state.nextOffset != null)
-        else remember(state.entries, state.nextOffset, showCurrentEntries, listingOptions, scanning, state.listingVersion, state.listingProjection, state.listingTotal, state.windowStart, state.legacyWindowed) {
+        else remember(state.entries, state.nextOffset, showCurrentEntries, listingOptions, scanning, state.listingVersion, state.listingProjection, state.listingTotal, state.windowStart, state.legacyWindowed, state.localProjectionComplete, state.projectionIncomplete) {
             StorageDirectoryViewPolicy.resolve(state, listingOptions, deferPartial = scanning)
         }
     val listingStatus = remember(state, directoryView, viewOptions) { StorageListingStatusPolicy.resolve(state, directoryView, viewOptions) }
-    val resultsAvailable = listingStatus.showEntries && !scanning && !projecting && !queryPending && !projectionPending && !projectionInvalid
+    val resultsAvailable = !state.projectionIncomplete && listingStatus.showEntries && !scanning && !projecting && !queryPending && !projectionPending && !projectionInvalid
     val retainOrdinaryRows = !projectionPending && !viewOptions.requiresCompleteListing && !queryPending && state.loadingPage?.let {
         FilesystemPaginationPolicy.pauseContinuation(state, it, state.listingRevision) != null
     } == true
@@ -816,7 +817,7 @@ fun FilesystemBrowserDialog(
                             TextButton(onClick = { scanPaused = true; state.loadingPage?.let { onEvent(BkxHomeEvent.PauseFilesystemPage(it)) } }, modifier = Modifier.testTag("storage-pause-scan")) { Text(copy.get(R.string.bkx_picker_pause_after_current_page_ac6f9b3)) }
                         }
                         if (projectionInvalid) Text(copy.get(R.string.bkx_picker_invalid_projection), color = MaterialTheme.colorScheme.error)
-                        if (projecting || (projectionPending && !projectionInvalid && state.error == null)) {
+                        if (state.projectionLoading || projecting || (projectionPending && !projectionInvalid && state.error == null)) {
                             Text(copy.get(R.string.bkx_picker_preparing_search_and_ordering_6982c84), style = MaterialTheme.typography.titleSmall,
                                 modifier = Modifier.testTag("storage-full-projection").semantics { liveRegion = LiveRegionMode.Polite })
                             androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())

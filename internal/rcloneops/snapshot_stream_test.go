@@ -27,7 +27,7 @@ func TestStreamEntriesValidationAndBounds(t *testing.T) {
 	n := 0
 	if e := streamEntries(context.Background(), strings.NewReader(` [ {"Name":"a\"b}","Path":"a\"b}","Size":-3,"Unknown":[{"x":"["}]} ] `), func(v Entry) error {
 		n++
-		if v.Name != `a"b}` || v.Size != 0 {
+		if v.Name != `a"b}` || v.Size != -3 {
 			t.Fatal(v)
 		}
 		return nil
@@ -108,5 +108,43 @@ func TestStreamSnapshotBeyondOldOutputCap(t *testing.T) {
 		return nil
 	}); e != nil || count != 50001 {
 		t.Fatal(count, e)
+	}
+}
+
+func TestDirectoryEntriesPreserveUnknownSizeAndRejectInvalidScalars(t *testing.T) {
+	body := `[{"Name":"unknown","Path":"unknown","Size":-1},{"Name":"missing","Path":"missing"},{"Name":"null","Path":"null","Size":null},{"Name":"zero","Path":"zero","Size":0},{"Name":"\ud801\udc00","Path":"\ud801\udc00","Size":7}]`
+	var sizes []int64
+	if err := streamEntries(context.Background(), strings.NewReader(body), func(e Entry) error { sizes = append(sizes, e.Size); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(sizes) != "[-1 -1 -1 0 7]" {
+		t.Fatal(sizes)
+	}
+	for _, bad := range []string{`[{"Name":"\ud800","Path":"\ud800"}]`, `[{"Name":"\udc00","Path":"\udc00"}]`, `[{"Name":"\ud800\u0041","Path":"x"}]`, "[{\"Name\":\"\xff\",\"Path\":\"x\"}]"} {
+		if err := streamEntries(context.Background(), strings.NewReader(bad), func(Entry) error { t.Fatal("invalid identity admitted"); return nil }); err == nil {
+			t.Fatal("invalid Unicode accepted")
+		}
+	}
+	r, _ := fakeRuntime(t)
+	if err := os.WriteFile(r.Executable, []byte("#!/bin/sh\ncat <<'END'\n"+body+"\nEND\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := r.ListDirectory(context.Background(), "rclone://drive/root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range rows {
+		if (e.Name == "unknown" || e.Name == "missing" || e.Name == "null") && e.Size != -1 {
+			t.Fatal(e)
+		}
+	}
+	old, err := r.List(context.Background(), "rclone://drive/root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range old {
+		if e.Size < 0 {
+			t.Fatal("old contract changed", e)
+		}
 	}
 }

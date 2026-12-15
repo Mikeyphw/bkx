@@ -1359,7 +1359,7 @@ func (d *Dispatcher) rcloneFilesystemList(ctx OperationContext, location string,
 	}
 	commandCtx, cancel := listcancel.Context(ctx.Cancelled, 2*time.Minute)
 	defer cancel()
-	entries, err := runtime.List(commandCtx, location)
+	entries, err := runtime.ListDirectory(commandCtx, location)
 	if cancelled := checkCancelled(ctx, "listing remote"); cancelled != nil {
 		return Result{}, cancelled
 	}

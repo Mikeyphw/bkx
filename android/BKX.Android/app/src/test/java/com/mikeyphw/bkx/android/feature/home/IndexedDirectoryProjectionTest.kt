@@ -63,6 +63,24 @@ class IndexedDirectoryProjectionTest {
         check(FilesystemPaginationPolicy.pauseProjection(s,"r","old",42)==null)
         check(FilesystemPaginationPolicy.pauseProjection(s.copy(basketVerificationPending=true),"r","snap",42)==null)
     }
+    @Test fun rawProjectionContinuationCannotBeRestoredAsSelectableOrdinaryPage() {
+        val criteria = requireNotNull(options.criteria())
+        val request = FilesystemPageRequest("r", path, true, 42, 64)
+        val raw = FilesystemBrowserUiState(open=true, target=FilesystemSelectionTarget.BackupSource,
+            currentPath=path, requestId="r", listingSnapshotId="snap", listingRevision=42,
+            listingTotal=1000, listingPageSize=64, loading=true, loadingPage=request,
+            listingProjection=wire, localProjectionCriteria=criteria, requestedProjectionCriteria=criteria,
+            projectionLoading=true)
+        check(FilesystemPaginationPolicy.pauseContinuation(raw, request, 43)==null)
+        val paused = requireNotNull(FilesystemPaginationPolicy.pauseProjection(raw,"r","snap",43))
+        check(paused.projectionIncomplete && !paused.canUseCurrentFolder)
+        check(!paused.canSelect("$path/archive.tar.gz", false))
+        check(paused.requestedProjectionCriteria == criteria)
+        val interrupted = raw.copy(projectionLoading=false, loading=false, listedPath=path)
+        check(interrupted.projectionIncomplete && !interrupted.canUseCurrentFolder)
+        val ordinary = raw.copy(projectionLoading=false, localProjectionCriteria=null, requestedProjectionCriteria=null, listingProjection="")
+        check(FilesystemPaginationPolicy.pauseContinuation(ordinary,request,43)!=null)
+    }
     @Test fun legacyProjectionRenegotiatesOnlyOnValidFirstPage() {
         val summary = "Listed 500 of 501 entries in $path. More entries are available."
         val v1 = page(0, 500, 501, "").copy(version=1)

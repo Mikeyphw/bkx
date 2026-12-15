@@ -214,3 +214,66 @@ func TestAdaptiveProjectedDispatcherNativeReplay(t *testing.T) {
 		t.Fatal("unnegotiated projection accepted")
 	}
 }
+
+// Exercise the dispatcher rather than just the rclone decoder: unknown sizes
+// must stay unknown on both fixed and adaptive paths and not match size bounds.
+func TestRemoteDirectoryUnknownMetadataAndInvalidUnicode(t *testing.T) {
+	dir := t.TempDir()
+	conf := filepath.Join(dir, "rclone.conf")
+	runtime := filepath.Join(dir, "rclone")
+	fixture := filepath.Join(dir, "listing.json")
+	if err := os.WriteFile(conf, []byte("[drive]\ntype = local\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(runtime, []byte("#!/bin/sh\ncat \"$BKX_TEST_LIST_FIXTURE\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BKX_RCLONE_PATH", runtime)
+	t.Setenv("BKX_RCLONE_CONFIG", conf)
+	t.Setenv("BKX_TEST_LIST_FIXTURE", fixture)
+	if err := os.WriteFile(fixture, []byte(`[{"Name":"negative","Path":"negative","Size":-1},{"Name":"missing","Path":"missing"},{"Name":"null","Path":"null","Size":null},{"Name":"zero","Path":"zero","Size":0}]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	d := New(nil)
+	defer d.CloseDirectorySnapshots()
+	ctx := OperationContext{Owner: "android"}
+	p := map[string]any{"path": "rclone://drive/root", "limit": 64, "offset": 0, "directory_page_metadata": true}
+	check := func(r Result, e error) {
+		t.Helper()
+		if e != nil || len(r.Artifacts) != 4 {
+			t.Fatal(r, e)
+		}
+		for _, a := range r.Artifacts {
+			if strings.HasSuffix(a.Path, "/zero") {
+				if a.SizeBytes == nil || *a.SizeBytes != 0 {
+					t.Fatal(a)
+				}
+			} else if a.SizeBytes != nil {
+				t.Fatal(a)
+			}
+		}
+	}
+	check(d.filesystemList(ctx, p))
+	p[directorySnapshotField] = "00000000-0000-4000-8000-000000000091"
+	p["directory_adaptive_pages"] = true
+	check(d.filesystemList(ctx, p))
+	p[directorySnapshotField] = "00000000-0000-4000-8000-000000000092"
+	p["directory_projection"] = `{"kind":"Files","sort":"Name","max_size_exclusive":1}`
+	r, e := d.filesystemList(ctx, p)
+	if e != nil || len(r.Artifacts) != 1 || !strings.HasSuffix(r.Artifacts[0].Path, "/zero") {
+		t.Fatal(r, e)
+	}
+	if err := os.WriteFile(fixture, []byte(`[{"Name":"\ud800","Path":"\ud800","Size":1}]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p[directorySnapshotField] = "00000000-0000-4000-8000-000000000093"
+	delete(p, "directory_projection")
+	if _, e = d.filesystemList(ctx, p); e == nil {
+		t.Fatal("invalid Unicode accepted by adaptive listing")
+	}
+	delete(p, directorySnapshotField)
+	delete(p, "directory_adaptive_pages")
+	if _, e = d.filesystemList(ctx, p); e == nil {
+		t.Fatal("invalid Unicode accepted by fixed listing")
+	}
+}

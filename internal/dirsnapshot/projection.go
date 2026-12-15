@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -26,50 +25,11 @@ type Projection struct {
 	MaxModified  *int64   `json:"max_modified"`
 }
 
-// encoding/json accepts lone UTF-16 surrogates by replacing them with U+FFFD.
-// A literal query must not silently change identity; reject only malformed pairs.
-func validScalarEscapes(raw string) bool {
-	for i := 0; i < len(raw); i++ {
-		if raw[i] != '\\' {
-			continue
-		}
-		i++
-		if i >= len(raw) {
-			return false
-		}
-		if raw[i] != 'u' {
-			continue
-		}
-		if i+4 >= len(raw) {
-			return false
-		}
-		cp, err := strconv.ParseUint(raw[i+1:i+5], 16, 16)
-		if err != nil {
-			return false
-		}
-		i += 4
-		if cp >= 0xdc00 && cp <= 0xdfff {
-			return false
-		}
-		if cp >= 0xd800 && cp <= 0xdbff {
-			if i+6 >= len(raw) || raw[i+1:i+3] != "\\u" {
-				return false
-			}
-			low, err := strconv.ParseUint(raw[i+3:i+7], 16, 16)
-			if err != nil || low < 0xdc00 || low > 0xdfff {
-				return false
-			}
-			i += 6
-		}
-	}
-	return true
-}
-
 func ParseProjection(raw string) (*Projection, error) {
 	if raw == "" {
 		return nil, nil
 	}
-	if len(raw) > 4096 || !utf8.ValidString(raw) || !validScalarEscapes(raw) {
+	if len(raw) > 4096 || !dirtext.ValidJSONScalars(raw) {
 		return nil, fmt.Errorf("invalid directory projection")
 	}
 	var p *Projection

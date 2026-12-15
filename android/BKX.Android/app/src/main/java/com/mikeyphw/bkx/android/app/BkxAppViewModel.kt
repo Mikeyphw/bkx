@@ -481,7 +481,7 @@ class BkxAppViewModel(
     private var filesystemBasketValidationJob: Job? = null
 
     private class LegacyCapture(val criteria: DirectoryProjectionCriteria, val wire: String) {
-        var index: LegacyDirectoryProjection? = null
+        @Volatile var index: LegacyDirectoryProjection? = null
     }
     private var legacyCapture: LegacyCapture? = null
     private fun releaseLegacyCapture(job: Job? = filesystemPresentationJob) {
@@ -489,8 +489,13 @@ class BkxAppViewModel(
         legacyCapture = null
         // Never close an index while a cancelled background writer is using it,
         // and never wait for a sort or disk operation on the main dispatcher.
-        if (job != null) job.invokeOnCompletion { runCatching { capture.index?.close() } }
-        else runCatching { capture.index?.close() }
+        // A paused local-page reader may still be unwinding even when the current
+        // presentation slot is empty. close() takes the index monitor, so never
+        // call it on the main thread (including a completed job callback).
+        fun dispose() = Dispatchers.IO.dispatch(kotlin.coroutines.EmptyCoroutineContext, Runnable {
+            runCatching { capture.index?.close() }
+        })
+        if (job != null) job.invokeOnCompletion { dispose() } else dispose()
     }
 
     // Called by the same ViewModel event paths that invalidate listing generations.
@@ -761,7 +766,11 @@ class BkxAppViewModel(
                     browser.currentPath == event.path && browser.showHidden == event.showHidden &&
                     event.projection != browser.listingProjection && event.projection.toByteArray(Charsets.UTF_8).size <= 4096 &&
                     !browser.basketVerificationPending && !browser.volumeVerificationPending) {
-                    if (browser.listingVersion == 2) loadFilesystem(event.path, projection = event.projection)
+                    if (browser.listingVersion == 2) {
+                        val criteria = event.criteria?.takeIf { it.wire() == event.projection }
+                        if (event.criteria == null || criteria != null || event.projection.isEmpty())
+                            loadFilesystem(event.path, projection = event.projection, requestedCriteria = criteria)
+                    }
                     else if (event.projection.isEmpty()) loadFilesystem(event.path)
                     else event.criteria?.takeIf { it.wire() == event.projection }?.let { loadFilesystem(event.path, legacyCriteria = it, legacyWire = event.projection) }
                 }
@@ -780,7 +789,7 @@ class BkxAppViewModel(
                     !browser.volumeVerificationPending && !browser.basketVerificationPending && !browser.catalogRefreshing) {
                     if (browser.localProjectionCriteria != null) loadFilesystem(browser.currentPath,
                         legacyCriteria = browser.localProjectionCriteria, legacyWire = browser.listingProjection)
-                    else loadFilesystem(browser.currentPath, projection = browser.listingProjection)
+                    else loadFilesystem(browser.currentPath, projection = browser.listingProjection, requestedCriteria = browser.requestedProjectionCriteria)
                 }
             }
             is BkxHomeEvent.PauseFilesystemPage -> {
@@ -1893,7 +1902,7 @@ class BkxAppViewModel(
     }
 
     private fun loadFilesystem(path: String, offset: Int = 0, history: StorageHistoryRequest? = null, projection: String? = null, replay: Boolean = false,
-        legacyCriteria: DirectoryProjectionCriteria? = null, legacyWire: String = "") {
+        legacyCriteria: DirectoryProjectionCriteria? = null, legacyWire: String = "", requestedCriteria: DirectoryProjectionCriteria? = null) {
         val browser = _state.value.filesystemBrowser
         val target = browser.target ?: return
         if (!browser.open) return
@@ -1948,6 +1957,7 @@ class BkxAppViewModel(
             listingVersion = if (continuation || projection != null) browser.listingVersion else 0, listingPageSize = pageSize,
             listingProjection = capture?.wire ?: requestProjection, projectionLoading = projection != null || capture != null, projectionPaused = false, windowStarts = if (continuation) browser.windowStarts else listOf(0),
             windowPageCount = if (continuation) browser.windowPageCount else 0,
+            requestedProjectionCriteria = if (continuation) browser.requestedProjectionCriteria else capture?.criteria ?: requestedCriteria,
             localProjectionCriteria = capture?.criteria, localProjectionComplete = false,
             legacyWindowed = continuation && browser.legacyWindowed,
             legacyIdentities = if (continuation) browser.legacyIdentities else LegacyDirectoryLedger.empty(),
@@ -1964,7 +1974,10 @@ class BkxAppViewModel(
                 put("offset", offset)
                 put("directory_page_metadata", true)
                 // New generations negotiate v2. Legacy generations stay on their original protocol.
-                if (!continuation || previousVersion == 2) put("directory_adaptive_pages", true)
+                // A legacy capture intentionally negotiates the fixed-page dialect.
+                // A runtime upgraded mid-session must not return an unfiltered v2 window
+                // and give it selection authority while a projection is requested.
+                if (capture == null && (!continuation || previousVersion == 2)) put("directory_adaptive_pages", true)
                 if (requestProjection.isNotEmpty()) put("directory_projection", requestProjection)
                 if (replay) put("directory_replay", true)
                 if (snapshotId != null) put("directory_snapshot_id", snapshotId)
@@ -1994,12 +2007,19 @@ class BkxAppViewModel(
                 if (page == null) {
                     if (FilesystemPaginationPolicy.legacyProjectionFallback(offset, result.artifacts.size, result.summary, path,
                             browser.showHidden, snapshotId, privilegedIdentity, result.directoryPage, requestProjection, previousVersion, replay, pageSize)) {
-                        // The old runtime ignored the projection. Never show those rows as projected.
-                        // Probe with a fresh snapshot and empty projection; no recursive fallback on that request.
-                        loadFilesystem(path)
+                        // The old runtime ignored the projection. Preserve the exact user
+                        // criteria in a fresh fixed-page capture; never publish raw rows or
+                        // depend on a later Compose effect to restore selection constraints.
+                        val criteria = requestedCriteria?.takeIf { it.wire() == requestProjection }
+                        if (criteria == null) failed("The runtime changed and the directory projection cannot be restored. Reapply the search.")
+                        else loadFilesystem(path, legacyCriteria = criteria, legacyWire = requestProjection)
                         return@executeRequest
                     }
                     failed("The directory listing changed or pagination was inconsistent. Reopen the folder to search again.")
+                    return@executeRequest
+                }
+                if (capture != null && page.version == 2) {
+                    failed("The runtime returned an unexpected adaptive page during a fixed-page projection. Reopen the folder.")
                     return@executeRequest
                 }
                 // Keep page conversion and accumulated-list merging off the UI dispatcher.

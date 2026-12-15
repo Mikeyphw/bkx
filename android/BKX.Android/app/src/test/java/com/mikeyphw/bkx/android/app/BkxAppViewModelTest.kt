@@ -391,6 +391,66 @@ class BkxAppViewModelTest {
         )
     }
 
+    // Real backend serialization and result publication with a runtime-version fixture.
+    @Test fun runtimeDowngradePreservesProjectionThroughEmbeddedBackend() = runTest(dispatcher) {
+        val root = "/storage/emulated/0/legacy"
+        val total = 131
+        val rawRequests = mutableListOf<Pair<Int, Int>>()
+        var projectedRequests = 0
+        val gateway = object : com.mikeyphw.bkx.android.embedded.EmbeddedRuntimeGateway {
+            override suspend fun readinessJson() = """{"protocol_version":1,"backend_version":"1.0.0","runtime":"go-native-android","python_version":"none","capabilities":["filesystem.list"]}"""
+            override suspend fun executeJson(requestJson: String): String {
+                val request = BridgeJson.json.decodeFromString(BridgeRequestEnvelope.serializer(), requestJson)
+                val result = if (request.operation != "filesystem.list") {
+                    BridgeResultEnvelope(1, request.requestId, BridgeResultStatus.Success, "OK")
+                } else {
+                    val offset = request.payload.getValue("offset").jsonPrimitive.int
+                    val limit = request.payload.getValue("limit").jsonPrimitive.int
+                    val adaptive = "directory_adaptive_pages" in request.payload
+                    val projected = "directory_projection" in request.payload
+                    if (projected) { check(adaptive); projectedRequests++ }
+                    if (!adaptive) { check(!projected && limit == 64); rawRequests.add(offset to limit) }
+                    val rows = (offset until minOf(total, offset + limit)).map {
+                        val ext = if (it % 2 == 0) "zip" else "txt"
+                        BridgeArtifact("file", "$root/item-${it.toString().padStart(3, '0')}.$ext", sizeBytes = it.toLong())
+                    }
+                    val metadata = com.mikeyphw.bkx.android.core.files.StructuredDirectoryPage(
+                        version = if (adaptive && !projected) 2 else 1,
+                        requestedPath = root, resolvedPath = root, route = "native",
+                        snapshotId = request.payload.getValue("directory_snapshot_id").jsonPrimitive.content,
+                        mountIdentity = "", showHidden = request.payload.getValue("show_hidden").jsonPrimitive.content.toBooleanStrict(),
+                        requestedLimit = limit, effectiveLimit = limit, offset = offset,
+                        returned = rows.size, total = total, hasMore = offset + rows.size < total)
+                    BridgeResultEnvelope(1, request.requestId, BridgeResultStatus.Success,
+                        "Listed ${rows.size} of $total entries in $root.", artifacts = rows, directoryPage = metadata)
+                }
+                return BridgeJson.json.encodeToString(BridgeResultEnvelope.serializer(), result)
+            }
+            override suspend fun progressJson(requestId: String) = "{}"
+            override suspend fun cancelJson(requestId: String) = """{"protocol_version":1,"request_id":"$requestId","status":"success","summary":"cancel recorded"}"""
+        }
+        val directory = Files.createTempDirectory("bkx-embedded-projection-vm").toFile()
+        val backend = com.mikeyphw.bkx.android.embedded.EmbeddedBkxBackend(gateway, dispatcher)
+        val vm = BkxAppViewModel(backend, InMemoryRunSummaryStore(), InMemoryOperationStateStore(), InMemorySettingsStore(),
+            requestBaseDirectoryPath = directory.absolutePath)
+        try {
+            advanceUntilIdle()
+            vm.onEvent(BkxHomeEvent.OpenFilesystemBrowser(FilesystemSelectionTarget.BackupSource, root))
+            waitUntil(15000) { vm.state.value.filesystemBrowser.listingCurrent }
+            val initial = vm.state.value.filesystemBrowser
+            check(initial.listingVersion == 2 && initial.entries.size == total)
+            val criteria = DirectoryProjectionCriteria("zip", "Files", "Name", true, false, emptySet(), null, null, null, null)
+            vm.onEvent(BkxHomeEvent.SetFilesystemProjection(initial.requestId, root, initial.showHidden, requireNotNull(criteria.wire()), criteria))
+            waitUntil(15000) { vm.state.value.filesystemBrowser.let { it.localProjectionComplete || it.error != null } }
+            val result = vm.state.value.filesystemBrowser
+            check(result.localProjectionComplete) { result.error.orEmpty() }
+            check(projectedRequests == 1 && rawRequests == listOf(0 to 64, 64 to 64, 128 to 64))
+            check(result.listingTotal == 66 && result.entries.size == 66)
+            check(result.entries.first().name == "item-130.zip" && result.entries.last().name == "item-000.zip")
+            check(result.entries.all { it.name.endsWith(".zip") })
+        } finally { vm.onEvent(BkxHomeEvent.CloseFilesystemBrowser); advanceUntilIdle(); directory.deleteRecursively() }
+    }
+
     @Test fun legacyProjectionUsesBoundedRawPagesAndReplaysLocalIndex() = runTest(dispatcher) {
         val root = "/storage/emulated/0/legacy"
         val total = 4161

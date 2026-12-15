@@ -1,6 +1,7 @@
 package rcloneops
 
 import (
+	"bkx/internal/dirtext"
 	"bkx/internal/listcancel"
 	"bytes"
 	"context"
@@ -23,8 +24,29 @@ type Entry struct {
 	IsDir   bool      `json:"IsDir"`
 }
 
+// Decode unknown sizes distinctly from a genuine zero-byte file. Existing
+// non-browser operations retain their historical nonnegative size contract.
+func (e *Entry) UnmarshalJSON(raw []byte) error {
+	if !dirtext.ValidJSONScalars(string(raw)) {
+		return fmt.Errorf("invalid Unicode in rclone entry")
+	}
+	type wireEntry Entry
+	decoded := wireEntry{Size: -1}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return err
+	}
+	*e = Entry(decoded)
+	return nil
+}
+
 func (r Runtime) List(ctx context.Context, location string) ([]Entry, error) {
-	return r.list(ctx, location, 0)
+	return r.list(ctx, location, 0, false)
+}
+
+// ListDirectory retains unavailable size information for browser admission and
+// sorting. It must not silently turn missing, null or negative sizes into zero.
+func (r Runtime) ListDirectory(ctx context.Context, location string) ([]Entry, error) {
+	return r.list(ctx, location, 0, true)
 }
 
 // ListSnapshot bounds the one-time remote capture independently of the page size.
@@ -32,10 +54,10 @@ func (r Runtime) ListSnapshot(ctx context.Context, location string, maxEntries i
 	if maxEntries < 1 || maxEntries > 100000 {
 		return nil, fmt.Errorf("invalid remote snapshot capacity")
 	}
-	return r.list(ctx, location, maxEntries)
+	return r.list(ctx, location, maxEntries, false)
 }
 
-func (r Runtime) list(ctx context.Context, location string, maxEntries int) ([]Entry, error) {
+func (r Runtime) list(ctx context.Context, location string, maxEntries int, preserveUnknown bool) ([]Entry, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -99,7 +121,7 @@ func (r Runtime) list(ctx context.Context, location string, maxEntries int) ([]E
 		if strings.TrimSpace(entries[index].Name) == "" || strings.ContainsRune(entries[index].Path, '\x00') {
 			return nil, fmt.Errorf("rclone returned an invalid remote entry")
 		}
-		if entries[index].Size < 0 {
+		if !preserveUnknown && entries[index].Size < 0 {
 			entries[index].Size = 0
 		}
 	}

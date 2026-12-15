@@ -102,9 +102,6 @@ func streamEntries(ctx context.Context, input io.Reader, emit func(Entry) error)
 			if strings.TrimSpace(entry.Name) == "" || entry.Path != entry.Name || entry.Path == "." || entry.Path == ".." || strings.ContainsAny(entry.Path, "/\\\x00") {
 				return fmt.Errorf("rclone returned an invalid remote entry")
 			}
-			if entry.Size < 0 {
-				entry.Size = 0
-			}
 			if e = emit(entry); e != nil {
 				return e
 			}

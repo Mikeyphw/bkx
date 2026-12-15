@@ -384,7 +384,7 @@ object FilesystemPaginationPolicy {
 
     /** Only the in-flight continuation may restore its last confirmed rows. */
     fun pauseContinuation(state: FilesystemBrowserUiState, request: FilesystemPageRequest, revision: Long): FilesystemBrowserUiState? {
-        if (request.replay || state.loadingPage != request || !state.loading || state.error != null || !state.open ||
+        if (request.replay || state.projectionIncomplete || state.projectionLoading || state.loadingPage != request || !state.loading || state.error != null || !state.open ||
             state.requestId != request.requestId || state.currentPath != request.path || state.showHidden != request.showHidden ||
             state.listingRevision != request.revision || state.listingSnapshotId == null) return null
         val restored = state.copy(loading = false, listedPath = state.currentPath, nextOffset = request.offset,
@@ -510,6 +510,8 @@ data class FilesystemBrowserUiState(
     // History holds only confirmed raw offsets, not discarded entry objects.
     val windowStarts: List<Int> = listOf(0),
     val windowPageCount: Int = 0,
+    // Retain explicit criteria across protocol renegotiation and projection pause.
+    val requestedProjectionCriteria: DirectoryProjectionCriteria? = null,
     val localProjectionCriteria: DirectoryProjectionCriteria? = null,
     val localProjectionComplete: Boolean = false,
     val legacyWindowed: Boolean = false,
@@ -528,7 +530,7 @@ data class FilesystemBrowserUiState(
     val isRemote: Boolean get() = currentPath.startsWith("rclone://", ignoreCase = true)
     val folderOnly: Boolean get() = folderOnlyOverride ?: target?.folderOnly ?: false
     val listingCurrent: Boolean get() = open && !loading && error == null && listedPath == currentPath
-    val projectionIncomplete: Boolean get() = localProjectionCriteria != null && !localProjectionComplete && projectionLoading
+    val projectionIncomplete: Boolean get() = localProjectionCriteria != null && !localProjectionComplete
     fun nextPageRequest(): FilesystemPageRequest? {
         val offset = nextOffset ?: return null
         val selectedTarget = target ?: return null

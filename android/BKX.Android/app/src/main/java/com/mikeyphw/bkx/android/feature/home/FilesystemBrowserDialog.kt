@@ -76,6 +76,7 @@ import com.mikeyphw.bkx.android.core.files.StorageCapability
 import android.content.ClipData
 import android.content.ClipboardManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 
@@ -299,39 +300,55 @@ fun FilesystemBrowserDialog(
     var metadata by key(state.requestId, target) { rememberSaveable { mutableStateOf(display.metadata) } }
     // Search text is directory-local; it never becomes a durable display preference.
     var query by key(state.requestId, state.currentPath) { rememberSaveable { mutableStateOf("") } }
+    var inlineQuery by key(state.requestId, state.currentPath) { rememberSaveable { mutableStateOf(query) } }
+    var extensions by key(state.requestId, state.currentPath) { rememberSaveable { mutableStateOf("") } }
+    var sizeFilterName by key(state.requestId, state.currentPath) { rememberSaveable { mutableStateOf(StorageSizeFilter.Any.name) } }
+    var ageFilterName by key(state.requestId, state.currentPath) { rememberSaveable { mutableStateOf(StorageAgeFilter.Any.name) } }
+    var ageAnchor by key(state.requestId, state.currentPath) { rememberSaveable { mutableStateOf(0L) } }
+    val queryPending = inlineQuery != query
+    LaunchedEffect(state.requestId, state.currentPath, inlineQuery, query) {
+        if (queryPending) { delay(250); query = inlineQuery }
+    }
+    fun clearSearch() {
+        inlineQuery = ""; query = ""; extensions = ""; sizeFilterName = StorageSizeFilter.Any.name
+        ageFilterName = StorageAgeFilter.Any.name; ageAnchor = 0L
+    }
     var showViewOptions by remember(state.requestId, state.currentPath) { mutableStateOf(false) }
     val viewOptions = StorageViewOptions(query, StorageSort.entries.firstOrNull { it.name == sortName } ?: StorageSort.Listing,
         descending, foldersFirst, StorageKindFilter.entries.firstOrNull { it.name == filterName } ?: StorageKindFilter.All,
-        StorageLayout.entries.firstOrNull { it.name == layoutName } ?: StorageLayout.List, thumbnails, metadata)
+        StorageLayout.entries.firstOrNull { it.name == layoutName } ?: StorageLayout.List, thumbnails, metadata,
+        StorageAdvancedFilter(extensions, StorageSizeFilter.entries.firstOrNull { it.name == sizeFilterName } ?: StorageSizeFilter.Any,
+            StorageAgeFilter.entries.firstOrNull { it.name == ageFilterName } ?: StorageAgeFilter.Any, ageAnchor))
     val listingOptions = viewOptions.listingOptions()
     fun persistDisplay() { pickerPreferences?.setDisplay(target.name, PickerDisplayPreferences(sortName, descending, foldersFirst, filterName, layoutName, thumbnails, metadata)) }
     val showCurrentEntries = StorageListingStatusPolicy.canShowEntries(state)
     // Pause is bound to this folder, visibility and view configuration. Applying new options or
     // navigating starts a new scan, never reviving a cancelled page for an older listing.
     var scanPaused by remember(state.requestId, state.currentPath, state.showHidden, listingOptions) { mutableStateOf(false) }
-    val autoPage = StorageDirectoryViewPolicy.automaticPage(state, viewOptions, scanPaused)
+    val autoPage = StorageDirectoryViewPolicy.automaticPage(state, viewOptions, scanPaused || queryPending || state.basketVerificationPending)
     val scanning = autoPage != null || (viewOptions.requiresCompleteListing && !scanPaused && state.loading &&
         state.listingTotal != null && state.error == null && !state.volumeVerificationPending &&
         !(state.catalogRefreshing && RemovableVolumePolicy.isObservedVolumePath(state.currentPath)))
     LaunchedEffect(autoPage) {
         if (autoPage != null) onEvent(BkxHomeEvent.LoadFilesystemPage(autoPage))
     }
-    val needsProjection = showCurrentEntries && viewOptions.requiresCompleteListing && !scanning
+    val needsProjection = showCurrentEntries && viewOptions.requiresCompleteListing && !scanning && !queryPending
     // A whole-folder sort can be large. Keep it off the UI dispatcher, and publish only into
     // the remembered state for this exact listing revision and view configuration.
     var projectedView by remember(state.requestId, state.currentPath, state.showHidden, state.listingRevision,
-        state.entries, state.nextOffset, showCurrentEntries, listingOptions, scanning) { mutableStateOf<StorageDirectoryView?>(null) }
+        state.entries, state.nextOffset, showCurrentEntries, listingOptions, scanning, queryPending) { mutableStateOf<StorageDirectoryView?>(null) }
     LaunchedEffect(state.requestId, state.currentPath, state.showHidden, state.listingRevision,
-        state.entries, state.nextOffset, showCurrentEntries, listingOptions, scanning) {
+        state.entries, state.nextOffset, showCurrentEntries, listingOptions, scanning, queryPending) {
         if (needsProjection) projectedView = withContext(Dispatchers.Default) { StorageDirectoryViewPolicy.resolve(state, listingOptions) }
     }
     val projecting = needsProjection && projectedView == null
-    val directoryView = if (needsProjection) projectedView ?: StorageDirectoryView(emptyList(), state.entries.size, state.nextOffset != null)
+    val directoryView = if (queryPending) StorageDirectoryView(emptyList(), state.entries.size, state.nextOffset != null)
+        else if (needsProjection) projectedView ?: StorageDirectoryView(emptyList(), state.entries.size, state.nextOffset != null)
         else remember(state.entries, state.nextOffset, showCurrentEntries, listingOptions, scanning) {
             StorageDirectoryViewPolicy.resolve(state, listingOptions, deferPartial = scanning)
         }
     val listingStatus = remember(state, directoryView, viewOptions) { StorageListingStatusPolicy.resolve(state, directoryView, viewOptions) }
-    val resultsAvailable = listingStatus.showEntries && !scanning && !projecting
+    val resultsAvailable = listingStatus.showEntries && !scanning && !projecting && !queryPending
     val canBatch = pendingRepair == null && resultsAvailable && backupDraft != null && providerIdle && NativeBackupBatchPolicy.available(state) &&
         NativeBackupBatchPolicy.remaining(backupDraft) > 0
     val batchActive = batchMode && backupDraft != null && target == com.mikeyphw.bkx.android.core.files.FilesystemSelectionTarget.BackupSource
@@ -661,6 +678,19 @@ fun FilesystemBrowserDialog(
                     }
                 },
             )
+            if (state.currentPath.isNotBlank()) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    OutlinedTextField(value = inlineQuery, onValueChange = { inlineQuery = it.take(256) },
+                        label = { Text("Find in this folder") }, singleLine = true, enabled = !state.basketVerificationPending,
+                        modifier = Modifier.weight(1f).testTag("storage-inline-search"))
+                    TextButton(onClick = { showViewOptions = true }, enabled = !state.basketVerificationPending,
+                        modifier = Modifier.testTag("storage-inline-filters")) { Text("Filters") }
+                }
+                if (inlineQuery.isNotBlank() || viewOptions.filtered) TextButton(onClick = {
+                    clearSearch(); filterName = StorageKindFilter.All.name; persistDisplay()
+                }, enabled = !state.basketVerificationPending, modifier = Modifier.testTag("storage-inline-clear")) { Text("Clear search and filters") }
+                if (queryPending) Text("Updating search…", modifier = Modifier.testTag("storage-inline-pending"), style = MaterialTheme.typography.bodySmall)
+            }
             LazyVerticalGrid(
                 columns = when (viewOptions.layout) {
                     StorageLayout.List -> GridCells.Fixed(1)
@@ -733,7 +763,7 @@ fun FilesystemBrowserDialog(
                                 modifier = Modifier.testTag("storage-full-projection"))
                             androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())
                         }
-                        if (!scanning && !projecting) StorageListingStatusPanel(listingStatus) { action ->
+                        if (!scanning && !projecting && !queryPending) StorageListingStatusPanel(listingStatus) { action ->
                             when (action) {
                                 StorageListingAction.None -> Unit
                                 StorageListingAction.ChooseLocation -> {
@@ -747,7 +777,7 @@ fun FilesystemBrowserDialog(
                                     onEvent(BkxHomeEvent.RefreshStorageVolumes(state.requestId))
                                 }
                                 StorageListingAction.ClearFilter -> {
-                                    query = ""
+                                    clearSearch()
                                     filterName = StorageKindFilter.All.name
                                     persistDisplay()
                                 }
@@ -765,6 +795,7 @@ fun FilesystemBrowserDialog(
                                     Text(buildList {
                                         if (query.isNotBlank()) add("Find: $query")
                                         if (viewOptions.filter != StorageKindFilter.All) add(viewOptions.filter.label)
+                                        addAll(viewOptions.advanced.summary())
                                         if (viewOptions.sort != StorageSort.Listing) add(viewOptions.sort.label + if (descending) " ↓" else " ↑")
                                         if (foldersFirst) add("Folders first")
                                     }.joinToString(" · "), style = MaterialTheme.typography.bodySmall, maxLines = 2,
@@ -877,9 +908,14 @@ fun FilesystemBrowserDialog(
         confirmButton = { TextButton(onClick = { showBasket = false }) { Text("Done") } },
         dismissButton = { TextButton(onClick = { updateBasket { emptyList() } }, enabled = batchEntries.isNotEmpty() && !state.basketVerificationPending) { Text("Clear all") } },
     )
-    if (showViewOptions) StorageDirectoryViewDialog(viewOptions, onDismiss = { showViewOptions = false }, onApply = { next ->
+    if (showViewOptions) StorageDirectoryViewDialog(viewOptions.copy(query = inlineQuery), onDismiss = { showViewOptions = false }, onApply = { next ->
         if (next.listingOptions() != listingOptions) scanPaused = false
         query = next.query
+        inlineQuery = next.query
+        extensions = next.advanced.extensions
+        sizeFilterName = next.advanced.size.name
+        ageFilterName = next.advanced.age.name
+        ageAnchor = next.advanced.anchorMillis
         sortName = next.sort.name
         descending = next.descending
         foldersFirst = next.foldersFirst

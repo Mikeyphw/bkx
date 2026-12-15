@@ -22,8 +22,9 @@ internal data class StorageViewOptions(
     val layout: StorageLayout = StorageLayout.List,
     val thumbnails: Boolean = false,
     val metadata: Boolean = true,
+    val advanced: StorageAdvancedFilter = StorageAdvancedFilter(),
 ) {
-    val filtered: Boolean get() = query.isNotBlank() || filter != StorageKindFilter.All
+    val filtered: Boolean get() = query.isNotBlank() || filter != StorageKindFilter.All || advanced.active
     val customized: Boolean get() = listingOptions() != StorageViewOptions()
     /** Presentation changes never restart a directory scan or reorder results. */
     fun listingOptions(): StorageViewOptions = copy(layout = StorageLayout.List, thumbnails = false, metadata = true)
@@ -55,8 +56,9 @@ internal object StorageDirectoryViewPolicy {
             return StorageDirectoryView(state.entries, state.entries.size, state.nextOffset != null)
         }
         val query = options.query.trim()
+        val advancedMatches = options.advanced.predicate()
         val matched = state.entries.filter { entry ->
-            (query.isEmpty() || entry.name.contains(query, ignoreCase = true)) && when (options.filter) {
+            advancedMatches(entry) && (query.isEmpty() || entry.name.contains(query, ignoreCase = true)) && when (options.filter) {
                 StorageKindFilter.All -> true
                 StorageKindFilter.Folders -> entry.kind == FilesystemEntryKind.Directory
                 StorageKindFilter.Files -> entry.kind == FilesystemEntryKind.File

@@ -57,6 +57,22 @@ internal fun StorageDirectoryViewDialog(
                     Text("Folders first")
                 }
                 StorageViewChoice("Show", draft.filter, StorageKindFilter.values().toList(), { it.label }, "storage-kind-filter") { draft = draft.copy(filter = it) }
+                Text("Advanced filters (this folder only)", style = MaterialTheme.typography.titleSmall)
+                OutlinedTextField(value = draft.advanced.extensions,
+                    onValueChange = { draft = draft.copy(advanced = draft.advanced.copy(extensions = it.take(129))) },
+                    label = { Text("Extensions, e.g. jpg, tar.gz") }, singleLine = true,
+                    isError = StorageAdvancedFilter.extensionTokens(draft.advanced.extensions) == null,
+                    modifier = Modifier.fillMaxWidth().testTag("storage-extension-filter"))
+                if (StorageAdvancedFilter.extensionTokens(draft.advanced.extensions) == null)
+                    Text("Use up to 16 comma-separated literal extensions (128 characters total), without wildcards.", color = MaterialTheme.colorScheme.error)
+                StorageViewChoice("File size", draft.advanced.size, StorageSizeFilter.entries, { it.label }, "storage-size-filter") {
+                    draft = draft.copy(advanced = draft.advanced.copy(size = it))
+                }
+                StorageViewChoice("Modified", draft.advanced.age, StorageAgeFilter.entries, { it.label }, "storage-age-filter") {
+                    draft = draft.copy(advanced = draft.advanced.copy(age = it, anchorMillis = if (it == StorageAgeFilter.Any) 0L else System.currentTimeMillis()))
+                }
+                Text("Size and extension filters match files only. Unknown metadata is excluded when a corresponding filter is active. Date ranges are measured when applied.", style = MaterialTheme.typography.bodySmall)
+                TextButton(onClick = { draft = draft.copy(advanced = StorageAdvancedFilter()) }, modifier = Modifier.testTag("storage-advanced-clear")) { Text("Clear advanced filters") }
                 StorageViewChoice("Layout", draft.layout, StorageLayout.entries, { it.label }, "storage-layout-choice") { draft = draft.copy(layout = it) }
                 Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("storage-thumbnails-toggle")
                     .toggleable(value = draft.thumbnails, role = Role.Checkbox, onValueChange = { draft = draft.copy(thumbnails = it) }),
@@ -73,7 +89,11 @@ internal fun StorageDirectoryViewDialog(
                 TextButton(onClick = { draft = StorageViewOptions() }, modifier = Modifier.testTag("storage-view-reset")) { Text("Reset view options") }
             }
         },
-        confirmButton = { TextButton(onClick = { onApply(draft) }, modifier = Modifier.testTag("storage-view-apply")) { Text("Apply") } },
+        confirmButton = { TextButton(onClick = { onApply(draft.copy(advanced = draft.advanced.copy(anchorMillis = when {
+            draft.advanced.age == StorageAgeFilter.Any -> 0L
+            draft.advanced.age == options.advanced.age && draft.advanced.anchorMillis == options.advanced.anchorMillis -> options.advanced.anchorMillis
+            else -> System.currentTimeMillis()
+        }))) }, enabled = draft.advanced.valid, modifier = Modifier.testTag("storage-view-apply")) { Text("Apply") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
 }

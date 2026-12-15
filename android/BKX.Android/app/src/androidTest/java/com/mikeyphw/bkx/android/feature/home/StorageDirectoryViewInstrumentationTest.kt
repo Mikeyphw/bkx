@@ -48,6 +48,41 @@ class StorageDirectoryViewInstrumentationTest {
         }
     }
 
+    @Test fun advancedFiltersAreExplicitAndRejectWildcard() {
+        var applied: StorageViewOptions? = null
+        composeRule.setContent { MaterialTheme { StorageDirectoryViewDialog(StorageViewOptions(), {}, { applied = it }) } }
+        composeRule.onNodeWithTag("storage-extension-filter").performScrollTo().performTextInput("*.zip")
+        composeRule.onNodeWithTag("storage-view-apply").assertIsNotEnabled()
+        composeRule.onNodeWithTag("storage-advanced-clear").performScrollTo().performClick()
+        composeRule.onNodeWithTag("storage-extension-filter").performScrollTo().performTextInput("zip, tar.gz")
+        composeRule.onNodeWithTag("storage-size-filter").performScrollTo().performClick()
+        composeRule.onNodeWithText("Below 1 MiB").performClick()
+        composeRule.runOnIdle { check(applied == null) }
+        composeRule.onNodeWithTag("storage-view-apply").performClick()
+        composeRule.runOnIdle {
+            val filters = requireNotNull(applied).advanced
+            check(filters.extensions == "zip, tar.gz" && filters.size == StorageSizeFilter.Small)
+        }
+    }
+
+    @Test fun inlineSearchFiltersAndClearsWithoutPageRequest() {
+        val root = "/storage/emulated/0"
+        val rows = listOf(FilesystemBrowserEntry("$root/needle.zip", "needle.zip", FilesystemEntryKind.File),
+            FilesystemBrowserEntry("$root/other.txt", "other.txt", FilesystemEntryKind.File))
+        val state = FilesystemBrowserUiState(open = true, target = FilesystemSelectionTarget.BackupSource,
+            currentPath = root, listedPath = root, requestId = "inline", entries = rows)
+        val pages = mutableListOf<FilesystemPageRequest>()
+        composeRule.setContent { MaterialTheme { FilesystemBrowserDialog(state, { if (it is BkxHomeEvent.LoadFilesystemPage) pages.add(it.page) }) } }
+        composeRule.onNodeWithTag("storage-inline-search").performTextInput("needle")
+        composeRule.waitUntil(timeoutMillis = 5000) { composeRule.onAllNodes(hasTestTag("storage-view-summary")).fetchSemanticsNodes().isNotEmpty() }
+        composeRule.onNodeWithTag("storage-picker-directory-list").performScrollToIndex(2)
+        composeRule.onNodeWithTag("storage-entry:${rows[0].path}").assertIsDisplayed()
+        composeRule.onNodeWithTag("storage-inline-clear").performClick()
+        composeRule.onNodeWithTag("storage-picker-directory-list").performScrollToIndex(3)
+        composeRule.onNodeWithTag("storage-entry:${rows[1].path}").assertIsDisplayed()
+        composeRule.runOnIdle { check(pages.isEmpty()) }
+    }
+
     @Test fun fullDirectorySearchPausesAndResumesBetweenPages() {
         val root = "/storage/emulated/0"
         fun row(name: String) = FilesystemBrowserEntry("$root/$name", name, FilesystemEntryKind.File)

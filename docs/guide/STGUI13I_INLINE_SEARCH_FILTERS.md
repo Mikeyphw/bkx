@@ -1,0 +1,9 @@
+# STGUI13I — Inline search and advanced filters
+
+The picker searches the current directory, not a recursive tree. Inline literal name search uses a 250 ms debounce; stale rows and selection actions are withheld while the query is pending. The existing view dialog also supports explicit application. Search and advanced criteria are scoped to the request and folder, with activity recreation support; they are not durable display preferences. The existing kind/sort/layout preferences remain persistent per target.
+
+Advanced criteria combine with name and kind filters (AND). Comma-separated literal extensions (OR) allow compound suffixes, case-insensitively; wildcards, empty tokens and path fragments are refused. Size choices are empty, below 1 MiB, 1 MiB to below 100 MiB, or at least 100 MiB. Only regular files match extension/size criteria. Modification windows are past 24 hours, 7 days or 30 days relative to the time the date criterion is applied; unknown, negative and future timestamps are excluded when active. No extra stat, preview, network or permission requests are made by these predicates.
+
+Filtering uses the existing complete-directory paging policy, with pause/resume and explicit incomplete-result labels. It does not expand selection eligibility or alter the backend listing order/offset. A basket keeps selections outside the current filter. Bulk operations continue to affect only eligible displayed results. Clear search and filters resets name, kind and advanced criteria without changing sort or presentation. No recursive search, regex, content indexing, arbitrary numeric/date ranges or background indexing is included.
+
+Host regression tests cover literal suffixes, invalid criteria, exact bounds, missing metadata, combined criteria and incomplete/stale listings. Instrumentation covers explicit filter application and inline search/clear; run on Android CI/device.

@@ -65,15 +65,15 @@ class HostedContracts(unittest.TestCase):
                                       'toolchain_sha256':self.toolchain(folder/'toolchain')})
         return folder,receipt
 
-    def execution(self,edition):
+    def execution(self,edition,campaign='foundation'):
         folder,r=self.pair(edition);out=self.evidence/edition;out.mkdir()
         installed={H.PACKAGE:r['app_sha256'],H.PACKAGE+'.test':r['test_apk_sha256']}
-        state={'schema':'bkx-hosted-execution-v1',**BIND,'edition':edition,'abi':'x86_64','scope':'hosted-emulator-only',
+        state={'schema':'bkx-hosted-execution-v1',**BIND,'edition':edition,'abi':'x86_64','scope':'hosted-emulator-only','campaign':campaign,
                'physical_device_qualified':False,'release_qualified':False,'root_qualified':False,'live_provider_qualified':False,
                'status':'PASS','cleanup':True,'device':DEVICE,'installed_before':installed,'installed_after':installed,
                'verified_signers':{'app':r['signing_certificate_sha256'],'test':r['signing_certificate_sha256']},
                'pair_sha256':H.sha(folder/'pair.json'),'producer_sha256':H.sha(folder/'producer.json'),'tests':[]}
-        for i,test in enumerate(H.ROSTER):
+        for i,test in enumerate(H.campaign_roster(campaign)):
             f=out/f'test-{i+1}.txt';f.write_text(raw(test));state['tests'].append({'test_id':test,'exit_code':0,'output_sha256':H.sha(f),'output_truncated':False})
         H.dump(out/'execution.json',state)
         return folder,out,state
@@ -215,6 +215,53 @@ class HostedContracts(unittest.TestCase):
         with patch.object(H,'pair_receipt',return_value=r),patch.object(H,'device',return_value=DEVICE),patch.object(H,'installed_path',side_effect=lambda p:'/fake/base.apk' if p==H.PRODUCTION else None),patch.object(H,'adb') as adb:
             with self.assertRaises(ValueError):H.run_case(folder,out,'lite',BIND,self.root)
             adb.assert_not_called()
+
+    def test_all_campaign_methods_exist_and_root_cases_are_separate(self):
+        import re
+        root = ROOT / 'android/BKX.Android/app/src/androidTest/java'
+        self.assertEqual(len(H.STGUI13M_ROSTER), len(set(H.STGUI13M_ROSTER)))
+        self.assertEqual(H.STGUI13M_ROSTER[:len(H.ROSTER)], H.ROSTER)
+        self.assertFalse(set(H.STGUI13M_ROSTER) & set(H.PRIVILEGED_ROSTER))
+        for test in (*H.STGUI13M_ROSTER, *H.PRIVILEGED_ROSTER):
+            cls, name = test.split('#')
+            source = (root / (cls.replace('.', '/') + '.kt')).read_text()
+            self.assertRegex(source, r'@Test\s+fun\s+' + re.escape(name) + r'\(')
+        for test in H.PRIVILEGED_ROSTER:
+            with self.assertRaises(ValueError): H.parse_instrumentation(raw(test), test)
+        with self.assertRaises(ValueError): H.campaign_roster('privileged')
+
+    def test_extended_aggregate_and_cross_campaign_refusal(self):
+        for edition in H.EDITIONS: self.execution(edition, 'stgui13m')
+        out = self.root/'summary.json'
+        H.aggregate(self.pairs,self.evidence,out,BIND,'stgui13m')
+        summary = H.load(out)
+        self.assertEqual(summary['campaign'],'stgui13m')
+        self.assertEqual(summary['passed'],2*len(H.STGUI13M_ROSTER))
+        self.assertFalse(summary['root_qualified'])
+        with self.assertRaises(ValueError): H.aggregate(self.pairs,self.evidence,out,BIND,'foundation')
+
+    def test_foundation_cannot_satisfy_extended_campaign(self):
+        for edition in H.EDITIONS: self.execution(edition)
+        out = self.root/'summary.json'
+        with self.assertRaises(ValueError): H.aggregate(self.pairs,self.evidence,out,BIND,'stgui13m')
+        self.assertFalse(out.exists())
+
+    def test_extended_missing_middle_method_and_reordered_methods_refused(self):
+        folder,out,state = self.execution('embedded','stgui13m')
+        original = state['tests'][:]
+        state['tests'][3],state['tests'][4] = state['tests'][4],state['tests'][3]
+        H.dump(out/'execution.json',state)
+        with self.assertRaises(ValueError): H.verify(folder,out,'embedded',BIND,'stgui13m')
+        state['tests'] = original
+        H.dump(out/'execution.json',state)
+        (out/'test-4.txt').unlink()
+        with self.assertRaises(ValueError): H.verify(folder,out,'embedded',BIND,'stgui13m')
+
+    def test_extended_campaign_wrong_receipt_label_refused(self):
+        folder,out,state = self.execution('lite','stgui13m')
+        state['campaign'] = 'foundation'
+        H.dump(out/'execution.json',state)
+        with self.assertRaises(ValueError): H.verify(folder,out,'lite',BIND,'stgui13m')
 
     def test_workflow_shared_producer_and_guard(self):
         build=(ROOT/'.github/workflows/bkx-instrumentation-foundation.yml').read_text();workflow=(ROOT/'.github/workflows/bkx-hosted-instrumentation.yml').read_text()

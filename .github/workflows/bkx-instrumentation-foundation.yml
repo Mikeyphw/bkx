@@ -8,6 +8,9 @@ on:
       hosted_x86_only:
         type: boolean
         default: false
+      stgui13m_jvm:
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -77,6 +80,30 @@ jobs:
             :app:assembleEmbeddedDebug :app:assembleEmbeddedDebugAndroidTest \
             :app:assembleLiteDebug :app:assembleLiteDebugAndroidTest \
             2>&1 | tee "$RUNNER_TEMP/bkx-foundation/build.log"
+      - name: STGUI13M debug JVM and lint gates for both editions
+        if: inputs.stgui13m_jvm && matrix.abi == 'x86_64'
+        env:
+          BKX_ANDROID_SIGNING_PROPERTIES: ${{ runner.temp }}/bkx-no-personal-signing.properties
+        run: |
+          set -euo pipefail
+          gradle -p android/BKX.Android -PbkxInstrumentationAbi=x86_64 --no-daemon --stacktrace \
+            :app:testEmbeddedDebugUnitTest :app:testLiteDebugUnitTest \
+            :app:lintEmbeddedDebug :app:lintLiteDebug \
+            2>&1 | tee "$RUNNER_TEMP/bkx-foundation/stgui13m-jvm-lint.log"
+          for edition in Embedded Lite; do
+            test -n "$(find "android/BKX.Android/app/build-instrumentation-x86_64/test-results/test${edition}DebugUnitTest" -name 'TEST-*.xml' -print -quit)"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.stgui13m_jvm && matrix.abi == 'x86_64'
+        with:
+          name: bkx-stgui13m-jvm-lint-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/bkx-foundation/stgui13m-jvm-lint.log
+            android/BKX.Android/app/build-instrumentation-x86_64/test-results/testEmbeddedDebugUnitTest/**/*.xml
+            android/BKX.Android/app/build-instrumentation-x86_64/test-results/testLiteDebugUnitTest/**/*.xml
+            android/BKX.Android/app/build-instrumentation-x86_64/reports/lint-results-*.xml
+          retention-days: 7
+          if-no-files-found: warn
       - name: Verify each exact application and test APK pair
         env:
           ABI: ${{ matrix.abi }}

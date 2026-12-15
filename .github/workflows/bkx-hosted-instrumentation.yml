@@ -1,9 +1,19 @@
-# IQ05–IQ08: manually dispatched first; shared source-bound debug producer.
+# IQ05–IQ14: manually dispatched first; shared source-bound debug producer.
 # No physical device, release signing, root or live-provider authorization.
-name: BKX hosted instrumentation foundation
+name: BKX hosted instrumentation
 on:
   workflow_dispatch:
+    inputs:
+      campaign:
+        description: Exact hosted test campaign (foundation first)
+        type: choice
+        options: [foundation, stgui13m]
+        default: foundation
   workflow_call:
+    inputs:
+      campaign:
+        type: string
+        default: foundation
 permissions:
   contents: read
 jobs:
@@ -11,17 +21,19 @@ jobs:
     uses: ./.github/workflows/bkx-instrumentation-foundation.yml
     with:
       hosted_x86_only: true
+      stgui13m_jvm: ${{ inputs.campaign == 'stgui13m' }}
   emulator:
-    name: API36 native foundation / ${{ matrix.edition }}
+    name: API36 ${{ inputs.campaign }} / ${{ matrix.edition }}
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 95
     strategy:
       fail-fast: false
       matrix:
         edition: [embedded, lite]
     env:
       EDITION: ${{ matrix.edition }}
+      CAMPAIGN: ${{ inputs.campaign }}
     steps:
       - name: Initialize fail-closed execution evidence
         run: |
@@ -58,7 +70,7 @@ jobs:
         with:
           name: bkx-hosted-pairs-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/bkx-hosted-pairs
-      - name: Run exact native foundation roster on a fresh API36 emulator
+      - name: Run exact selected roster on a fresh API36 emulator
         uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
         with:
           api-level: 36
@@ -70,10 +82,10 @@ jobs:
           emulator-port: 5554
           emulator-boot-timeout: 600
           emulator-options: -no-window -gpu swiftshader -feature -Vulkan -no-snapshot -wipe-data -noaudio -no-boot-anim -camera-back none -camera-front none -accel on
-          script: python3 -B scripts/bkx-hosted-instrumentation.py run --edition "$EDITION" --pair "$RUNNER_TEMP/bkx-hosted-pairs/$EDITION" --out "$RUNNER_TEMP/bkx-emulator-evidence/execution" --tools "$ANDROID_HOME/build-tools/36.0.0"
+          script: python3 -B scripts/bkx-hosted-instrumentation.py run --campaign "$CAMPAIGN" --edition "$EDITION" --pair "$RUNNER_TEMP/bkx-hosted-pairs/$EDITION" --out "$RUNNER_TEMP/bkx-emulator-evidence/execution" --tools "$ANDROID_HOME/build-tools/36.0.0"
       - name: Independently verify exact tests and installed byte evidence
         run: |
-          python3 -B scripts/bkx-hosted-instrumentation.py verify --edition "$EDITION" \
+          python3 -B scripts/bkx-hosted-instrumentation.py verify --campaign "$CAMPAIGN" --edition "$EDITION" \
             --pair "$RUNNER_TEMP/bkx-hosted-pairs/$EDITION" --out "$RUNNER_TEMP/bkx-emulator-evidence/execution"
       - uses: actions/upload-artifact@v4
         if: always()
@@ -88,6 +100,8 @@ jobs:
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      CAMPAIGN: ${{ inputs.campaign }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -120,7 +134,7 @@ jobs:
           for edition in embedded lite; do
             mv "$RUNNER_TEMP/bkx-execution-$edition/execution" "$RUNNER_TEMP/bkx-aggregate-input/$edition"
           done
-          python3 -B scripts/bkx-hosted-instrumentation.py aggregate \
+          python3 -B scripts/bkx-hosted-instrumentation.py aggregate --campaign "$CAMPAIGN" \
             --pairs "$RUNNER_TEMP/bkx-hosted-pairs" --evidence "$RUNNER_TEMP/bkx-aggregate-input" \
             --out "$RUNNER_TEMP/bkx-hosted-summary/summary.json"
           cat "$RUNNER_TEMP/bkx-hosted-summary/summary.json"

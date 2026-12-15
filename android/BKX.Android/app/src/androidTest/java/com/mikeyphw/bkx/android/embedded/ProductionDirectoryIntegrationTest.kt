@@ -10,6 +10,8 @@ import com.mikeyphw.bkx.android.app.BkxHomeEvent
 import com.mikeyphw.bkx.android.core.backend.BackendReadiness
 import com.mikeyphw.bkx.android.core.bridge.BridgeJson
 import com.mikeyphw.bkx.android.core.bridge.BridgeRequestEnvelope
+import com.mikeyphw.bkx.android.core.bridge.BridgeRequestFiles
+import com.mikeyphw.bkx.android.core.bridge.BridgeResultEnvelope
 import com.mikeyphw.bkx.android.core.bridge.BridgeResultStatus
 import com.mikeyphw.bkx.android.core.files.DirectoryProjectionCriteria
 import com.mikeyphw.bkx.android.core.files.FilesystemBrowserUiState
@@ -29,12 +31,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.add
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -159,6 +165,186 @@ class ProductionDirectoryIntegrationTest {
         } finally {
             withContext(NonCancellable + Dispatchers.Main.immediate) { client.release() }
             withContext(NonCancellable + Dispatchers.IO) { fixture.deleteRecursively() }
+        }
+    }
+
+    @Test fun appOwnedBackendPublicationAndEarlyCancellation() = runBlocking {
+        val fixture = fixtureDirectory()
+        val gateway = GoNativeGateway(context)
+        val rootClient = RootBkxServiceClient(context)
+        val backend = EmbeddedBkxBackend(RootAwareGateway(gateway, rootClient) { RootAccessMode.Disabled })
+        try {
+            val rows = fixture.resolve("rows").also { check(it.mkdir()) }
+            val file = rows.resolve("kept.zip").also { check(it.createNewFile()) }
+            val request = listingRequest(rows)
+            val paths = requestFiles(fixture, request)
+            assertTrue(backend.cancelListing(request.requestId, paths.cancelFilePath).accepted)
+            assertTrue(backend.submitCancellableListing(request, paths) { true }.accepted)
+            val cancelled = BridgeJson.parseFinalResult(File(paths.resultFilePath).readText(), request.requestId)
+            assertEquals(BridgeResultStatus.Cancelled, cancelled.status)
+            assertTrue(cancelled.artifacts.isEmpty())
+            val fresh = listingRequest(rows)
+            val freshPaths = requestFiles(fixture, fresh)
+            assertTrue(backend.submitCancellableListing(fresh, freshPaths) { false }.accepted)
+            val published = File(freshPaths.resultFilePath).readText()
+            assertEquals(fresh, BridgeJson.json.decodeFromString(BridgeRequestEnvelope.serializer(), File(freshPaths.requestFilePath).readText()))
+            val result = BridgeJson.parseFinalResult(published, fresh.requestId)
+            assertEquals(result.summary, BridgeResultStatus.Success, result.status)
+            assertEquals(listOf(file.path), result.artifacts.map { it.path })
+            assertTrue(fixture.walkTopDown().none { it.name.contains(".tmp-") })
+            // These negative assertions use the real strict bridge decoder; they
+            // do not pretend a malformed reply was emitted by the native engine.
+            assertTrue(runCatching { BridgeJson.parseFinalResult(published + published, fresh.requestId) }.isFailure)
+            assertTrue(runCatching { BridgeJson.parseFinalResult(published, request.requestId) }.isFailure)
+        } finally {
+            withContext(NonCancellable + Dispatchers.Main.immediate) { rootClient.release() }
+            withContext(NonCancellable + Dispatchers.IO) { gateway.close(); check(fixture.deleteRecursively()) }
+        }
+    }
+
+    @Test fun appOwnedCancellationAndBackupIsolation() = runBlocking {
+        exerciseBackupIsolation(false)
+    }
+
+    @Test fun privilegedBackupAndQueuedListingIsolation() = runBlocking {
+        requireRootQualification()
+        exerciseBackupIsolation(true)
+    }
+
+    private fun listingRequest(path: File) = BridgeRequestEnvelope(
+        requestId = "iq-list-${UUID.randomUUID()}", operation = "filesystem.list", payload = buildJsonObject {
+            put("path", path.canonicalPath); put("limit", 64); put("offset", 0); put("show_hidden", true)
+            put("directory_page_metadata", true); put("directory_adaptive_pages", true)
+            put("directory_snapshot_id", UUID.randomUUID().toString())
+        })
+
+    private fun requestFiles(parent: File, request: BridgeRequestEnvelope): BridgeRequestFiles {
+        val dir = parent.resolve(request.requestId).also { check(it.mkdir()) }
+        return BridgeRequestFiles(request.requestId, dir.resolve("request.json").path, dir.resolve("result.json").path,
+            dir.resolve("progress.json").path, dir.resolve("cancel.json").path)
+    }
+
+    /** A real backup must be active before we supersede a listing. The privileged
+     * client serializes execution, so the listing must leave its queue without
+     * interrupting that backup. The local client admits simultaneous dispatch. */
+    private suspend fun exerciseBackupIsolation(privileged: Boolean) {
+        val fixture = fixtureDirectory()
+        val gateway = GoNativeGateway(context)
+        val client = RootBkxServiceClient(context)
+        var safeToRemove = true
+        try {
+            if (privileged) {
+                assertTrue("Root must already be authorized", client.rootAvailable())
+                client.readinessJson()
+            } else {
+                assertTrue(gateway.isAvailable())
+                gateway.readinessJson()
+            }
+            suspend fun execute(request: BridgeRequestEnvelope, superseded: () -> Boolean = { false }): BridgeResultEnvelope {
+                val raw = if (privileged) client.executeCancellableJson(BridgeJson.encodeRequest(request), superseded)
+                    else gateway.executeCancellableJson(BridgeJson.encodeRequest(request), superseded)
+                return BridgeJson.parseFinalResult(raw, request.requestId)
+            }
+            suspend fun progress(id: String) = BridgeJson.parseProgress(
+                if (privileged) client.progressCancellableJson(id) else gateway.progressJson(id), id)
+            val source = fixture.resolve("payload.bin")
+            val destination = fixture.resolve("archives").also { check(it.mkdir()) }
+            val rows = fixture.resolve("rows").also { check(it.mkdir()) }
+            val small = fixture.resolve("small").also { check(it.mkdir()) }
+            check(small.resolve("kept.zip").createNewFile())
+            withContext(Dispatchers.IO) {
+                // Bounded deterministic incompressible payload gives a meaningful
+                // overlap window without sleeping inside or replacing production code.
+                val random = java.util.Random(130014L)
+                val bytes = ByteArray(1024 * 1024)
+                source.outputStream().buffered().use { stream -> repeat(128) { random.nextBytes(bytes); stream.write(bytes) } }
+                if (!privileged) repeat(20000) { check(rows.resolve("item-$it.zip").createNewFile()) }
+            }
+            val payload = buildJsonObject {
+                put("sources", buildJsonArray { add(buildJsonObject { put("staged_path", source.path) }) })
+                put("destination", buildJsonObject { put("path", destination.path) })
+                put("archive", buildJsonObject {
+                    put("archive_name", "isolated"); put("compression", "gzip")
+                    put("verification", buildJsonObject { put("verify_after_create", true) })
+                })
+            }
+            val plan = BridgeRequestEnvelope(requestId = "iq-plan-${UUID.randomUUID()}", operation = "backup.plan", payload = payload)
+            val planned = execute(plan)
+            assertEquals(planned.summary, BridgeResultStatus.Success, planned.status)
+            val token = requireNotNull(planned.artifacts.first().sha256)
+            val create = BridgeRequestEnvelope(requestId = "iq-backup-${UUID.randomUUID()}", operation = "backup.create", payload = buildJsonObject {
+                payload.forEach { (key, value) -> put(key, value) }
+                put("plan_request_id", plan.requestId); put("plan_token", token)
+            })
+            val created = coroutineScope {
+                safeToRemove = false
+                val backup = async(Dispatchers.IO) { execute(create) }
+                try {
+                    withTimeout(30_000) {
+                        while (true) {
+                            check(!backup.isCompleted) { "Backup finished before overlap was observed" }
+                            val p = progress(create.requestId)
+                            if (p?.phase == "archiving") break
+                            delay(10)
+                        }
+                    }
+                    val listing = listingRequest(if (privileged) small else rows)
+                    val superseded = AtomicBoolean(false)
+                    val entered = CompletableDeferred<Unit>()
+                    val waiting = async(Dispatchers.IO) { execute(listing) { entered.complete(Unit); superseded.get() } }
+                    withTimeout(10_000) { entered.await() }
+                    assertFalse("Backup must remain active at listing admission", backup.isCompleted)
+                    if (privileged) {
+                        assertFalse("Listing must be queued behind active backup", waiting.isCompleted)
+                        superseded.set(true)
+                    } else {
+                        withTimeout(30_000) {
+                            while (true) {
+                                check(!waiting.isCompleted && !backup.isCompleted) { "Concurrent native progress was not witnessed" }
+                                val p = progress(listing.requestId)
+                                if (p != null && p.phase !in setOf("success", "failure", "cancelled")) break
+                                delay(5)
+                            }
+                        }
+                        val ack = BridgeJson.parseFinalResult(gateway.cancelJson(listing.requestId), listing.requestId)
+                        assertEquals(BridgeResultStatus.Success, ack.status)
+                    }
+                    val stopped = withTimeout(30_000) { waiting.await() }
+                    assertEquals(stopped.summary, BridgeResultStatus.Cancelled, stopped.status)
+                    assertTrue(stopped.artifacts.isEmpty())
+                    if (privileged) assertFalse("Queued supersession must return before backup terminates", backup.isCompleted)
+                    withTimeout(120_000) { backup.await() }
+                } finally {
+                    // On an assertion failure wait for the owned backup, not an
+                    // unrelated operation. If terminal completion cannot be proven,
+                    // retain the fixture instead of deleting an active source.
+                    withContext(NonCancellable) {
+                        safeToRemove = withTimeoutOrNull(120_000) {
+                            backup.join()
+                            !backup.isCancelled
+                        } == true
+                    }
+                }
+            }
+            assertEquals(created.summary, BridgeResultStatus.Success, created.status)
+            val archive = created.artifacts.single()
+            assertEquals(destination.canonicalPath, File(archive.path).canonicalFile.parent)
+            val digest = requireNotNull(archive.sha256)
+            assertTrue(Regex("[a-f0-9]{64}").matches(digest))
+            val verify = execute(BridgeRequestEnvelope(requestId = "iq-verify-${UUID.randomUUID()}", operation = "archive.verify", payload = buildJsonObject {
+                put("archive", buildJsonObject { put("path", archive.path) })
+            }))
+            assertEquals(verify.summary, BridgeResultStatus.Success, verify.status)
+            assertEquals(digest, verify.artifacts.single().sha256)
+            val fresh = execute(listingRequest(small))
+            assertEquals(fresh.summary, BridgeResultStatus.Success, fresh.status)
+            assertEquals(listOf(small.resolve("kept.zip").path), fresh.artifacts.map { it.path })
+        } finally {
+            withContext(NonCancellable + Dispatchers.Main.immediate) { client.release() }
+            withContext(NonCancellable + Dispatchers.IO) {
+                gateway.close()
+                if (safeToRemove) check(fixture.deleteRecursively())
+            }
         }
     }
 

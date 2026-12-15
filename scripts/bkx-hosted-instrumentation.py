@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""IQ05–08: isolated hosted emulator adapter, not a physical device runner.
+"""IQ05–14: isolated hosted emulator adapter, not a physical device runner.
 
 Build verification is shared with IQ01–04. This adapter admits only same-run
-APK pairs and the exact foundation roster on a fresh API36 x86_64 AVD. The
+APK pairs and a source-defined exact campaign roster on a fresh API36 x86_64 AVD. The
 independent verify/aggregate commands never call ADB or trust a PASS label.
 """
 from __future__ import annotations
@@ -28,6 +28,40 @@ EDITIONS = ('embedded', 'lite')
 CLASS = 'com.mikeyphw.bkx.android.embedded.NativeInstrumentationFoundationTest'
 METHODS = ('nativeAbiAndEditionContract', 'nativeProjectionHasArchitectureIndependentResults')
 ROSTER = tuple(CLASS + '#' + method for method in METHODS)
+
+# Both hosted campaigns run the actual packaged Android Go runtime. Privileged
+# cases are deliberately NOT admitted by this unprivileged emulator adapter.
+DIRECTORY_CLASS = 'com.mikeyphw.bkx.android.embedded.ProductionDirectoryIntegrationTest'
+UI_PREFIX = 'com.mikeyphw.bkx.android.feature.home.'
+
+def methods(cls, *names):
+    return tuple(cls + '#' + name for name in names)
+
+STGUI13M_ROSTER = ROSTER + methods(DIRECTORY_CLASS,
+    'appOwnedProjectionAndReplay', 'appOwnedCancellationAndBackupIsolation',
+    'appOwnedBackendPublicationAndEarlyCancellation') + methods(
+    UI_PREFIX + 'ProductionDirectoryComposeInstrumentationTest', 'nativeSearchAndNavigationRoundTrip') + methods(
+    UI_PREFIX + 'StorageDirectoryViewInstrumentationTest', 'searchAndSortApplyExplicitly',
+    'presentationOptionsApplyWithoutChangingListingOptions', 'advancedFiltersAreExplicitAndRejectWildcard',
+    'inlineSearchFiltersAndClearsWithoutUiPageRequest', 'fullDirectorySearchCancelsAndRestartsProjection') + methods(
+    UI_PREFIX + 'StorageSelectionInstrumentationTest', 'batchConfirmationIsExplicitAndRequestBound',
+    'basketSurvivesDirectoryNavigationAndCanRemoveOffscreenItems', 'folderCheckboxSelectsWithoutNavigatingAndBulkInvertsShownRows',
+    'interruptedSelectionNeedsExplicitResumeAndFreshListing', 'incompatibleInterruptedDraftCanBeDiscardedWithoutNavigation') + methods(
+    UI_PREFIX + 'StorageListingStatusInstrumentationTest', 'statusPanelExposesOnlyExplicitRecoveryAction',
+    'failedListingHidesRowsAndDisablesConfirmation') + methods(
+    UI_PREFIX + 'StoragePickerLayoutInstrumentationTest', 'sharedPickerPreservesExactFolderAndRejectsStaleListing',
+    'persistentNavigationAndManualPathUseExistingEvents', 'historyJumpDispatchesRequestBoundReference') + methods(
+    UI_PREFIX + 'StorageDirectoryRowInstrumentationTest', 'oneActionPerRowAndDisabledKinds',
+    'gridFolderCheckboxIsIndependentOfNavigationAndFileToggle')
+CAMPAIGNS = {'foundation': ROSTER, 'stgui13m': STGUI13M_ROSTER}
+PRIVILEGED_ROSTER = methods(DIRECTORY_CLASS, 'privilegedBinderProjectionAndReplay',
+    'privilegedBinderEarlyCancellationAndIndependentRequest',
+    'privilegedBinderActiveCancellationAndQueuedSupersession', 'privilegedBackupAndQueuedListingIsolation')
+
+def campaign_roster(campaign):
+    require(campaign in CAMPAIGNS, 'Unknown hosted campaign')
+    return CAMPAIGNS[campaign]
+
 MAX_LOG = 2 * 1024 * 1024
 TOOLCHAIN_FILES = ('java-version.txt','gradle-version.txt','go-version.txt','ndk.properties',
                    'platform.properties','build-tools.properties')
@@ -185,7 +219,7 @@ def parse_instrumentation(raw, expected):
     Reject incomplete, failed, ignored, assumption-skipped, duplicate, foreign,
     and empty tests even when the shell exit is zero or a summary says OK.
     """
-    require(expected in ROSTER and isinstance(raw,str) and len(raw.encode()) <= MAX_LOG, 'Invalid instrumentation input')
+    require(expected in STGUI13M_ROSTER and isinstance(raw,str) and len(raw.encode()) <= MAX_LOG, 'Invalid instrumentation input')
     target_class, method = expected.split('#')
     statuses, fields, finals = [], {}, []
     in_result = False
@@ -275,10 +309,11 @@ def failure_diagnostics(out):
         dump(out/'diagnostics.json',{'logcat_exit':None,'exception_classes':[]})
 
 
-def run_case(folder, out, edition, bind, tools):
+def run_case(folder, out, edition, bind, tools, campaign="foundation"):
+    roster = campaign_roster(campaign)
     new_dir(out)
     state = {'schema':'bkx-hosted-execution-v1',**bind,'edition':edition,'abi':'x86_64',
-             'scope':'hosted-emulator-only','physical_device_qualified':False,'release_qualified':False,
+             'scope':'hosted-emulator-only','campaign':campaign,'physical_device_qualified':False,'release_qualified':False,
              'root_qualified':False,'live_provider_qualified':False,'status':'NOT_RUN','tests':[], 'cleanup':False}
     dump(out/'execution.json',state)
     owned = []
@@ -312,7 +347,7 @@ def run_case(folder, out, edition, bind, tools):
         stage = 'runner-registration'
         runners = adb('shell','pm','list','instrumentation').stdout.splitlines()
         require([line for line in runners if PACKAGE in line] == [f'instrumentation:{RUNNER} (target={PACKAGE})'],'Installed runner mismatch')
-        for i,test in enumerate(ROSTER):
+        for i,test in enumerate(roster):
             stage = 'instrumentation-transport'
             logfile = out/f'test-{i+1}.txt'
             try:
@@ -368,12 +403,13 @@ def run_case(folder, out, edition, bind, tools):
     require(state['status'] == 'PASS','Hosted execution failed; see bounded evidence')
 
 
-def verify(folder,out,edition,bind):
+def verify(folder,out,edition,bind,campaign="foundation"):
+    roster = campaign_roster(campaign)
     r = pair_receipt(folder,edition,bind)
-    file_members(out, ('execution.json',*(f'test-{i+1}.txt' for i in range(len(ROSTER)))))
+    file_members(out, ('execution.json',*(f'test-{i+1}.txt' for i in range(len(roster)))))
     s = load(out/'execution.json')
     required = {'schema':'bkx-hosted-execution-v1',**bind,'edition':edition,'abi':'x86_64',
-                'scope':'hosted-emulator-only','physical_device_qualified':False,'release_qualified':False,
+                'scope':'hosted-emulator-only','campaign':campaign,'physical_device_qualified':False,'release_qualified':False,
                 'root_qualified':False,'live_provider_qualified':False,'status':'PASS','cleanup':True,
                 'pair_sha256':sha(folder/'pair.json'),'producer_sha256':sha(folder/'producer.json')}
     require(all(s.get(k) == v for k,v in required.items()),'Execution identity or acceptance mismatch')
@@ -383,20 +419,21 @@ def verify(folder,out,edition,bind):
     d = s['device']
     require(all(d.get(k)==v for k,v in {'serial':SERIAL,'api':36,'abi':'x86_64','emulator':True,'shell_uid':2000}.items()) and
             isinstance(d.get('fingerprint'),str) and 0<len(d['fingerprint'])<512,'Invalid device evidence')
-    require(isinstance(s['tests'],list) and len(s['tests']) == len(ROSTER),'Missing or extra tests')
-    for i,test in enumerate(ROSTER):
+    require(isinstance(s['tests'],list) and len(s['tests']) == len(roster),'Missing or extra tests')
+    for i,test in enumerate(roster):
         path = regular(out/f'test-{i+1}.txt',MAX_LOG)
         require(s['tests'][i] == {'test_id':test,'exit_code':0,'output_sha256':sha(path),'output_truncated':False},'Test receipt mismatch')
         parse_instrumentation(path.read_text(),test)
-    return {'edition':edition,'test_ids':list(ROSTER),'passed':len(ROSTER),'failed':0,'skipped':0,
+    return {'edition':edition,'test_ids':list(roster),'passed':len(roster),'failed':0,'skipped':0,
             'execution_sha256':sha(out/'execution.json'),'pair_sha256':sha(folder/'pair.json')}
 
 
-def aggregate(pairs, evidence, out, bind):
+def aggregate(pairs, evidence, out, bind, campaign="foundation"):
+    campaign_roster(campaign)
     shared_pairs(pairs,bind)
     exact_members(evidence,EDITIONS)
-    rows = [verify(pairs/edition,evidence/edition,edition,bind) for edition in EDITIONS]
-    dump(out,{'schema':'bkx-hosted-aggregate-v1',**bind,'status':'PASS','scope':'hosted-emulator-only',
+    rows = [verify(pairs/edition,evidence/edition,edition,bind,campaign) for edition in EDITIONS]
+    dump(out,{'schema':'bkx-hosted-aggregate-v1',**bind,'status':'PASS','scope':'hosted-emulator-only','campaign':campaign,
               'editions':rows,'passed':sum(r['passed'] for r in rows),'failed':0,'skipped':0,
               'physical_device_qualified':False,'release_qualified':False,'root_qualified':False,
               'live_provider_qualified':False,'arm64_parity_qualified':False})
@@ -410,17 +447,19 @@ def main():
     for op in ('run','verify'):
         s = sub.add_parser(op)
         s.add_argument('--edition',choices=EDITIONS,required=True)
+        s.add_argument('--campaign',choices=CAMPAIGNS,default='foundation')
         for k in ('pair','out'): s.add_argument('--'+k,type=Path,required=True)
         if op == 'run': s.add_argument('--tools',type=Path,required=True)
     agg = sub.add_parser('aggregate')
+    agg.add_argument('--campaign',choices=CAMPAIGNS,default='foundation')
     for k in ('pairs','evidence','out'): agg.add_argument('--'+k,type=Path,required=True)
     a = p.parse_args()
     try:
         b = binding()
         if a.op == 'publish': publish(a.build,a.receipts,a.out,b)
-        elif a.op == 'run': run_case(a.pair,a.out,a.edition,b,a.tools)
-        elif a.op == 'verify': print(json.dumps(verify(a.pair,a.out,a.edition,b),sort_keys=True))
-        else: aggregate(a.pairs,a.evidence,a.out,b)
+        elif a.op == 'run': run_case(a.pair,a.out,a.edition,b,a.tools,a.campaign)
+        elif a.op == 'verify': print(json.dumps(verify(a.pair,a.out,a.edition,b,a.campaign),sort_keys=True))
+        else: aggregate(a.pairs,a.evidence,a.out,b,a.campaign)
     except (OSError,ValueError,KeyError,TypeError,zipfile.BadZipFile,subprocess.SubprocessError) as exc:
         p.exit(2,f'BKX_HOSTED_INSTRUMENTATION_REJECTED: {exc}\n')
 

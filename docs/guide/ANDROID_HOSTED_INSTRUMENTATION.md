@@ -37,3 +37,24 @@ python3 -B scripts/test-bkx-hosted-instrumentation.py
 ```
 
 The latter uses synthetic APK/ADB fixtures and adversarial output/receipt mutations. These are host contracts only; they do not prove Android compilation, ADB behavior or emulator execution. The real hosted workflow must be executed and any failures corrected before accepting IQ05–IQ08. Do not advance STGUI13N while the STGUI13M production acceptance gates remain open.
+
+## IQ09–IQ14 — STGUI13M campaign
+
+The workflow now accepts a typed `campaign` input (`foundation`, default, or `stgui13m`). Qualify the foundation first. The extended campaign retains its two methods and adds 21 methods per edition: production ViewModel projection/replay and strict file/JSON publication, native listing cancellation while a real backup is active, a real ViewModel-to-Compose search/navigation journey, and existing presentation fixtures for search/filter/sort, pause/restart, selection/recovery, listing errors, navigation history, and row accessibility/action semantics. It does not replace the ARM64 production edition or make an emulator result a root/device result.
+
+The producer runs both debug JVM suites and lint before publishing APK pairs for the extended campaign; the Gradle logs and XML reports are retained. The JVM suite includes the existing legacy runtime projection and downgrade, pagination, cancellation and backend protocol failure cases. Those cases are not proof of execution against a separately packaged historical Go runtime. The 23-method source roster is explicit, unique and identical for the two editions; the verifier binds execution receipts to the selected campaign and refuses partial, reordered, missing, skipped or foreign methods. A foundation receipt cannot qualify the extended campaign. The hosted workflow has not yet executed on this private source.
+
+The new native backup-isolation regression creates a bounded synthetic 128 MiB source and, for the unprivileged lane, 20,000 empty directory entries. It requires live backup progress, native listing progress, cancellation of the exact listing request, a successful backup, archive verification with the same SHA-256, and a subsequent independent listing. If overlap is not observed the test fails; a fast sequential completion is not accepted. The real Compose journey drives the production picker via its existing events and the ViewModel's StateFlow, not fabricated screen state; the other Compose methods remain presentation fixtures.
+
+### Separate privileged acceptance roster (IQ12–IQ13)
+
+These methods belong to `com.mikeyphw.bkx.android.embedded.ProductionDirectoryIntegrationTest`:
+
+- `privilegedBinderProjectionAndReplay`
+- `privilegedBinderEarlyCancellationAndIndependentRequest`
+- `privilegedBinderActiveCancellationAndQueuedSupersession`
+- `privilegedBackupAndQueuedListingIsolation`
+
+Use the already authorized Devtool device workflow with a verified matching ARM64 app/test APK pair, an explicit device lease, and the explicit `bkxRootQualification=true` runner argument. Never install these artifacts over an unrelated or differently signed app, and never request root unattended. A skip or missing method is not a pass. The last case requires actual backup progress in the UID-0 Binder service, supersession of a queued listing before the backup terminates, independent archive verification, and a fresh listing. The app-owned emulator adapter refuses these identities; it never provisions root. The general paired physical-device handoff remains IQ19, real Skybind/storage/provider qualification remains IQ20–IQ23, and live managed Drive is not covered by these synthetic fixtures.
+
+No Android compilation, JVM/lint execution, emulator execution, Binder execution, physical-device or live-provider pass is implied by a passing host contract suite. Fix any discovered failures in this phase before accepting STGUI13M or advancing its dependent implementation milestones.

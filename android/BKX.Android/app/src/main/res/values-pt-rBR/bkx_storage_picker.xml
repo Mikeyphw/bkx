@@ -437,4 +437,9 @@
     <string name="bkx_picker_write_3f00927">Escrita</string>
     <string name="bkx_picker_write_access_unavailable_18e9181">Acesso de escrita indisponível</string>
     <string name="bkx_picker_write_access_unavailable_choose_another_destinat_9393a3c">Acesso de escrita indisponível; escolha outro destino</string>
+    <string name="bkx_picker_fmt_indexed_window">Mostrando %1$s entradas · linhas indexadas %2$s–%3$s de %4$s</string>
+    <string name="bkx_picker_previous_window">Janela anterior de páginas</string>
+    <string name="bkx_picker_invalid_projection">A busca ou o filtro excede os limites aceitos. Edite ou limpe.</string>
+    <string name="bkx_picker_projection_paused">Busca e ordenação pausadas. Retome para reconstruir o índice completo.</string>
+    <string name="bkx_picker_resume_projection">Retomar busca e ordenação</string>
 </resources>

@@ -166,3 +166,51 @@ func TestDirectorySnapshotCancellationCanRetryConfirmedContinuation(t *testing.T
 		t.Fatal(r, e)
 	}
 }
+
+// Exercises the actual dispatcher v2 path and permission/binding checks. This
+// test must run with the full pinned module set; it is not a component fixture.
+func TestAdaptiveProjectedDispatcherNativeReplay(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"a.tar.gz", "b.tar.gz", "c.tar.gz", "d.txt"} {
+		if e := os.WriteFile(filepath.Join(root, name), []byte(name), 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	d := New(nil)
+	defer d.CloseDirectorySnapshots()
+	ctx := OperationContext{Owner: "android"}
+	projection := `{"query":".tar","kind":"Files","sort":"Name","descending":true}`
+	p := map[string]any{"path": root, "limit": 2, "offset": 0, directorySnapshotField: "00000000-0000-4000-8000-000000000007", "directory_page_metadata": true, "directory_adaptive_pages": true, "directory_projection": projection}
+	first, e := d.filesystemList(ctx, p)
+	if e != nil || first.DirectoryPage == nil || first.DirectoryPage.Version != 2 || first.DirectoryPage.Projection != projection || first.DirectoryPage.Total != 3 || len(first.Artifacts) != 2 || filepath.Base(first.Artifacts[0].Path) != "c.tar.gz" {
+		t.Fatal(first, e)
+	}
+	if e = os.Rename(filepath.Join(root, "a.tar.gz"), filepath.Join(root, "changed")); e != nil {
+		t.Fatal(e)
+	}
+	p["offset"] = 2
+	next, e := d.filesystemList(ctx, p)
+	if e != nil || next.DirectoryPage == nil || next.DirectoryPage.HasMore || len(next.Artifacts) != 1 || filepath.Base(next.Artifacts[0].Path) != "a.tar.gz" {
+		t.Fatal(next, e)
+	}
+	p["directory_projection"] = `{"kind":"All","sort":"Name"}`
+	if _, e = d.filesystemList(ctx, p); e == nil {
+		t.Fatal("changed projection accepted")
+	}
+	p["directory_projection"] = projection
+	p["offset"] = 0
+	p["directory_replay"] = true
+	again, e := d.filesystemList(ctx, p)
+	if e != nil || len(again.Artifacts) != 2 || again.Artifacts[0].Path != first.Artifacts[0].Path {
+		t.Fatal(again, e)
+	}
+	p[directorySnapshotField] = "00000000-0000-4000-8000-000000000008"
+	if _, e = d.filesystemList(ctx, p); e == nil {
+		t.Fatal("unknown replay recaptured directory")
+	}
+	delete(p, "directory_replay")
+	delete(p, "directory_adaptive_pages")
+	if _, e = d.filesystemList(ctx, p); e == nil {
+		t.Fatal("unnegotiated projection accepted")
+	}
+}

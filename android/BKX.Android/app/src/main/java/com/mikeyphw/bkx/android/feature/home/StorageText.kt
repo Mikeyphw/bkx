@@ -45,7 +45,10 @@ internal class StorageText(private val context: Context, locale: Locale) {
     fun accessSummary(access: StorageAccessPresentation): String = get(R.string.bkx_picker_fmt_route_status, fixed(access.route), fixed(access.status.label))
     fun accessDetail(access: StorageAccessPresentation): String = access.detailParts.joinToString(" ", transform = ::fixed)
     fun accessLines(access: StorageAccessPresentation): String = accessSummary(access) + "\n" + accessDetail(access)
-    fun directorySummary(view: StorageDirectoryView): String = get(
+    fun directorySummary(view: StorageDirectoryView): String = if (view.indexed) get(
+        R.string.bkx_picker_fmt_indexed_window, number(view.entries.size),
+        number(if (view.windowEnd > view.windowStart) view.windowStart + 1 else view.windowStart),
+        number(view.windowEnd), number(view.loadedCount)) else get(
         if (view.more) R.string.bkx_picker_fmt_page_partial else R.string.bkx_picker_fmt_page_complete,
         number(view.entries.size), number(view.loadedCount))
     fun advancedSummary(filter: StorageAdvancedFilter): List<String> = buildList {

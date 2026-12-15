@@ -91,7 +91,7 @@ func (d *Dispatcher) filesystemSnapshotList(ctx OperationContext, location strin
 	if err := checkCancelled(ctx, "listing directory snapshot"); err != nil {
 		return Result{}, err
 	}
-	key := dirsnapshot.Key{ID: id, Owner: ctx.Owner, Path: location, RequestedPath: pageRequest.Path, Hidden: hidden, Limit: limit, RequestedLimit: limit}
+	key := dirsnapshot.Key{ID: id, Owner: ctx.Owner, Path: location, RequestedPath: pageRequest.Path, Hidden: hidden, Limit: limit, RequestedLimit: limit, Adaptive: pageRequest.Adaptive, Projection: pageRequest.Projection}
 	if !remote && key.Limit > 1000 {
 		key.Limit = 1000
 	}
@@ -143,7 +143,7 @@ func (d *Dispatcher) filesystemSnapshotList(ctx OperationContext, location strin
 					value := entry.ModTime.UnixMilli()
 					modified = &value
 				}
-				return emit(uri, dirsnapshot.Order{Directory: entry.IsDir, Name: entry.Name}, Artifact{Label: kind, Path: uri, SizeBytes: &size, ModifiedAtEpochMillis: modified})
+				return emit(uri, dirsnapshot.Order{Directory: entry.IsDir, Name: entry.Name, Kind: kind, Size: &size, Modified: modified}, Artifact{Label: kind, Path: uri, SizeBytes: &size, ModifiedAtEpochMillis: modified})
 			})
 			if cancelled := check(); cancelled != nil {
 				return cancelled
@@ -165,7 +165,7 @@ func (d *Dispatcher) filesystemSnapshotList(ctx OperationContext, location strin
 			}
 			e = fsutil.StreamSnapshotOpen(f, location, hidden, check, func(entry fsutil.Entry, sortDirectory bool) error {
 				size, modified := entry.SizeBytes, entry.ModifiedAtEpochMillis
-				return emit(entry.Path, dirsnapshot.Order{Directory: sortDirectory, Name: entry.Name}, Artifact{Label: entry.Kind, Path: entry.Path, SizeBytes: &size, ModifiedAtEpochMillis: &modified})
+				return emit(entry.Path, dirsnapshot.Order{Directory: sortDirectory, Name: entry.Name, Kind: entry.Kind, Size: &size, Modified: &modified}, Artifact{Label: entry.Kind, Path: entry.Path, SizeBytes: &size, ModifiedAtEpochMillis: &modified})
 			})
 			if e != nil {
 				return e
@@ -183,7 +183,7 @@ func (d *Dispatcher) filesystemSnapshotList(ctx OperationContext, location strin
 		}
 		return nil
 	}
-	page, total, err := d.directorySnapshots.Page(key, offset, time.Now(), func() error { return checkCancelled(ctx, "waiting for directory snapshot") }, capture)
+	page, total, err := d.directorySnapshots.PageWithReplay(key, offset, pageRequest.Replay, time.Now(), func() error { return checkCancelled(ctx, "waiting for directory snapshot") }, capture)
 	if err != nil {
 		if errors.Is(err, dirsnapshot.ErrExpired) || errors.Is(err, dirsnapshot.ErrCapacity) || errors.Is(err, dirsnapshot.ErrDuplicate) || errors.Is(err, dirsnapshot.ErrPageCapacity) {
 			return Result{}, berror.Validation(err.Error(), nil)
@@ -192,7 +192,7 @@ func (d *Dispatcher) filesystemSnapshotList(ctx OperationContext, location strin
 	}
 	identity, e := binding()
 	if cancelled := checkCancelled(ctx, "binding directory snapshot"); cancelled != nil {
-		if offset == 0 {
+		if offset == 0 && !pageRequest.Replay {
 			d.directorySnapshots.Invalidate(key)
 		}
 		return Result{}, cancelled
@@ -202,7 +202,7 @@ func (d *Dispatcher) filesystemSnapshotList(ctx OperationContext, location strin
 		return Result{}, berror.Validation("Directory access or identity changed; refresh the folder", nil)
 	}
 	if err := checkCancelled(ctx, "listing directory snapshot"); err != nil {
-		if offset == 0 {
+		if offset == 0 && !pageRequest.Replay {
 			d.directorySnapshots.Invalidate(key)
 		}
 		return Result{}, err

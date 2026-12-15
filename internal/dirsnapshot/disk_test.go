@@ -79,7 +79,7 @@ func TestDiskIndexOrderingAndEmpty(t *testing.T) {
 			name, id string
 			dir      bool
 		}{{"a", "a", false}, {"A", "A", false}, {"z", "z", true}, {"a", "a2", false}} {
-			if e := emit(x.id, Order{x.dir, x.name}, x.id); e != nil {
+			if e := emit(x.id, Order{Directory: x.dir, Name: x.name}, x.id); e != nil {
 				return e
 			}
 		}

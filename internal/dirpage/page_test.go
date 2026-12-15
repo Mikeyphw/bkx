@@ -65,3 +65,25 @@ func TestLegacyAndRouteBindings(t *testing.T) {
 		t.Fatal(p, e)
 	}
 }
+
+func TestAdaptivePageMetadataShortPageAndProjectionBinding(t *testing.T) {
+	r := Request{Path: "/a", SnapshotID: "snap", Limit: 500, Enabled: true, Adaptive: true, Projection: `{"kind":"All","sort":"Size"}`}
+	p, e := r.Build("/a", "native", 500, 73, 1000, true)
+	if e != nil || p.Version != 2 || p.Projection != r.Projection || p.Returned != 73 {
+		t.Fatal(p, e)
+	}
+	r.Offset = 73
+	if _, e = r.Build("/a", "native", 500, 0, 1000, true); e == nil {
+		t.Fatal("empty intermediate page accepted")
+	}
+	if _, e = r.Build("/a", "native", 500, 74, 1000, false); e == nil {
+		t.Fatal("false terminal page accepted")
+	}
+	if _, e = r.Build("/a", "native", 500, 501, 1000, true); e == nil {
+		t.Fatal("oversized page accepted")
+	}
+	r.Adaptive = false
+	if _, e = r.Build("/a", "native", 500, 73, 1000, true); e == nil {
+		t.Fatal("legacy shortened projection accepted")
+	}
+}

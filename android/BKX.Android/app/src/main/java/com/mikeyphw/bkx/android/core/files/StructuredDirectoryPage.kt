@@ -19,4 +19,5 @@ data class StructuredDirectoryPage(
     val returned: Int,
     val total: Int,
     @SerialName("has_more") val hasMore: Boolean,
+    val projection: String = "",
 )

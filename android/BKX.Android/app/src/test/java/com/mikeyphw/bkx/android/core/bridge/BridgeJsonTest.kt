@@ -90,4 +90,13 @@ class BridgeJsonTest {
     fun malformedStructuredMetadataCannotFallBackToLegacySummary() {
         BridgeJson.parseFinalResult("""{"protocol_version":1,"request_id":"list-1","status":"success","summary":"Listed 0 of 0 remote entries.","directory_page":{"version":1,"total":0}}""")
     }
+    @Test
+    fun adaptiveDirectoryMetadataKeepsProjectionAndShortPage() {
+        val result = BridgeJson.parseFinalResult(
+            """{"protocol_version":1,"request_id":"list-v2","status":"success","summary":"display","directory_page":{"version":2,"requested_path":"/sdcard","resolved_path":"/storage/emulated/0","route":"native","snapshot_id":"snap","mount_identity":"","show_hidden":true,"requested_limit":500,"effective_limit":500,"offset":73,"returned":17,"total":1000,"has_more":true,"projection":"{\"kind\":\"All\",\"sort\":\"Name\"}"}}""", expectedRequestId = "list-v2")
+        val page = requireNotNull(result.directoryPage)
+        assertEquals(2, page.version)
+        assertEquals(17, page.returned)
+        assertEquals("{\"kind\":\"All\",\"sort\":\"Name\"}", page.projection)
+    }
 }

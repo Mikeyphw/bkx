@@ -5,6 +5,9 @@ package dirpage
 import "fmt"
 
 const Field = "directory_page_metadata"
+const AdaptiveField = "directory_adaptive_pages"
+const ProjectionField = "directory_projection"
+const ReplayField = "directory_replay"
 
 // Request binds the metadata to the original operation, not a display path.
 type Request struct {
@@ -12,6 +15,8 @@ type Request struct {
 	Hidden                          bool
 	Limit, Offset                   int
 	Enabled                         bool
+	Adaptive, Replay                bool
+	Projection                      string
 }
 
 // Page is emitted only for opted-in successful directory listings. Version 1 is
@@ -31,6 +36,7 @@ type Page struct {
 	Returned       int    `json:"returned"`
 	Total          int    `json:"total"`
 	HasMore        bool   `json:"has_more"`
+	Projection     string `json:"projection,omitempty"`
 }
 
 // Build validates the producer's actual page before exposing it. Legacy callers
@@ -41,7 +47,7 @@ func (r Request) Build(resolved, route string, limit, returned, total int, more 
 	}
 	if r.Path == "" || resolved == "" || r.Limit < 1 || r.Limit > 2000 || limit < 1 || limit > r.Limit ||
 		r.Offset < 0 || r.Offset > total || (r.Offset > 0 && r.Offset == total) || returned < 0 || total < 0 ||
-		returned != min(limit, total-r.Offset) || more != (returned < total-r.Offset) {
+		returned > min(limit, total-r.Offset) || (!r.Adaptive && returned != min(limit, total-r.Offset)) || (returned == 0 && total > r.Offset) || more != (returned < total-r.Offset) || (r.Adaptive && r.SnapshotID == "") || (!r.Adaptive && (r.Projection != "" || r.Replay)) {
 		return nil, fmt.Errorf("inconsistent directory page; refresh the folder")
 	}
 	switch route {
@@ -56,7 +62,11 @@ func (r Request) Build(resolved, route string, limit, returned, total int, more 
 	default:
 		return nil, fmt.Errorf("invalid directory page route")
 	}
-	return &Page{Version: 1, RequestedPath: r.Path, ResolvedPath: resolved, Route: route, SnapshotID: r.SnapshotID,
+	version := 1
+	if r.Adaptive {
+		version = 2
+	}
+	return &Page{Version: version, RequestedPath: r.Path, ResolvedPath: resolved, Route: route, SnapshotID: r.SnapshotID,
 		MountIdentity: r.MountIdentity, ShowHidden: r.Hidden, RequestedLimit: r.Limit, EffectiveLimit: limit,
-		Offset: r.Offset, Returned: returned, Total: total, HasMore: more}, nil
+		Offset: r.Offset, Returned: returned, Total: total, HasMore: more, Projection: r.Projection}, nil
 }

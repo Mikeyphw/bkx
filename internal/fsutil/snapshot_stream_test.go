@@ -63,6 +63,36 @@ func TestLargeNativeDirectoryStreamAndIndex(t *testing.T) {
 	if e != nil || n != count+2 || len(last) != 19 || last[len(last)-1].Name != "f050016" {
 		t.Fatal(n, len(last), e)
 	}
+
+	// Project the same real, oversized directory on the backend, not in the UI.
+	// Query and global descending order must include matches outside any first page.
+	projected := dirsnapshot.Key{ID: "projected-real-large", Owner: "test", Path: root, Limit: 500, Adaptive: true,
+		Projection: `{"query":"f000","kind":"Files","sort":"Name","descending":true}`}
+	held, e := os.Open(root)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer held.Close()
+	page, total, e := cache.Page(projected, 0, time.Now(), nil, func(emit dirsnapshot.Emit[Entry]) error {
+		return StreamSnapshotOpen(held, root, false, nil, func(row Entry, isDir bool) error {
+			sz, mt := row.SizeBytes, row.ModifiedAtEpochMillis
+			return emit(row.Path, dirsnapshot.Order{Directory: isDir, Name: row.Name, Kind: row.Kind, Size: &sz, Modified: &mt}, row)
+		})
+	})
+	if e != nil || total != 1000 || len(page) != 500 || page[0].Name != "f000999" || page[499].Name != "f000500" {
+		t.Fatal(total, len(page), e)
+	}
+	if e = os.Rename(filepath.Join(root, "f000000"), filepath.Join(root, "projected-renamed")); e != nil {
+		t.Fatal(e)
+	}
+	next, total, e := cache.Page(projected, len(page), time.Now(), nil, nil)
+	if e != nil || total != 1000 || len(next) != 500 || next[0].Name != "f000499" || next[499].Name != "f000000" {
+		t.Fatal(total, len(next), e)
+	}
+	again, total, e := cache.PageWithReplay(projected, 0, true, time.Now(), nil, nil)
+	if e != nil || total != 1000 || len(again) != 500 || again[0].Name != page[0].Name {
+		t.Fatal(total, len(again), e)
+	}
 }
 func TestStreamSnapshotDescriptorAndCancellation(t *testing.T) {
 	parent := t.TempDir()

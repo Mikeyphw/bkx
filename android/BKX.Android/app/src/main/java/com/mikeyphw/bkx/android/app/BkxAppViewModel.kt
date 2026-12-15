@@ -378,6 +378,9 @@ sealed interface BkxHomeEvent {
     data class StorageReferenceRecoveryError(val requestId: String) : BkxHomeEvent
     data object LoadMoreFilesystemEntries : BkxHomeEvent
     data class LoadFilesystemPage(val page: FilesystemPageRequest) : BkxHomeEvent
+    data class SetFilesystemProjection(val requestId: String, val path: String, val showHidden: Boolean, val projection: String) : BkxHomeEvent
+    data class PauseFilesystemProjection(val requestId: String, val snapshotId: String) : BkxHomeEvent
+    data class ResumeFilesystemProjection(val requestId: String, val snapshotId: String) : BkxHomeEvent
     data class PauseFilesystemPage(val page: FilesystemPageRequest) : BkxHomeEvent
     data class NavigateFilesystem(val path: String) : BkxHomeEvent
     data class NavigateFilesystemHistory(val request: StorageHistoryRequest) : BkxHomeEvent
@@ -490,7 +493,8 @@ class BkxAppViewModel(
             operationCoordinator.cancelFilesystemListing(it)
         }
         filesystemListingBindingId = null
-        if (_state.value.filesystemBrowser.loadingPage != null) _state.update { it.copy(filesystemBrowser = it.filesystemBrowser.copy(loadingPage = null)) }
+        if (_state.value.filesystemBrowser.let { it.loadingPage != null || it.projectionLoading || it.projectionPaused })
+            _state.update { it.copy(filesystemBrowser = it.filesystemBrowser.copy(loadingPage = null, projectionLoading = false, projectionPaused = false)) }
         return filesystemListingSequence.incrementAndGet()
     }
 
@@ -719,8 +723,33 @@ class BkxAppViewModel(
                 browser.nextPageRequest()?.let { loadFilesystem(it.path, it.offset) }
             }
             is BkxHomeEvent.LoadFilesystemPage -> {
-                if (_state.value.filesystemBrowser.nextPageRequest() == event.page) {
-                    loadFilesystem(event.page.path, event.page.offset)
+                val browser = _state.value.filesystemBrowser
+                if (!browser.basketVerificationPending && (if (event.page.replay) browser.previousWindowRequest() else browser.nextPageRequest()) == event.page) {
+                    loadFilesystem(event.page.path, event.page.offset, replay = event.page.replay)
+                }
+            }
+            is BkxHomeEvent.SetFilesystemProjection -> {
+                val browser = _state.value.filesystemBrowser
+                if (browser.open && browser.listingVersion == 2 && (browser.listingCurrent || browser.projectionLoading || browser.projectionPaused || browser.error != null) && browser.requestId == event.requestId &&
+                    browser.currentPath == event.path && browser.showHidden == event.showHidden &&
+                    event.projection != browser.listingProjection && event.projection.toByteArray(Charsets.UTF_8).size <= 4096 &&
+                    !browser.basketVerificationPending && !browser.volumeVerificationPending) {
+                    loadFilesystem(event.path, projection = event.projection)
+                }
+            }
+            is BkxHomeEvent.PauseFilesystemProjection -> {
+                val browser = _state.value.filesystemBrowser
+                val paused = FilesystemPaginationPolicy.pauseProjection(browser, event.requestId, event.snapshotId, browser.listingRevision)
+                if (paused != null) {
+                    val revision = invalidateFilesystemListing()
+                    _state.update { it.copy(filesystemBrowser = paused.copy(listingRevision = revision)) }
+                }
+            }
+            is BkxHomeEvent.ResumeFilesystemProjection -> {
+                val browser = _state.value.filesystemBrowser
+                if (browser.open && browser.projectionPaused && browser.requestId == event.requestId && browser.listingSnapshotId == event.snapshotId &&
+                    !browser.volumeVerificationPending && !browser.basketVerificationPending && !browser.catalogRefreshing) {
+                    loadFilesystem(browser.currentPath, projection = browser.listingProjection)
                 }
             }
             is BkxHomeEvent.PauseFilesystemPage -> {
@@ -1831,7 +1860,7 @@ class BkxAppViewModel(
         }
     }
 
-    private fun loadFilesystem(path: String, offset: Int = 0, history: StorageHistoryRequest? = null) {
+    private fun loadFilesystem(path: String, offset: Int = 0, history: StorageHistoryRequest? = null, projection: String? = null, replay: Boolean = false) {
         val browser = _state.value.filesystemBrowser
         val target = browser.target ?: return
         if (!browser.open) return
@@ -1857,21 +1886,29 @@ class BkxAppViewModel(
                 listedPath = null, nextOffset = null, volumeVerificationPending = false, error = "This removable volume is not currently accessible. Refresh locations or choose another route.")) }
             return
         }
-        if (offset != 0 && (!browser.listingCurrent || browser.nextOffset != offset || browser.currentPath != path)) return
+        val continuation = offset != 0 || replay
+        if (continuation && (browser.basketVerificationPending || !browser.listingCurrent || browser.currentPath != path ||
+                (if (replay) browser.previousWindowRequest()?.offset else browser.nextOffset) != offset)) return
         val sequence = invalidateFilesystemListing()
-        val oldEntries = if (offset == 0) emptyList() else browser.entries
-        val previousTotal = browser.listingTotal.takeIf { offset != 0 }
-        val previousResolvedPath = browser.listingResolvedPath.takeIf { offset != 0 }
+        val requestProjection = if (continuation) browser.listingProjection else projection ?: browser.listingProjection.takeIf { path == browser.currentPath }.orEmpty()
+        val windowPlan = FilesystemPaginationPolicy.windowPlan(browser, offset, continuation, replay)
+        val oldEntries = if (windowPlan.replace) emptyList() else browser.entries
+        val previousTotal = browser.listingTotal.takeIf { continuation }
+        val previousResolvedPath = browser.listingResolvedPath.takeIf { continuation }
+        val previousVersion = browser.listingVersion.takeIf { continuation }
         // A snapshot is scoped to this directory generation, not to individual requests.
-        val snapshotId = if (offset == 0)
+        val snapshotId = if (!continuation)
             java.util.UUID.randomUUID().toString() else browser.listingSnapshotId
-        if (offset != 0 && snapshotId == null) {
+        if (continuation && snapshotId == null) {
             _state.update { it.copy(filesystemBrowser = it.filesystemBrowser.copy(
                 loading = false, error = "Directory snapshot expired. Refresh the folder.", listedPath = null, nextOffset = null)) }
             return
         }
-        _state.update { current -> current.copy(filesystemBrowser = current.filesystemBrowser.copy(currentPath = path, entries = oldEntries, loading = true, error = null, listedPath = null, nextOffset = null,
-            volumeVerificationPending = false, listingTotal = previousTotal, listingSnapshotId = snapshotId, listingResolvedPath = previousResolvedPath, loadingPage = browser.nextPageRequest().takeIf { offset != 0 })) }
+        _state.update { current -> current.copy(filesystemBrowser = current.filesystemBrowser.copy(currentPath = path, entries = if (continuation) browser.entries else emptyList(), loading = true, error = null, listedPath = null, nextOffset = null,
+            volumeVerificationPending = false, listingTotal = previousTotal, listingSnapshotId = snapshotId, listingResolvedPath = previousResolvedPath,
+            listingProjection = requestProjection, projectionLoading = projection != null, projectionPaused = false, windowStarts = if (continuation) browser.windowStarts else listOf(0),
+            windowPageCount = if (continuation) browser.windowPageCount else 0,
+            loadingPage = if (replay) browser.previousWindowRequest() else browser.nextPageRequest().takeIf { continuation })) }
         val listingReadinessGeneration = readinessSequence.get()
         val requestEntityId = filesystemEntityId(path, browser.showHidden)
         val request = BridgeRequestEnvelope(
@@ -1883,6 +1920,10 @@ class BkxAppViewModel(
                 put("limit", FilesystemPaginationPolicy.PAGE_SIZE)
                 put("offset", offset)
                 put("directory_page_metadata", true)
+                // New generations negotiate v2. Legacy generations stay on their original protocol.
+                if (!continuation || previousVersion == 2) put("directory_adaptive_pages", true)
+                if (requestProjection.isNotEmpty()) put("directory_projection", requestProjection)
+                if (replay) put("directory_replay", true)
                 if (snapshotId != null) put("directory_snapshot_id", snapshotId)
                 if (privilegedIdentity != null) put(RemovableVolumePolicy.PRIVILEGED_IDENTITY_FIELD, privilegedIdentity)
             },
@@ -1893,7 +1934,7 @@ class BkxAppViewModel(
             if (currentRequest()) {
                 activeResponseBindings.remove(request.requestId)
                 filesystemListingBindingId = null
-                _state.update { it.copy(filesystemBrowser = it.filesystemBrowser.copy(entries = emptyList(), loading = false, error = message, listedPath = null, nextOffset = null, loadingPage = null)) }
+                _state.update { it.copy(filesystemBrowser = it.filesystemBrowser.copy(entries = emptyList(), loading = false, error = message, listedPath = null, nextOffset = null, loadingPage = null, projectionLoading = false)) }
             }
         }
         bindResponse(request, BkxBoundEntityKind.FilesystemPath, requestEntityId)
@@ -1905,7 +1946,7 @@ class BkxAppViewModel(
             filesystemListingBindingId = null
             if (result.status == BridgeResultStatus.Success) {
                 val page = FilesystemPaginationPolicy.readPage(offset, result.artifacts.size, result.summary, previousTotal, path,
-                    browser.showHidden, snapshotId, privilegedIdentity, previousResolvedPath, result.directoryPage)
+                    browser.showHidden, snapshotId, privilegedIdentity, previousResolvedPath, result.directoryPage, requestProjection, previousVersion, replay)
                 if (page == null) {
                     failed("The directory listing changed or pagination was inconsistent. Reopen the folder to search again.")
                     return@executeRequest
@@ -1941,9 +1982,9 @@ class BkxAppViewModel(
                         return@launch
                     }
                     val observed = _state.value.filesystemBrowser
-                    val ref = if (offset == 0) StorageNavigationHistory.reference(observed, path) else null
+                    val ref = if (!continuation) StorageNavigationHistory.reference(observed, path) else null
                     val nextHistory = when {
-                        offset != 0 -> observed.navigationHistory
+                        continuation -> observed.navigationHistory
                         history != null -> {
                             if (!StoragePathIdentity.sameReference(ref, history.ref) || observed.navigationHistory.entries.getOrNull(history.index) != history.ref ||
                                 observed.requestId != history.requestId) {
@@ -1957,9 +1998,10 @@ class BkxAppViewModel(
                     _state.update { current -> current.copy(filesystemBrowser = current.filesystemBrowser.copy(
                         entries = entries, loading = false, error = null, listedPath = path,
                         nextOffset = page.nextOffset, listingRevision = sequence, listingTotal = page.total, listingResolvedPath = page.resolvedPath,
-                        navigationHistory = nextHistory, loadingPage = null)) }
+                        navigationHistory = nextHistory, loadingPage = null, listingVersion = page.version, projectionLoading = false,
+                        windowStarts = windowPlan.starts, windowPageCount = windowPlan.count)) }
                     val latest = _state.value.filesystemBrowser
-                    if (offset == 0 && (!RemovableVolumePolicy.isObservedVolumePath(path) || !latest.catalogRefreshing)) {
+                    if (!continuation && (!RemovableVolumePolicy.isObservedVolumePath(path) || !latest.catalogRefreshing)) {
                         rememberStorageVisit(StorageLibraryPolicy.folder(path, latest.storageLibraryCatalog))
                     }
                 }

@@ -16,7 +16,7 @@ internal data class StorageFavoriteAction(val ref: StorageLocationRef?, val pinn
 internal data class StorageBrowsePosition(val index: Int, val offset: Int) {
     init { require(index >= 0 && offset >= 0) }
 }
-internal data class StorageBrowseKey(val path: String, val showHidden: Boolean, val viewOptions: StorageViewOptions = StorageViewOptions())
+internal data class StorageBrowseKey(val path: String, val showHidden: Boolean, val viewOptions: StorageViewOptions = StorageViewOptions(), val windowStart: Int = 0)
 
 /** Request-owned presentation memory; never a saved location, permission or navigation authority. */
 internal class StorageBrowseMemory(private val limit: Int = 12) {
@@ -45,5 +45,5 @@ internal object StorageSavedUiPolicy {
     // Hidden-file filtering also changes row positions; keep separate exact-path keys.
     fun browseKey(state: FilesystemBrowserUiState, viewOptions: StorageViewOptions = StorageViewOptions()): StorageBrowseKey? = state.currentPath.takeIf {
         state.open && it.isNotBlank() && !RemovableVolumePolicy.isObservedVolumePath(it)
-    }?.let { StorageBrowseKey(it, state.showHidden, viewOptions) }
+    }?.let { StorageBrowseKey(it, state.showHidden, viewOptions, state.windowStart) }
 }

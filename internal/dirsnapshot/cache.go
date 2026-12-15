@@ -28,6 +28,8 @@ type Key struct {
 	RequestedPath             string
 	Hidden                    bool
 	Limit, RequestedLimit     int
+	Adaptive                  bool
+	Projection                string
 }
 type Item[T any] struct {
 	Identity string

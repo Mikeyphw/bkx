@@ -51,7 +51,7 @@ func (d *Dispatcher) privilegedSnapshotList(ctx OperationContext, path, identity
 	if e := check(); e != nil {
 		return Result{}, e
 	}
-	key := dirsnapshot.Key{ID: id, Owner: ctx.Owner, Path: path, RequestedPath: request.Path, Hidden: hidden, Limit: min(limit, 1000), RequestedLimit: limit}
+	key := dirsnapshot.Key{ID: id, Owner: ctx.Owner, Path: path, RequestedPath: request.Path, Hidden: hidden, Limit: min(limit, 1000), RequestedLimit: limit, Adaptive: request.Adaptive, Projection: request.Projection}
 	binding := func() (string, error) {
 		f, _, _, value, e := openPrivilegedSnapshotDirectory(path, identity)
 		if f != nil {
@@ -75,7 +75,7 @@ func (d *Dispatcher) privilegedSnapshotList(ctx OperationContext, path, identity
 		}
 		e = streamPrivilegedDirectory(ctx, f, path, m, rows, hidden, dirsnapshot.DiskMaxEntries, func(entry fsutil.Entry) error {
 			size, modified := entry.SizeBytes, entry.ModifiedAtEpochMillis
-			return emit(entry.Path, dirsnapshot.Order{Directory: entry.Kind == "directory", Name: entry.Name}, Artifact{Label: entry.Kind, Path: entry.Path, SizeBytes: &size, ModifiedAtEpochMillis: &modified})
+			return emit(entry.Path, dirsnapshot.Order{Directory: entry.Kind == "directory", Name: entry.Name, Kind: entry.Kind, Size: &size, Modified: &modified}, Artifact{Label: entry.Kind, Path: entry.Path, SizeBytes: &size, ModifiedAtEpochMillis: &modified})
 		})
 		if e != nil {
 			return e
@@ -85,7 +85,7 @@ func (d *Dispatcher) privilegedSnapshotList(ctx OperationContext, path, identity
 		}
 		return nil
 	}
-	page, total, e := d.directorySnapshots.Page(key, offset, time.Now(), check, capture)
+	page, total, e := d.directorySnapshots.PageWithReplay(key, offset, request.Replay, time.Now(), check, capture)
 	if e != nil {
 		if errors.Is(e, dirsnapshot.ErrExpired) || errors.Is(e, dirsnapshot.ErrCapacity) || errors.Is(e, dirsnapshot.ErrDuplicate) || errors.Is(e, dirsnapshot.ErrPageCapacity) {
 			return Result{}, berror.Validation(e.Error(), nil)
@@ -108,7 +108,7 @@ func (d *Dispatcher) privilegedSnapshotList(ctx OperationContext, path, identity
 		}
 	}
 	if e = check(); e != nil {
-		if offset == 0 {
+		if offset == 0 && !request.Replay {
 			d.directorySnapshots.Invalidate(key)
 		}
 		return Result{}, e

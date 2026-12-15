@@ -130,7 +130,7 @@ class StoragePathIdentityTest {
         check(read(metadata.copy(offset = 500, returned = 1, hasMore = false), 501, resolved)?.nextOffset == null)
         check(read(metadata.copy(total = 500, hasMore = false))?.total == 500)
         check(read(metadata.copy(total = 0, returned = 0, hasMore = false))?.total == 0)
-        for (bad in listOf(metadata.copy(version = 2), metadata.copy(requestedPath = "/other"), metadata.copy(resolvedPath = "relative"),
+        for (bad in listOf(metadata.copy(version = 3), metadata.copy(requestedPath = "/other"), metadata.copy(resolvedPath = "relative"),
             metadata.copy(route = "remote"), metadata.copy(snapshotId = "other"), metadata.copy(mountIdentity = "other"),
             metadata.copy(showHidden = false), metadata.copy(requestedLimit = 1000), metadata.copy(effectiveLimit = 1000),
             metadata.copy(total = 500), metadata.copy(returned = 499), metadata.copy(hasMore = false))) check(read(bad) == null)

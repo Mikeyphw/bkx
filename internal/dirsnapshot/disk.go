@@ -22,19 +22,25 @@ import (
 // The files are anonymous after creation, so even a killed runtime leaves no
 // directory contents on disk. TMPDIR must support unlinking open files.
 const (
-	DiskMaxEntries       = 500000
-	DiskMaxBytes   int64 = 128 << 20
-	diskMaxRecord        = 64 << 10
-	diskChunkBytes       = 2 << 20
-	diskChunkRows        = 2048
-	diskCaptures         = 2
+	diskMaxLifetime       = 2 * time.Hour
+	DiskMaxEntries        = 500000
+	DiskMaxBytes    int64 = 128 << 20
+	diskMaxRecord         = 64 << 10
+	diskChunkBytes        = 2 << 20
+	diskChunkRows         = 2048
+	diskCaptures          = 2
+	// v2 can cross a privileged Binder String result as UTF-16. Keep substantial
+	// headroom for envelope/escaping and the shared transaction buffer.
+	adaptivePageBytes = 256 << 10
 )
 
 // Order specifies the historical directory-first, case-folded name ordering.
 // Identity remains separate, so duplicates are rejected even if their order differs.
 type Order struct {
-	Directory bool
-	Name      string
+	Directory      bool
+	Name           string
+	Kind           string `json:",omitempty"`
+	Size, Modified *int64 `json:",omitempty"`
 }
 type diskRecord struct {
 	ID    string
@@ -278,7 +284,7 @@ func (i *diskIndex) add(r diskRecord) error {
 	i.total++
 	return nil
 }
-func readDiskPage[T any](i *diskIndex, offset, limit int, check func() error) ([]T, error) {
+func readDiskPage[T any](i *diskIndex, offset, limit int, adaptive bool, check func() error) ([]T, error) {
 	if offset < 0 || offset > i.total {
 		return nil, ErrExpired
 	}
@@ -298,6 +304,10 @@ func readDiskPage[T any](i *diskIndex, offset, limit int, check func() error) ([
 	r := bufio.NewReaderSize(io.NewSectionReader(i.data, start, i.size-start), 64<<10)
 	// Leave room for bridge envelope and metadata beneath its 4 MiB limit.
 	payloadBytes := 0
+	payloadLimit := 3 << 20
+	if adaptive {
+		payloadLimit = adaptivePageBytes
+	}
 	for n := offset; n < end; n++ {
 		if e := checkNow(check); e != nil {
 			return nil, e
@@ -307,7 +317,10 @@ func readDiskPage[T any](i *diskIndex, offset, limit int, check func() error) ([
 			return nil, e
 		}
 		payloadBytes += len(row.Value) + 1
-		if payloadBytes > 3<<20 {
+		if payloadBytes > payloadLimit {
+			if adaptive && len(out) > 0 {
+				break
+			}
 			return nil, ErrPageCapacity
 		}
 		var v T
@@ -322,7 +335,7 @@ func readDiskPage[T any](i *diskIndex, offset, limit int, check func() error) ([
 type Emit[T any] func(identity string, order Order, value T) error
 type Capture[T any] func(Emit[T]) error
 
-func buildDiskIndex[T any](capture Capture[T], check func() error) (*diskIndex, error) {
+func buildDiskIndex[T any](capture Capture[T], check func() error, projection *Projection) (*diskIndex, error) {
 	ids, e := newSpool(func(a, b diskRecord) bool { return a.ID < b.ID }, check)
 	if e != nil {
 		return nil, e
@@ -346,7 +359,11 @@ func buildDiskIndex[T any](capture Capture[T], check func() error) (*diskIndex, 
 	if e != nil {
 		return nil, e
 	}
-	ordered, e := newSpool(orderLess, check)
+	less := orderLess
+	if projection != nil {
+		less = projection.less
+	}
+	ordered, e := newSpool(less, check)
 	if e != nil {
 		return nil, e
 	}
@@ -357,6 +374,9 @@ func buildDiskIndex[T any](capture Capture[T], check func() error) (*diskIndex, 
 			return ErrDuplicate
 		}
 		last = row.ID
+		if projection != nil && !projection.matches(row) {
+			return nil
+		}
 		return ordered.add(row)
 	}); e != nil {
 		return nil, e
@@ -375,7 +395,7 @@ func buildDiskIndex[T any](capture Capture[T], check func() error) (*diskIndex, 
 		index.close()
 		return nil, e
 	}
-	if index.total != count {
+	if projection == nil && index.total != count {
 		index.close()
 		return nil, fmt.Errorf("inconsistent directory index count")
 	}
@@ -383,9 +403,11 @@ func buildDiskIndex[T any](capture Capture[T], check func() error) (*diskIndex, 
 }
 
 type diskSnapshot struct {
-	key     Key
-	index   *diskIndex
-	created time.Time
+	key               Key
+	index             *diskIndex
+	created, accessed time.Time
+	// Only previously issued page boundaries are replayable for adaptive pages.
+	boundaries map[int]bool
 }
 type pendingDisk struct {
 	key     Key
@@ -411,7 +433,7 @@ func (c *DiskCache[T]) remove(i int) {
 }
 func (c *DiskCache[T]) lookup(k Key, offset int, now time.Time, check func() error) ([]T, int, bool, error) {
 	for i := len(c.views) - 1; i >= 0; i-- {
-		if now.Sub(c.views[i].created) >= lifetime {
+		if now.Sub(c.views[i].accessed) >= lifetime || now.Sub(c.views[i].created) >= diskMaxLifetime {
 			c.remove(i)
 		}
 	}
@@ -419,12 +441,18 @@ func (c *DiskCache[T]) lookup(k Key, offset int, now time.Time, check func() err
 		if s.key.ID != k.ID {
 			continue
 		}
-		if s.key != k || offset == 0 || offset >= s.index.total {
+		if s.key != k || (!k.Adaptive && offset == 0) || offset >= s.index.total || (k.Adaptive && !s.boundaries[offset]) {
 			return nil, 0, true, ErrExpired
 		}
-		p, e := readDiskPage[T](s.index, offset, k.Limit, check)
+		p, e := readDiskPage[T](s.index, offset, k.Limit, k.Adaptive, check)
 		if e != nil {
 			return nil, 0, true, e
+		}
+		if k.Adaptive {
+			s.accessed = now
+			if offset+len(p) < s.index.total {
+				s.boundaries[offset+len(p)] = true
+			}
 		}
 		copy(c.views[i:], c.views[i+1:])
 		c.views[len(c.views)-1] = s
@@ -433,7 +461,12 @@ func (c *DiskCache[T]) lookup(k Key, offset int, now time.Time, check func() err
 	return nil, 0, false, nil
 }
 func (c *DiskCache[T]) Page(k Key, offset int, now time.Time, check func() error, capture Capture[T]) ([]T, int, error) {
-	if k.ID == "" || k.Limit < 1 || k.Limit > 2000 || offset < 0 || offset%k.Limit != 0 {
+	return c.PageWithReplay(k, offset, false, now, check, capture)
+}
+
+// Replay is explicit: returning to offset zero never recaptures an expired index.
+func (c *DiskCache[T]) PageWithReplay(k Key, offset int, replay bool, now time.Time, check func() error, capture Capture[T]) ([]T, int, error) {
+	if (replay && !k.Adaptive) || k.ID == "" || k.Limit < 1 || k.Limit > 2000 || offset < 0 || (!k.Adaptive && offset%k.Limit != 0) {
 		return nil, 0, ErrExpired
 	}
 	if e := checkNow(check); e != nil {
@@ -446,7 +479,7 @@ func (c *DiskCache[T]) Page(k Key, offset int, now time.Time, check func() error
 		c.mu.Unlock()
 		return p, n, e
 	}
-	if offset != 0 || capture == nil {
+	if replay || offset != 0 || capture == nil {
 		c.mu.Unlock()
 		return nil, 0, ErrExpired
 	}
@@ -496,7 +529,11 @@ acquired:
 	if e = live(); e != nil {
 		return nil, 0, e
 	}
-	index, e := buildDiskIndex(capture, live)
+	projection, e := ParseProjection(k.Projection)
+	if e != nil {
+		return nil, 0, e
+	}
+	index, e := buildDiskIndex(capture, live, projection)
 	if e != nil {
 		return nil, 0, e
 	}
@@ -506,7 +543,7 @@ acquired:
 			index.close()
 		}
 	}()
-	p, e = readDiskPage[T](index, 0, k.Limit, live)
+	p, e = readDiskPage[T](index, 0, k.Limit, k.Adaptive, live)
 	if e != nil {
 		return nil, 0, e
 	}
@@ -522,7 +559,8 @@ acquired:
 		for len(c.views) >= maxSnapshots {
 			c.remove(0)
 		}
-		c.views = append(c.views, diskSnapshot{k, index, now.Add(time.Since(started))})
+		finished := now.Add(time.Since(started))
+		c.views = append(c.views, diskSnapshot{key: k, index: index, created: finished, accessed: finished, boundaries: map[int]bool{0: true, len(p): true}})
 		keep = true
 	}
 	return p, index.total, nil

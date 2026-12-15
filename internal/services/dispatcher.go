@@ -21,6 +21,7 @@ import (
 	"bkx/internal/backupops"
 	"bkx/internal/berror"
 	"bkx/internal/dirpage"
+	"bkx/internal/dirsnapshot"
 	"bkx/internal/executioncontrol"
 	"bkx/internal/fsutil"
 	"bkx/internal/jobstore"
@@ -1256,7 +1257,29 @@ func (d *Dispatcher) filesystemList(ctx OperationContext, p map[string]any) (Res
 	if err != nil {
 		return Result{}, err
 	}
-	pageRequest := dirpage.Request{Path: location, SnapshotID: snapshot, MountIdentity: optionalString(p[privilegedMountBinding]), Hidden: hidden, Limit: limit, Offset: offset, Enabled: structured}
+	adaptive, err := boolDefault(p, dirpage.AdaptiveField, false)
+	if err != nil {
+		return Result{}, err
+	}
+	replay, err := boolDefault(p, dirpage.ReplayField, false)
+	if err != nil {
+		return Result{}, err
+	}
+	projection := ""
+	if raw, exists := p[dirpage.ProjectionField]; exists {
+		var ok bool
+		projection, ok = raw.(string)
+		if !ok || projection == "" {
+			return Result{}, berror.Validation("Invalid directory projection", nil)
+		}
+		if _, e := dirsnapshot.ParseProjection(projection); e != nil {
+			return Result{}, berror.Validation(e.Error(), nil)
+		}
+	}
+	if (adaptive && (!structured || snapshot == "")) || (!adaptive && (replay || projection != "")) {
+		return Result{}, berror.Validation("Adaptive directory requests require structured snapshot metadata", nil)
+	}
+	pageRequest := dirpage.Request{Path: location, SnapshotID: snapshot, MountIdentity: optionalString(p[privilegedMountBinding]), Hidden: hidden, Limit: limit, Offset: offset, Enabled: structured, Adaptive: adaptive, Replay: replay, Projection: projection}
 	if rcloneops.IsLocation(location) {
 		if _, ok := p[privilegedMountBinding]; ok {
 			return Result{}, berror.Validation("Privileged mount binding cannot be used for a remote", nil)

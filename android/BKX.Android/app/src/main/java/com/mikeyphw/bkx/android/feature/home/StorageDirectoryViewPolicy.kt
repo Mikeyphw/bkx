@@ -29,9 +29,42 @@ internal data class StorageViewOptions(
     /** Presentation changes never restart a directory scan or reorder results. */
     fun listingOptions(): StorageViewOptions = copy(layout = StorageLayout.List, thumbnails = false, metadata = true)
     val requiresCompleteListing: Boolean get() = filtered || sort != StorageSort.Listing || foldersFirst
+
+    /** Canonical JSON string is echoed by the backend and bound to a snapshot key.
+     * No display-only settings or paths may enter the projection. */
+    fun backendProjection(): String? {
+        if (!requiresCompleteListing) return ""
+        val tokens = StorageAdvancedFilter.extensionTokens(advanced.extensions) ?: return null
+        if (!advanced.valid || query.toByteArray(Charsets.UTF_8).size > 1024) return null
+        fun quote(s: String): String = buildString {
+            append('"')
+            for (c in s) when (c) {
+                '"' -> append("\\\"")
+                '\\' -> append("\\\\")
+                else -> if (c.code < 32) append("\\u" + c.code.toString(16).padStart(4, '0')) else append(c)
+            }
+            append('"')
+        }
+        val size = advanced.size.takeIf { it != StorageSizeFilter.Any }
+        val age = advanced.age.takeIf { it != StorageAgeFilter.Any }
+        val cutoff = age?.let { (advanced.anchorMillis - it.days * 86_400_000L).coerceAtLeast(0L) }
+        return buildString {
+            append("{\"query\":").append(quote(query.trim()))
+            append(",\"kind\":").append(quote(filter.name))
+            append(",\"sort\":").append(quote(sort.name))
+            append(",\"descending\":").append(descending && sort != StorageSort.Listing)
+            append(",\"folders_first\":").append(foldersFirst)
+            append(",\"extensions\":").append(tokens.sorted().joinToString(",", "[", "]", transform = ::quote))
+            append(",\"min_size\":").append(size?.minimum)
+            append(",\"max_size_exclusive\":").append(size?.maximumExclusive)
+            append(",\"min_modified\":").append(cutoff)
+            append(",\"max_modified\":").append(advanced.anchorMillis.takeIf { age != null })
+            append('}')
+        }.takeIf { it.toByteArray(Charsets.UTF_8).size <= 4096 }
+    }
 }
-internal data class StorageDirectoryView(val entries: List<FilesystemBrowserEntry>, val loadedCount: Int, val more: Boolean) {
-    val summary: String get() = if (more) "${entries.size} of $loadedCount loaded entries · More entries available (incomplete)"
+internal data class StorageDirectoryView(val entries: List<FilesystemBrowserEntry>, val loadedCount: Int, val more: Boolean, val indexed: Boolean = false, val windowStart: Int = 0, val windowEnd: Int = 0) {
+    val summary: String get() = if (indexed) "${entries.size} displayed · indexed rows $windowStart–$windowEnd of $loadedCount" else if (more) "${entries.size} of $loadedCount loaded entries · More entries available (incomplete)"
         else "${entries.size} of $loadedCount entries · All pages loaded"
 }
 
@@ -43,11 +76,18 @@ internal object StorageDirectoryViewPolicy {
     /** Only dispatch another page when the current view needs a complete directory and the
      * user has not paused loading. Stale/invalid/removable states never produce a request. */
     fun automaticPage(state: FilesystemBrowserUiState, options: StorageViewOptions, paused: Boolean) =
-        if (options.requiresCompleteListing && !paused && StorageListingStatusPolicy.canShowEntries(state)) state.nextPageRequest() else null
+        if (state.listingVersion != 2 && options.requiresCompleteListing && !paused && StorageListingStatusPolicy.canShowEntries(state)) state.nextPageRequest() else null
 
     fun resolve(state: FilesystemBrowserUiState, options: StorageViewOptions, deferPartial: Boolean = false, checkActive: () -> Unit = {}): StorageDirectoryView {
         if (!StorageListingStatusPolicy.canShowEntries(state)) {
             return StorageDirectoryView(emptyList(), 0, false)
+        }
+        if (state.listingVersion == 2) {
+            // Global ordering and filtering already ran against the bounded disk index.
+            // Never re-sort the local window or claim that its admitted count is the raw total.
+            if (options.backendProjection() != state.listingProjection) return StorageDirectoryView(emptyList(), 0, false)
+            val total = state.listingTotal ?: return StorageDirectoryView(emptyList(), 0, false)
+            return StorageDirectoryView(state.entries, total, state.nextOffset != null, true, state.windowStart, state.nextOffset ?: total)
         }
         // Do not repeatedly sort/filter an expanding directory during automatic scanning.
         if (deferPartial && state.nextOffset != null) return StorageDirectoryView(emptyList(), state.entries.size, true)

@@ -187,32 +187,35 @@ object StoragePickerPolicy {
 }
 
 /** Page requests are bound to the exact published listing, not just a pathname. */
-data class FilesystemPageRequest(val requestId: String, val path: String, val showHidden: Boolean, val revision: Long, val offset: Int)
+data class FilesystemPageRequest(val requestId: String, val path: String, val showHidden: Boolean, val revision: Long, val offset: Int, val replay: Boolean = false)
 
 /** Validate opt-in structured results independently of presentation copy. Older runtimes
  * retain a conservative legacy reader; never downgrade an established structured listing. */
 object FilesystemPaginationPolicy {
     const val PAGE_SIZE = 500
+    const val MAX_INDEXED_ENTRIES = 500_000
     private val countPrefix = Regex("^Listed ([0-9]+) of ([0-9]+) (entries in |remote entries\\.)")
-    data class Page(val total: Int, val nextOffset: Int?, val resolvedPath: String? = null)
+    data class Page(val total: Int, val nextOffset: Int?, val resolvedPath: String? = null, val version: Int = 0)
 
     /** No display-summary parsing or inference about symbolic-link equivalence. */
     fun readPage(offset: Int, received: Int, summary: String, previousTotal: Int?, requestedPath: String,
         showHidden: Boolean, snapshotId: String?, mountIdentity: String?, previousResolvedPath: String?,
-        metadata: StructuredDirectoryPage?): Page? {
+        metadata: StructuredDirectoryPage?, projection: String = "", previousVersion: Int? = null, replay: Boolean = false): Page? {
         if (metadata == null) {
-            if (previousResolvedPath != null) return null // no protocol downgrade mid-generation
+            if (previousResolvedPath != null || projection.isNotEmpty() || replay || previousVersion == 2) return null // no protocol downgrade mid-generation
             return page(offset, received, summary, previousTotal, requestedPath)
         }
         // Mixing a legacy first page with a structured continuation would leave the
         // actual enumerated directory of the first page unbound. Require a refresh.
-        if (offset > 0 && previousResolvedPath == null) return null
+        if ((offset > 0 || replay) && previousResolvedPath == null) return null
         val route = when {
             mountIdentity != null -> "privileged"
             requestedPath.startsWith("rclone://", ignoreCase = true) -> "remote"
             else -> "native"
         }
-        if (metadata.version != 1 || metadata.requestedPath != requestedPath || metadata.route != route ||
+        if (metadata.version !in 1..2 || (previousVersion != null && metadata.version != previousVersion) ||
+            (metadata.version == 1 && (projection.isNotEmpty() || replay)) || metadata.projection != projection ||
+            (metadata.version == 2 && snapshotId.isNullOrEmpty()) || metadata.requestedPath != requestedPath || metadata.route != route ||
             metadata.showHidden != showHidden || metadata.snapshotId != snapshotId.orEmpty() ||
             metadata.mountIdentity != mountIdentity.orEmpty() || metadata.requestedLimit != PAGE_SIZE ||
             metadata.effectiveLimit != PAGE_SIZE || metadata.offset != offset || metadata.returned != received ||
@@ -220,9 +223,16 @@ object FilesystemPaginationPolicy {
         if (route == "native") {
             if (!metadata.resolvedPath.startsWith('/') || metadata.resolvedPath.any { it == '\u0000' }) return null
         } else if (metadata.resolvedPath != requestedPath) return null
-        val end = checkedEnd(offset, received, metadata.total, previousTotal) ?: return null
+        val end = if (metadata.version == 2) {
+            if (metadata.total !in 0..MAX_INDEXED_ENTRIES || offset < 0 || offset > metadata.total || (offset > 0 && offset == metadata.total) ||
+                received !in 0..PAGE_SIZE || received > metadata.total - offset ||
+                (received == 0 && offset < metadata.total) ||
+                ((offset > 0 || replay) && previousTotal == null) ||
+                (previousTotal != null && previousTotal != metadata.total)) return null
+            offset + received
+        } else checkedEnd(offset, received, metadata.total, previousTotal) ?: return null
         if (metadata.hasMore != (end < metadata.total)) return null
-        return Page(metadata.total, end.takeIf { it < metadata.total }, metadata.resolvedPath)
+        return Page(metadata.total, end.takeIf { it < metadata.total }, metadata.resolvedPath, metadata.version)
     }
 
     private fun checkedEnd(offset: Int, received: Int, total: Int, previousTotal: Int?): Int? {
@@ -260,6 +270,23 @@ object FilesystemPaginationPolicy {
         return Page(total, end.takeIf { it < total })
     }
 
+    data class WindowPlan(val replace: Boolean, val starts: List<Int>, val count: Int)
+    /** Use only for an already validated request. A discarded window never owns a row again
+     * without a fresh response bound to the same immutable index. */
+    fun windowPlan(state: FilesystemBrowserUiState, offset: Int, continuation: Boolean, replay: Boolean): WindowPlan = when {
+        !continuation -> WindowPlan(true, listOf(0), 1)
+        state.listingVersion != 2 -> WindowPlan(false, listOf(0), 1)
+        replay -> WindowPlan(true, state.windowStarts.dropLast(1), 1)
+        state.windowPageCount >= state.windowCapacity -> WindowPlan(true, state.windowStarts + offset, 1)
+        else -> WindowPlan(false, state.windowStarts, state.windowPageCount + 1)
+    }
+
+    fun pauseProjection(state: FilesystemBrowserUiState, requestId: String, snapshotId: String, revision: Long): FilesystemBrowserUiState? =
+        if (state.open && state.loading && state.projectionLoading && state.requestId == requestId && state.listingSnapshotId == snapshotId &&
+            !state.volumeVerificationPending && !state.basketVerificationPending)
+            state.copy(loading = false, entries = emptyList(), listedPath = null, nextOffset = null, loadingPage = null,
+                projectionLoading = false, projectionPaused = true, listingRevision = revision) else null
+
     // Each published page remains immutable. Append a chunk instead of copying every
     // prior row and rebuilding a full identity map on every continuation.
     fun merge(previous: List<FilesystemBrowserEntry>, page: List<FilesystemBrowserEntry>, checkActive: () -> Unit = {}): List<FilesystemBrowserEntry>? {
@@ -269,7 +296,7 @@ object FilesystemPaginationPolicy {
 
     /** Only the in-flight continuation may restore its last confirmed rows. */
     fun pauseContinuation(state: FilesystemBrowserUiState, request: FilesystemPageRequest, revision: Long): FilesystemBrowserUiState? {
-        if (state.loadingPage != request || !state.loading || state.error != null || !state.open ||
+        if (request.replay || state.loadingPage != request || !state.loading || state.error != null || !state.open ||
             state.requestId != request.requestId || state.currentPath != request.path || state.showHidden != request.showHidden ||
             state.listingRevision != request.revision || state.listingSnapshotId == null) return null
         val restored = state.copy(loading = false, listedPath = state.currentPath, nextOffset = request.offset,
@@ -345,6 +372,14 @@ data class FilesystemBrowserUiState(
     val basketVerificationPending: Boolean = false,
     val basketValidationError: String? = null,
     val navigationHistory: StorageNavigationHistory = StorageNavigationHistory(),
+    val listingVersion: Int = 0,
+    val listingProjection: String = "",
+    val projectionLoading: Boolean = false,
+    val projectionPaused: Boolean = false,
+    // At most four ordinary pages, or one globally projected page, are held in the UI.
+    // History holds only confirmed raw offsets, not discarded entry objects.
+    val windowStarts: List<Int> = listOf(0),
+    val windowPageCount: Int = 0,
 ) {
     val currentVolume: StorageCatalogEntry? get() = RemovableVolumePolicy.containingMount(currentPath, storageCatalog)
     val storageEndpoint: StorageEndpoint? get() = currentVolume?.endpoint?.takeIf {
@@ -361,7 +396,7 @@ data class FilesystemBrowserUiState(
     fun nextPageRequest(): FilesystemPageRequest? {
         val offset = nextOffset ?: return null
         val selectedTarget = target ?: return null
-        if (requestId.isBlank() || offset <= 0 || offset % FilesystemPaginationPolicy.PAGE_SIZE != 0 ||
+        if (requestId.isBlank() || offset <= 0 || (listingVersion != 2 && offset % FilesystemPaginationPolicy.PAGE_SIZE != 0) ||
             listingTotal?.let { offset < it } != true || !listingCurrent || volumeVerificationPending ||
             !StoragePickerPolicy.acceptsPath(selectedTarget, currentPath, boundary)) return null
         if (RemovableVolumePolicy.isObservedVolumePath(currentPath)) {
@@ -370,6 +405,15 @@ data class FilesystemBrowserUiState(
                 (RemovableVolumePolicy.isPrivilegedVolumePath(currentPath) && (mount?.endpoint as? StorageEndpoint.RemovableVolume)?.mountIdentity == null)) return null
         }
         return FilesystemPageRequest(requestId, currentPath, showHidden, listingRevision, offset)
+    }
+    val windowStart: Int get() = windowStarts.lastOrNull() ?: 0
+    val windowCapacity: Int get() = if (listingProjection.isEmpty()) 4 else 1
+    fun previousWindowRequest(): FilesystemPageRequest? {
+        if (listingVersion != 2 || windowStarts.size < 2 || !listingCurrent || listingSnapshotId == null ||
+            requestId.isBlank() || target?.let { StoragePickerPolicy.acceptsPath(it, currentPath, boundary) } != true ||
+            volumeVerificationPending || (RemovableVolumePolicy.isObservedVolumePath(currentPath) &&
+                (catalogRefreshing || !RemovableVolumePolicy.usable(RemovableVolumePolicy.observedSelection(currentPath, storageCatalog), destination = false)))) return null
+        return FilesystemPageRequest(requestId, currentPath, showHidden, listingRevision, windowStarts[windowStarts.lastIndex - 1], replay = true)
     }
     val choices: List<StoragePickerChoice> get() = target?.let { StoragePickerPolicy.catalogChoices(it, storageCatalog, boundary) }.orEmpty()
     val selectionIssue: String? get() = target?.let { StoragePickerPolicy.selectionIssue(it, currentPath, boundary, storageCatalog) }

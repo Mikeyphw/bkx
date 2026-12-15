@@ -304,7 +304,12 @@ func listPrivilegedMedia(ctx OperationContext, path string, m mountRecord, rows 
 			return fsutil.ListResult{}, err
 		}
 		names, readErr := f.Readdirnames(256)
-		for _, name := range names {
+		for i, name := range names {
+			if i%32 == 0 {
+				if err = checkCancelled(ctx, "listing privileged mount"); err != nil {
+					return fsutil.ListResult{}, err
+				}
+			}
 			if !hidden && strings.HasPrefix(name, ".") {
 				continue
 			}
@@ -343,6 +348,9 @@ func listPrivilegedMedia(ctx OperationContext, path string, m mountRecord, rows 
 		}
 		return a.Name < b.Name
 	})
+	if err = checkCancelled(ctx, "publishing privileged listing"); err != nil {
+		return fsutil.ListResult{}, err
+	}
 	if limit > 1000 {
 		limit = 1000
 	}

@@ -1,6 +1,7 @@
 package com.mikeyphw.bkx.android.feature.home
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -8,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -33,12 +35,17 @@ internal fun StorageDirectoryEntryRow(
     state: FilesystemBrowserUiState,
     onNavigate: (String) -> Unit,
     onChoose: (String) -> Unit,
+    batchMode: Boolean = false,
+    batchEligible: Boolean = false,
+    checked: Boolean = false,
+    onToggle: () -> Unit = {},
 ) {
     val row = StorageDirectoryRowPolicy.resolve(entry, state)
-    val enabled = row.action != StorageEntryAction.None
-    val actionLabel = when (row.action) {
+    val togglesFile = batchMode && row.action == StorageEntryAction.Choose
+    val enabled = if (togglesFile) batchEligible else row.action != StorageEntryAction.None
+    val actionLabel = if (togglesFile) { if (checked) "Remove from selection" else "Select file" } else when (row.action) {
         StorageEntryAction.Navigate -> "Open folder"
-        StorageEntryAction.Choose -> "Choose file"
+        StorageEntryAction.Choose -> StorageSelectionUiPolicy.fileAction(state.target)
         StorageEntryAction.None -> null
     }
     val textColor = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
@@ -52,13 +59,14 @@ internal fun StorageDirectoryEntryRow(
             Modifier.fillMaxWidth().heightIn(min = 56.dp)
                 .testTag("storage-entry:${entry.path}")
                 .semantics { contentDescription = "${row.kindLabel}: ${entry.path}" }
-                .clickable(enabled = enabled, role = Role.Button, onClickLabel = actionLabel) {
+                .then(if (togglesFile) Modifier.toggleable(value = checked, enabled = enabled, role = Role.Checkbox,
+                    onValueChange = { onToggle() }) else Modifier.clickable(enabled = enabled, role = Role.Button, onClickLabel = actionLabel) {
                     when (row.action) {
                         StorageEntryAction.Navigate -> onNavigate(entry.path)
                         StorageEntryAction.Choose -> onChoose(entry.path)
                         StorageEntryAction.None -> Unit
                     }
-                }.padding(horizontal = 8.dp, vertical = 8.dp),
+                }).padding(horizontal = 8.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -68,13 +76,16 @@ internal fun StorageDirectoryEntryRow(
                 Text(entry.name.ifBlank { entry.path }, style = MaterialTheme.typography.bodyLarge, color = textColor,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (details.isNotEmpty()) Text(details, style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                if (!batchMode && row.action == StorageEntryAction.Choose) Text(StorageSelectionUiPolicy.fileAction(state.target),
+                    color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
             }
-            when (row.action) {
+            if (togglesFile) {
+                Checkbox(checked = checked, onCheckedChange = null, enabled = enabled)
+            } else when (row.action) {
                 StorageEntryAction.Navigate -> Icon(painterResource(R.drawable.ic_storage_chevron), contentDescription = null,
                     modifier = Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                StorageEntryAction.Choose -> Text("Choose", color = MaterialTheme.colorScheme.primary,
-                    style = MaterialTheme.typography.labelMedium)
+                StorageEntryAction.Choose -> Unit
                 StorageEntryAction.None -> Unit
             }
         }

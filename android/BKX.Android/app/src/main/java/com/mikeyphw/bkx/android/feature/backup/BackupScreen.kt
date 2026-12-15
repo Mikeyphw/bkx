@@ -56,6 +56,7 @@ import com.mikeyphw.bkx.android.core.backup.BackupSourceSelection
 import com.mikeyphw.bkx.android.core.backup.BackupSplitPolicy
 import com.mikeyphw.bkx.android.core.drive.GoogleDriveRcloneConfig
 import com.mikeyphw.bkx.android.core.files.FilesystemSelectionTarget
+import com.mikeyphw.bkx.android.core.files.StoragePickerPolicy
 import com.mikeyphw.bkx.android.core.operations.ActiveOperationStatus
 import com.mikeyphw.bkx.android.core.remotes.RcloneConfigManager
 import com.mikeyphw.bkx.android.core.operations.OperationResultUiState
@@ -587,7 +588,7 @@ private fun BackupDestinationSection(
                             LocationChoice(profile.name, "rclone://${profile.name}", "Rclone remote · Browse folders") {
                                 onRcloneRemoteNameChange(profile.name)
                                 onRcloneStartPathChange("")
-                                onEvent(BkxHomeEvent.OpenFilesystemBrowser(FilesystemSelectionTarget.BackupDestination, "rclone://${profile.name}"))
+                                onEvent(BkxHomeEvent.OpenFilesystemBrowser(StoragePickerPolicy.backupDestinationTarget(draft.engine == BackupEngineKind.Bakery), "rclone://${profile.name}"))
                                 onShowRcloneBrowserChange(false)
                             }
                         }
@@ -600,10 +601,10 @@ private fun BackupDestinationSection(
                     val start = draft.destination?.takeIf { it.providerDestination == null }?.stagedDirectoryPath
                         ?.takeIf { it.startsWith("/") || it.startsWith("rclone://", ignoreCase = true) }
                         ?: BkxStorageLocations.SHARED_STORAGE
-                    onEvent(BkxHomeEvent.OpenFilesystemBrowser(if (draft.engine == BackupEngineKind.Bakery) FilesystemSelectionTarget.BackupArchiveDestination else FilesystemSelectionTarget.BackupDestination, start))
+                    onEvent(BkxHomeEvent.OpenFilesystemBrowser(StoragePickerPolicy.backupDestinationTarget(draft.engine == BackupEngineKind.Bakery), start))
                 },
                 modifier = Modifier.fillMaxWidth(),
-            ) { Text(if (state.googleDrive.connected) "Browse device or remote" else "Browse device") }
+            ) { Text("Browse storage") }
             TextButton(onClick = { onAdvancedChange(!advanced) }) { Text(if (advanced) "Hide manual path" else "Manual path · Advanced") }
             if (advanced) {
                 OutlinedTextField(

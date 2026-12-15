@@ -4,4 +4,6 @@ class StorageDirectoryViewTest {
     @Test fun literalSearchAndPagination() = StorageDirectoryViewBehaviorCases.literalSearchAndPagination()
     @Test fun orderingAndFilters() = StorageDirectoryViewBehaviorCases.orderingAndFilters()
     @Test fun staleStateAndScrollIsolation() = StorageDirectoryViewBehaviorCases.staleStateAndScrollIsolation()
+    @Test fun completeDirectoryAcrossPages() = StorageDirectoryViewBehaviorCases.completeDirectoryAcrossPages()
+    @Test fun strictPaginationAndDuplicateRefusal() = StorageDirectoryViewBehaviorCases.strictPaginationAndDuplicateRefusal()
 }

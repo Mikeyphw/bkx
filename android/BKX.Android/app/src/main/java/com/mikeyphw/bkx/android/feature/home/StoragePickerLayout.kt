@@ -9,6 +9,9 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.Button
@@ -43,13 +46,21 @@ internal fun StoragePickerLayout(
     locations: @Composable () -> Unit,
     browser: @Composable () -> Unit,
     modifier: Modifier = Modifier,
+    folderActionLabel: String = "Use this folder",
+    batchMode: Boolean = false,
+    batchCount: Int = 0,
+    canConfirmBatch: Boolean = false,
+    onConfirmBatch: () -> Unit = {},
 ) {
     Surface(modifier = modifier.fillMaxSize().testTag("storage-picker-screen"), color = MaterialTheme.colorScheme.surface) {
         BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
             val viewportHeightDp = maxHeight.value
-            val viewport = StoragePickerViewport.resolve(maxWidth.value, viewportHeightDp, locationsRequested)
+            val fontScale = LocalDensity.current.fontScale
+            val viewportWidthDp = maxWidth.value
+            val viewport = StoragePickerViewport.resolve(viewportWidthDp, viewportHeightDp, locationsRequested, fontScale)
+            val stackActions = StoragePickerAdaptivePolicy.stackActions(viewportWidthDp, viewportHeightDp, fontScale)
             // Capture constraints in their own receiver scope before entering Column/Row DSLs.
-            val showConfirmationPath = viewport.showsConfirmationPath(allowFolderSelection, viewportHeightDp)
+            val showConfirmationPath = StoragePickerAdaptivePolicy.showPath(viewport, allowFolderSelection && !batchMode, viewportHeightDp, fontScale)
             Column(Modifier.fillMaxSize()) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).testTag("storage-picker-header"),
@@ -59,7 +70,7 @@ internal fun StoragePickerLayout(
                     Text(title, modifier = Modifier.weight(1f).semantics { heading() },
                         style = MaterialTheme.typography.titleLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     if (viewport != StoragePickerViewport.Expanded) {
-                        TextButton(onClick = onToggleLocations, modifier = Modifier.testTag("storage-picker-switch-pane")) {
+                        TextButton(onClick = onToggleLocations, modifier = Modifier.heightIn(min = 48.dp).testTag("storage-picker-switch-pane")) {
                             Text(if (viewport == StoragePickerViewport.Locations) "Browse" else "Locations")
                         }
                     }
@@ -82,19 +93,39 @@ internal fun StoragePickerLayout(
                         // Keep the confirmation target in view without consuming the file list's height.
                         if (showConfirmationPath) {
                             Text(currentFolderLabel, style = MaterialTheme.typography.labelMedium,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.fillMaxWidth().testTag("storage-picker-confirmation-path"))
+                                maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.fillMaxWidth().testTag("storage-picker-confirmation-path")
+                                    .semantics { contentDescription = "Selected folder: $currentFolderLabel" })
                         }
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically) {
-                            TextButton(onClick = onCancel, modifier = Modifier.weight(1f).testTag("storage-picker-cancel")) {
-                                Text("Cancel")
+                        val cancel: @Composable (Modifier) -> Unit = { actionModifier ->
+                            TextButton(onClick = onCancel, modifier = actionModifier.heightIn(min = 48.dp).testTag("storage-picker-cancel")) {
+                                Text(if (batchMode) "Exit selection" else "Cancel")
                             }
-                            if (viewport.showsFolderAction(allowFolderSelection)) {
-                                Button(onClick = onUseFolder, enabled = canUseFolder,
-                                    modifier = Modifier.weight(1.6f).testTag("storage-picker-confirm-folder")) {
-                                    Text("Use this folder")
+                        }
+                        val confirm: @Composable (Modifier) -> Unit = { actionModifier ->
+                            if (viewport.showsBrowser && batchMode) {
+                                Button(onClick = onConfirmBatch, enabled = canConfirmBatch,
+                                    modifier = actionModifier.heightIn(min = 48.dp).testTag("storage-picker-confirm-batch")) {
+                                    Text("Add $batchCount files")
                                 }
+                            } else if (viewport.showsFolderAction(allowFolderSelection)) {
+                                Button(onClick = onUseFolder, enabled = canUseFolder,
+                                    modifier = actionModifier.heightIn(min = 48.dp).testTag("storage-picker-confirm-folder")) {
+                                    Text(folderActionLabel)
+                                }
+                            }
+                        }
+                        val hasConfirm = viewport.showsBrowser && (batchMode || allowFolderSelection)
+                        if (stackActions && hasConfirm) {
+                            Column(Modifier.fillMaxWidth().testTag("storage-picker-stacked-actions")) {
+                                confirm(Modifier.fillMaxWidth())
+                                cancel(Modifier.fillMaxWidth())
+                            }
+                        } else {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                cancel(Modifier.weight(1f))
+                                if (hasConfirm) confirm(Modifier.weight(1.6f))
                             }
                         }
                     }

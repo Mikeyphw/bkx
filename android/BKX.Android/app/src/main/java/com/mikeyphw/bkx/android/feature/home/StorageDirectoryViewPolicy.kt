@@ -21,9 +21,11 @@ internal data class StorageViewOptions(
 ) {
     val filtered: Boolean get() = query.isNotBlank() || filter != StorageKindFilter.All
     val customized: Boolean get() = this != StorageViewOptions()
+    val requiresCompleteListing: Boolean get() = filtered || sort != StorageSort.Listing || foldersFirst
 }
 internal data class StorageDirectoryView(val entries: List<FilesystemBrowserEntry>, val loadedCount: Int, val more: Boolean) {
-    val summary: String get() = "${entries.size} of $loadedCount loaded entries" + if (more) " · More entries available" else ""
+    val summary: String get() = if (more) "${entries.size} of $loadedCount loaded entries · More entries available (incomplete)"
+        else "${entries.size} of $loadedCount entries · All pages loaded"
 }
 
 /** Presentation of already-admitted rows only. Never changes backend offset, path or selection authority. */
@@ -31,10 +33,20 @@ internal object StorageDirectoryViewPolicy {
     fun canToggleHidden(state: FilesystemBrowserUiState): Boolean = state.open && state.currentPath.isNotBlank() &&
         !state.volumeVerificationPending && !(state.catalogRefreshing && RemovableVolumePolicy.isObservedVolumePath(state.currentPath))
 
-    fun resolve(state: FilesystemBrowserUiState, options: StorageViewOptions): StorageDirectoryView {
-        if (!state.listingCurrent || state.volumeVerificationPending ||
-            (state.catalogRefreshing && RemovableVolumePolicy.isObservedVolumePath(state.currentPath))) {
+    /** Only dispatch another page when the current view needs a complete directory and the
+     * user has not paused loading. Stale/invalid/removable states never produce a request. */
+    fun automaticPage(state: FilesystemBrowserUiState, options: StorageViewOptions, paused: Boolean) =
+        if (options.requiresCompleteListing && !paused && StorageListingStatusPolicy.canShowEntries(state)) state.nextPageRequest() else null
+
+    fun resolve(state: FilesystemBrowserUiState, options: StorageViewOptions, deferPartial: Boolean = false): StorageDirectoryView {
+        if (!StorageListingStatusPolicy.canShowEntries(state)) {
             return StorageDirectoryView(emptyList(), 0, false)
+        }
+        // Do not repeatedly sort/filter an expanding directory during automatic scanning.
+        if (deferPartial && state.nextOffset != null) return StorageDirectoryView(emptyList(), state.entries.size, true)
+        // The unfiltered original-order view needs no copy or sort of loaded entries.
+        if (!options.filtered && options.sort == StorageSort.Listing && !options.foldersFirst) {
+            return StorageDirectoryView(state.entries, state.entries.size, state.nextOffset != null)
         }
         val query = options.query.trim()
         val matched = state.entries.filter { entry ->

@@ -26,7 +26,7 @@ internal object StorageDirectoryRowPolicy {
         val observedVolume = RemovableVolumePolicy.isObservedVolumePath(entry.path)
         val mount = if (observedVolume) RemovableVolumePolicy.observedSelection(entry.path, state.storageCatalog) else null
         val current = state.listingCurrent && !state.volumeVerificationPending &&
-            state.entries.singleOrNull { it.path == entry.path } == entry
+            state.uniqueEntry(entry.path) == entry
         val allowed = target != null && StoragePickerPolicy.acceptsPath(target, entry.path, state.boundary)
         val readableVolume = !observedVolume || (!state.catalogRefreshing && RemovableVolumePolicy.usable(mount, destination = false) &&
             (!RemovableVolumePolicy.isPrivilegedVolumePath(entry.path) ||

@@ -6,6 +6,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.ui.res.painterResource
+import com.mikeyphw.bkx.android.R
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -29,8 +34,10 @@ internal fun StorageLocationHeader(page: StorageLocationPage, refreshing: Boolea
         if (page != StorageLocationPage.Main) TextButton(onClick = onBack, modifier = Modifier.testTag("storage-location-back")) { Text("Back") }
         Text(page.title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f).semantics { heading() },
             maxLines = 2, overflow = TextOverflow.Ellipsis)
-        if (page == StorageLocationPage.Main) TextButton(onClick = onRefresh, enabled = !refreshing,
-            modifier = Modifier.testTag("storage-location-refresh")) { Text(if (refreshing) "Refreshing" else "Refresh") }
+        if (page == StorageLocationPage.Main) IconButton(onClick = onRefresh, enabled = !refreshing,
+            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).testTag("storage-location-refresh")) {
+            Icon(painterResource(R.drawable.ic_storage_refresh), contentDescription = if (refreshing) "Refreshing storage locations" else "Refresh storage locations")
+        }
     }
     HorizontalDivider()
 }
@@ -51,9 +58,9 @@ internal fun StorageLocationActionRow(label: String, detail: String?, enabled: B
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(label, style = MaterialTheme.typography.bodyLarge, color = color)
             detail?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            if (current) Text("Current", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
         }
-        if (current) Text("Current", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-        else if (enabled) Text("›", style = MaterialTheme.typography.titleLarge, color = color)
+        if (!current && enabled) Text("›", style = MaterialTheme.typography.titleLarge, color = color)
     }
     HorizontalDivider()
 }

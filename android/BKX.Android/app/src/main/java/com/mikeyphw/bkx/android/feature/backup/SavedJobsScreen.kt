@@ -490,7 +490,7 @@ private fun SavedJobEditorDialog(
                 )
                 if (friendly) {
                     OutlinedButton(
-                        onClick = { onEvent(BkxHomeEvent.OpenFilesystemBrowser(sourcePickerTarget, pathList(sources).firstOrNull()?.substringBeforeLast('/')?.takeIf { it.isNotBlank() } ?: "/storage/emulated/0", editorKey)) },
+                        onClick = { onEvent(BkxHomeEvent.OpenFilesystemBrowser(sourcePickerTarget, StoragePickerPolicy.savedSourceBrowseHint(sourcePickerTarget, sources), editorKey)) },
                         modifier = Modifier.fillMaxWidth(),
                     ) { Text("Browse sources") }
                 }

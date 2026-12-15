@@ -80,10 +80,31 @@ internal object StorageDirectoryRowBehaviorCases {
         }
     }
 
+    fun largeListingIndexAndAmbiguousPaths() {
+        val backing = (0 until 6000).map { entry("file-$it") }
+        var reads = 0
+        val counted = object : AbstractList<FilesystemBrowserEntry>() {
+            override val size: Int get() = backing.size
+            override fun get(index: Int): FilesystemBrowserEntry { reads++; return backing[index] }
+        }
+        val s = state().copy(entries = counted)
+        for (file in backing) check(s.uniqueEntry(file.path) == file)
+        for (file in backing) check(s.canSelect(file.path, false))
+        check(reads == backing.size) { "Repeated membership checks rescanned the listing: $reads" }
+        val duplicate = backing[0]
+        val ambiguous = s.copy(entries = backing + duplicate + duplicate.copy(sizeBytes = 5))
+        check(ambiguous.uniqueEntry(duplicate.path) == null && !ambiguous.canSelect(duplicate.path, false))
+        check(row(duplicate, ambiguous).action == StorageEntryAction.None)
+        val changed = s.copy(entries = listOf(duplicate.copy(sizeBytes = 10)))
+        check(changed.uniqueEntry(duplicate.path)?.sizeBytes == 10L)
+        check(changed.uniqueEntry(backing[1].path) == null)
+    }
+
     @JvmStatic fun main(args: Array<String>) {
         kindsAndSingleAction()
         metadataAndFreshness()
         scopedAndRemovableRoutes()
-        println("STGUI04 directory row behavior: PASS (3 groups)")
+        largeListingIndexAndAmbiguousPaths()
+        println("STGUI04/STGUI12 directory row behavior: PASS (4 groups)")
     }
 }

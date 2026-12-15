@@ -44,7 +44,7 @@ object ExternalPickerPolicy {
             .distinctBy { it.packageName to it.action }
 
     fun multiple(target: FilesystemSelectionTarget, action: ExternalPickerAction): Boolean =
-        target == FilesystemSelectionTarget.BackupSource && action.kind == PickerProviderKind.Document
+        StoragePickerPolicy.allowsMultipleProviderDocuments(target, action.kind)
 
     /** GET_CONTENT is a transient import, never a request to retain a new persistent grant. */
     fun mayRetainGrant(action: ExternalPickerAction, returnedPersistable: Boolean): Boolean =

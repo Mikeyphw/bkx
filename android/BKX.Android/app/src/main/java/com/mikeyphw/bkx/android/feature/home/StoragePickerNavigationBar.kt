@@ -8,6 +8,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -61,29 +64,28 @@ internal fun StoragePickerNavigationBar(
         if (crumbs.isNotEmpty()) scroll.scrollToItem(crumbs.lastIndex)
     }
     BoxWithConstraints(Modifier.fillMaxWidth().testTag("storage-picker-navigation")) {
-        val compactHeight = maxHeight < 200.dp
+        val compactHeight = StoragePickerAdaptivePolicy.compactNavigation(maxWidth.value, maxHeight.value, LocalDensity.current.fontScale)
         Column(Modifier.fillMaxWidth()) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                TextButton(
-                    onClick = { navigation.parent?.let(onNavigate) },
-                    enabled = navigation.parent != null,
-                    modifier = (if (compactHeight) Modifier else Modifier.weight(1f)).testTag("storage-picker-up"),
-                ) { Text("Up") }
+                IconButton(onClick = { navigation.parent?.let(onNavigate) }, enabled = navigation.parent != null,
+                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).testTag("storage-picker-up")) {
+                    Icon(painterResource(R.drawable.ic_storage_up), contentDescription = "Go to parent folder")
+                }
                 if (compactHeight) {
                     StorageBreadcrumbStrip(crumbs, scroll, onNavigate, Modifier.weight(1f))
                 } else {
-                    TextButton(onClick = onEnterPath, modifier = Modifier.weight(1f).testTag("storage-picker-enter-path")) {
+                    TextButton(onClick = onEnterPath, modifier = Modifier.weight(1f).sizeIn(minHeight = 48.dp).testTag("storage-picker-enter-path")) {
                         Text("Path")
                     }
                 }
                 if (favorite != null) StorageFavoriteToggle(favorite, onFavorite)
                 StorageNavigationMenu(currentPath, showHidden, refreshing, compactHeight,
                     onEnterPath, onToggleHidden, onRefreshLocations, onOpenFavorites, onOpenRecent, onOpenViewOptions, canToggleHidden,
-                    if (compactHeight) Modifier else Modifier.weight(1f))
+                    Modifier)
             }
             if (!compactHeight) StorageBreadcrumbStrip(crumbs, scroll, onNavigate, Modifier.fillMaxWidth())
             HorizontalDivider()
@@ -108,8 +110,8 @@ private fun StorageNavigationMenu(
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     Box(modifier) {
-        TextButton(onClick = { menuOpen = true }, modifier = (if (includePath) Modifier else Modifier.fillMaxWidth()).testTag("storage-picker-more")) {
-            Text("More")
+        IconButton(onClick = { menuOpen = true }, modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).testTag("storage-picker-more")) {
+            Icon(painterResource(R.drawable.ic_storage_more), contentDescription = "More navigation options")
         }
         DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
             if (includePath) DropdownMenuItem(
@@ -162,7 +164,7 @@ private fun StorageBreadcrumbStrip(
                             maxLines = 1, overflow = TextOverflow.Ellipsis,
                             style = MaterialTheme.typography.labelLarge)
                     } else {
-                        TextButton(onClick = { onNavigate(crumb.path) }, modifier = Modifier.widthIn(max = 240.dp)
+                        TextButton(onClick = { onNavigate(crumb.path) }, modifier = Modifier.widthIn(min = 48.dp, max = 240.dp).sizeIn(minHeight = 48.dp)
                             .testTag("storage-picker-crumb-$index").semantics { contentDescription = "Open ${crumb.path}" }) {
                             Text(crumb.label, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
@@ -176,7 +178,7 @@ private fun StorageBreadcrumbStrip(
 @Composable
 internal fun StorageFavoriteToggle(action: StorageFavoriteAction, onToggle: () -> Unit) {
     IconButton(onClick = onToggle, enabled = action.enabled,
-        modifier = Modifier.testTag("storage-current-favorite").semantics { selected = action.pinned }) {
+        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).testTag("storage-current-favorite").semantics { selected = action.pinned; stateDescription = if (action.pinned) "Favorite" else "Not a favorite" }) {
         Icon(painterResource(if (action.pinned) R.drawable.ic_storage_star_filled else R.drawable.ic_storage_star),
             contentDescription = action.label)
     }

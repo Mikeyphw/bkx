@@ -22,6 +22,9 @@ remote_screen=android/BKX.Android/app/src/main/java/com/mikeyphw/bkx/android/fea
 transfer=android/BKX.Android/app/src/main/java/com/mikeyphw/bkx/android/feature/transfer/TransferScreen.kt
 browser=android/BKX.Android/app/src/main/java/com/mikeyphw/bkx/android/feature/home/FilesystemBrowserDialog.kt
 browser_models=android/BKX.Android/app/src/main/java/com/mikeyphw/bkx/android/core/files/FilesystemBrowserModels.kt
+browser_navigation=android/BKX.Android/app/src/main/java/com/mikeyphw/bkx/android/feature/home/StoragePickerNavigationPolicy.kt
+browser_locations=android/BKX.Android/app/src/main/java/com/mikeyphw/bkx/android/feature/home/StoragePickerLocationPolicy.kt
+browser_vm=android/BKX.Android/app/src/main/java/com/mikeyphw/bkx/android/app/BkxAppViewModel.kt
 more=android/BKX.Android/app/src/main/java/com/mikeyphw/bkx/android/feature/more/MoreScreen.kt
 backup=android/BKX.Android/app/src/main/java/com/mikeyphw/bkx/android/feature/backup/BackupScreen.kt
 bridge=internal/bridge/bridge.go
@@ -30,7 +33,7 @@ rclone_transfer=internal/rcloneops/transfer.go
 transfer_validation=internal/validation/validation.go
 transfer_models=internal/models/models.go
 
-for file in "$installer" "$runtime_contract" "$runtime_contract_test" "$native_page_verifier" "$app_build" "$gateway" "$manager" "$parser" "$models" "$remote_screen" "$transfer" "$browser" "$browser_models" "$more" "$backup" "$bridge" "$rclone_runtime" "$rclone_transfer" "$transfer_validation" "$transfer_models"; do
+for file in "$installer" "$runtime_contract" "$runtime_contract_test" "$native_page_verifier" "$app_build" "$gateway" "$manager" "$parser" "$models" "$remote_screen" "$transfer" "$browser" "$browser_models" "$browser_navigation" "$browser_locations" "$browser_vm" "$more" "$backup" "$bridge" "$rclone_runtime" "$rclone_transfer" "$transfer_validation" "$transfer_models"; do
     require_file "$file"
 done
 
@@ -110,7 +113,16 @@ require_text "$rclone_transfer" '"check"'
 require_text "$transfer_validation" 'DeleteExtraneousOnSync'
 require_text "$transfer_models" 'delete_extraneous_on_sync'
 require_text "$browser_models" 'allowRemote'
-require_text "$browser" 'rclone://'
+# The shared picker no longer owns the remote-URI implementation; check the live wiring.
+require_text "$browser" 'StoragePickerNavigationPolicy.resolve(state)'
+require_text "$browser" 'StoragePickerLocationPolicy.items(state, providerAvailable)'
+require_text "$browser" 'navigation = navigation'
+require_text "$browser" 'else navigate(choice.path)'
+require_text "$browser" 'onEvent(BkxHomeEvent.NavigateFilesystem(path))'
+require_text "$browser_navigation" '"rclone://".length'
+require_text "$browser_locations" 'is StorageEndpoint.Rclone -> StorageLocationSection.Remote'
+require_text "$browser_vm" 'is BkxHomeEvent.NavigateFilesystem -> loadFilesystem(event.path)'
+require_text "$browser_vm" 'StoragePickerPolicy.acceptsPath(target, path, browser.boundary)'
 require_text "$transfer" 'Browse remote'
 require_text "$transfer" 'Manual path · Advanced'
 

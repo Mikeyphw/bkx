@@ -14,10 +14,22 @@ internal enum class StoragePickerViewport {
 
     companion object {
         // Use the safe, measured content area, not orientation or physical display pixels.
-        fun resolve(widthDp: Float, heightDp: Float, locationsRequested: Boolean): StoragePickerViewport = when {
-            widthDp >= 840f && heightDp >= 360f -> Expanded
+        fun resolve(widthDp: Float, heightDp: Float, locationsRequested: Boolean, fontScale: Float = 1f): StoragePickerViewport = when {
+            widthDp >= 840f * fontScale.coerceAtLeast(1f) && heightDp >= 360f * fontScale.coerceAtLeast(1f) -> Expanded
             locationsRequested -> Locations
             else -> Browse
         }
     }
+}
+
+/** Responsive chrome budget; never scale down user text to fit. */
+internal object StoragePickerAdaptivePolicy {
+    fun stackActions(widthDp: Float, heightDp: Float, fontScale: Float): Boolean =
+        widthDp < 360f * fontScale.coerceAtLeast(1f) && heightDp >= 360f + 100f * (fontScale.coerceAtLeast(1f) - 1f)
+
+    fun compactNavigation(widthDp: Float, heightDp: Float, fontScale: Float): Boolean =
+        heightDp < 200f * fontScale.coerceAtLeast(1f) || widthDp < 300f * fontScale.coerceAtLeast(1f)
+
+    fun showPath(viewport: StoragePickerViewport, folderSelection: Boolean, heightDp: Float, fontScale: Float): Boolean =
+        viewport.showsConfirmationPath(folderSelection, heightDp / fontScale.coerceAtLeast(1f))
 }

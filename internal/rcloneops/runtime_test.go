@@ -155,3 +155,33 @@ func TestBR34ConfiguredRequiresAUsableRemoteSection(t *testing.T) {
 		t.Fatal("remote section should be configured")
 	}
 }
+
+// Offset-based paging may run lsjson again for every page. Case-folded ties must
+// not change the order when the remote returns rows in a different sequence.
+func TestListCaseFoldTiesHaveDeterministicOrder(t *testing.T) {
+	runtime, _ := fakeRuntime(t)
+	rows := []string{
+		`{"Name":"alpha","Path":"alpha","IsDir":false,"Size":1}`,
+		`{"Name":"Alpha","Path":"Alpha","IsDir":false,"Size":1}`,
+		`{"Name":"same","Path":"z/same","IsDir":false,"Size":1}`,
+		`{"Name":"same","Path":"a/same","IsDir":false,"Size":1}`,
+		`{"Name":"Z","Path":"Z","IsDir":true,"Size":-1}`,
+	}
+	want := []string{"Z", "Alpha", "alpha", "a/same", "z/same"}
+	for i := 0; i < len(rows); i++ {
+		rotated := append(append([]string{}, rows[i:]...), rows[:i]...)
+		body := "#!/bin/sh\nprintf '%s\\n' '" + "[" + strings.Join(rotated, ",") + "]'\n"
+		if err := os.WriteFile(runtime.Executable, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		entries, err := runtime.List(context.Background(), "rclone://drive/root")
+		if err != nil || len(entries) != len(want) {
+			t.Fatalf("entries=%+v err=%v", entries, err)
+		}
+		for j, path := range want {
+			if entries[j].Path != path {
+				t.Fatalf("rotation %d, position %d: want %s, got %+v", i, j, path, entries)
+			}
+		}
+	}
+}

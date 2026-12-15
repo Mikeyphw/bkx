@@ -23,6 +23,7 @@ import (
 	"bkx/internal/executioncontrol"
 	"bkx/internal/fsutil"
 	"bkx/internal/jobstore"
+	"bkx/internal/listcancel"
 	"bkx/internal/models"
 	"bkx/internal/providerstream"
 	"bkx/internal/rcloneops"
@@ -96,6 +97,8 @@ type Dispatcher struct {
 	Jobs             *jobstore.Store
 	Schedules        *schedulestore.Store
 	StorageLocations []StorageLocation
+
+	directorySnapshots directorySnapshotCache
 }
 
 func New(store *runstore.Store) *Dispatcher {
@@ -1240,9 +1243,16 @@ func (d *Dispatcher) filesystemList(ctx OperationContext, p map[string]any) (Res
 	if limit <= 0 || limit > 2000 || offset < 0 {
 		return Result{}, berror.Validation("filesystem.list has invalid pagination", map[string]any{"limit": limit, "offset": offset})
 	}
+	snapshot, err := snapshotID(ctx, p)
+	if err != nil {
+		return Result{}, err
+	}
 	if rcloneops.IsLocation(location) {
 		if _, ok := p[privilegedMountBinding]; ok {
 			return Result{}, berror.Validation("Privileged mount binding cannot be used for a remote", nil)
+		}
+		if snapshot != "" {
+			return d.filesystemSnapshotList(ctx, location, hidden, limit, offset, snapshot, true)
 		}
 		return d.rcloneFilesystemList(ctx, location, hidden, limit, offset)
 	}
@@ -1254,6 +1264,9 @@ func (d *Dispatcher) filesystemList(ctx OperationContext, p map[string]any) (Res
 	var r fsutil.ListResult
 	identity := optionalString(p[privilegedMountBinding])
 	if privilegedMediaPath(requested) || privilegedMediaPath(location) || identity != "" {
+		if snapshot != "" {
+			return Result{}, berror.Validation("Privileged browsing does not support cached snapshots", nil)
+		}
 		if requested != location || !privilegedMediaPath(location) || len(identity) != 64 {
 			return Result{}, berror.Validation("Privileged browsing requires a current mount identity and canonical path", nil)
 		}
@@ -1278,7 +1291,10 @@ func (d *Dispatcher) filesystemList(ctx OperationContext, p map[string]any) (Res
 			}
 		}
 	} else {
-		r, err = fsutil.List(location, hidden, limit, offset)
+		if snapshot != "" {
+			return d.filesystemSnapshotList(ctx, location, hidden, limit, offset, snapshot, false)
+		}
+		r, err = fsutil.ListWithCheck(location, hidden, limit, offset, func() error { return checkCancelled(ctx, "listing filesystem") })
 	}
 	if err != nil {
 		return Result{}, err
@@ -1287,6 +1303,9 @@ func (d *Dispatcher) filesystemList(ctx OperationContext, p map[string]any) (Res
 	for _, e := range r.Entries {
 		sz, mt := e.SizeBytes, e.ModifiedAtEpochMillis
 		arts = append(arts, Artifact{Label: e.Kind, Path: e.Path, SizeBytes: &sz, ModifiedAtEpochMillis: &mt})
+	}
+	if err := checkCancelled(ctx, "publishing filesystem listing"); err != nil {
+		return Result{}, err
 	}
 	suffix := ""
 	if r.More {
@@ -1303,14 +1322,22 @@ func (d *Dispatcher) rcloneFilesystemList(ctx OperationContext, location string,
 	if err := checkCancelled(ctx, "listing remote"); err != nil {
 		return Result{}, err
 	}
-	commandCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	commandCtx, cancel := listcancel.Context(ctx.Cancelled, 2*time.Minute)
 	defer cancel()
 	entries, err := runtime.List(commandCtx, location)
+	if cancelled := checkCancelled(ctx, "listing remote"); cancelled != nil {
+		return Result{}, cancelled
+	}
 	if err != nil {
 		return Result{}, berror.WrapExternal("listing rclone remote", location, "rclone", err)
 	}
 	filtered := make([]rcloneops.Entry, 0, len(entries))
-	for _, entry := range entries {
+	for i, entry := range entries {
+		if i%32 == 0 {
+			if err := checkCancelled(ctx, "listing remote"); err != nil {
+				return Result{}, err
+			}
+		}
 		if !showHidden && strings.HasPrefix(entry.Name, ".") {
 			continue
 		}
@@ -1343,6 +1370,9 @@ func (d *Dispatcher) rcloneFilesystemList(ctx OperationContext, location string,
 		arts = append(arts, Artifact{Label: kind, Path: uri, SizeBytes: &size, ModifiedAtEpochMillis: modified})
 	}
 	suffix := ""
+	if err := checkCancelled(ctx, "publishing remote listing"); err != nil {
+		return Result{}, err
+	}
 	if end < len(filtered) {
 		suffix = " More entries are available."
 	}

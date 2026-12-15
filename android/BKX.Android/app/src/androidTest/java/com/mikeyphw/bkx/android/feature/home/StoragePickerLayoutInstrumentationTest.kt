@@ -5,6 +5,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -75,6 +79,32 @@ class StoragePickerLayoutInstrumentationTest {
             assertEquals(1, confirmations)
             assertEquals(1, cancellations)
         }
+    }
+
+    @Test fun narrowLargeTextKeepsConfirmationAndCancelReachable() {
+        var confirmations = 0
+        var cancellations = 0
+        composeRule.setContent {
+            MaterialTheme {
+                val density = LocalDensity.current.density
+                CompositionLocalProvider(LocalDensity provides Density(density, fontScale = 1.5f)) {
+                    Box(Modifier.size(320.dp, 480.dp)) {
+                        StoragePickerLayout(
+                            title = "Choose destination", locationsRequested = false,
+                            onToggleLocations = {}, onCancel = { cancellations++ }, allowFolderSelection = true,
+                            canUseFolder = true, onUseFolder = { confirmations++ }, currentFolderLabel = "/storage/emulated/0/Long folder name",
+                            locations = {}, browser = { Text("Files", Modifier.testTag("fixture-browser")) },
+                        )
+                    }
+                }
+            }
+        }
+        composeRule.onNodeWithTag("storage-picker-stacked-actions").assertIsDisplayed()
+        composeRule.onNodeWithTag("fixture-browser").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("Selected folder: /storage/emulated/0/Long folder name").assertIsDisplayed()
+        composeRule.onNodeWithTag("storage-picker-confirm-folder").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("storage-picker-cancel").assertIsDisplayed().performClick()
+        composeRule.runOnIdle { assertEquals(1, confirmations); assertEquals(1, cancellations) }
     }
 
     @Test fun shortViewportHidesPathButKeepsFolderAction() {

@@ -1,8 +1,11 @@
 package fsutil
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -76,5 +79,54 @@ func TestListPaginationAndSymlinkLstat(t *testing.T) {
 func TestStatMissing(t *testing.T) {
 	if _, err := Stat(filepath.Join(t.TempDir(), "missing")); err == nil {
 		t.Fatal("expected missing-path error")
+	}
+}
+
+func TestListWithCheckCancellationAndPagination(t *testing.T) {
+	root := t.TempDir()
+	for i := 0; i < 80; i++ {
+		if err := os.WriteFile(filepath.Join(root, fmt.Sprintf("File-%03d", i)), []byte("data"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"Z-dir", "a-dir"} {
+		if err := os.Mkdir(filepath.Join(root, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(root, "Z-dir"), filepath.Join(root, "A-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "missing"), filepath.Join(root, "broken")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".hidden"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	full, err := List(root, false, 1000, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if full.TotalCount != 84 || full.Entries[0].Name != "a-dir" || full.Entries[1].Name != "A-link" || full.Entries[1].Kind != "symlink" || full.Entries[2].Name != "Z-dir" || full.Entries[3].Name != "broken" || full.Entries[3].Kind != "symlink" {
+		t.Fatalf("unexpected ordering or metadata: %#v", full)
+	}
+	checks := 0
+	page, err := ListWithCheck(root, false, 10, 13, func() error { checks++; return nil })
+	if err != nil || checks < 4 || !page.More || page.TotalCount != full.TotalCount || !reflect.DeepEqual(page.Entries, full.Entries[13:23]) {
+		t.Fatalf("page: %#v, checks=%d, error=%v", page, checks, err)
+	}
+	sentinel := errors.New("cancel listing")
+	for _, stop := range []int{1, 3, 5} {
+		checks = 0
+		got, err := ListWithCheck(root, false, 10, 0, func() error {
+			checks++
+			if checks == stop {
+				return sentinel
+			}
+			return nil
+		})
+		if !errors.Is(err, sentinel) || got.TotalCount != 0 || len(got.Entries) != 0 {
+			t.Fatalf("partial result on cancellation at %d: %#v, %v", stop, got, err)
+		}
 	}
 }

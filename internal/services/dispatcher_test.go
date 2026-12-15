@@ -3,6 +3,7 @@ package services
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -750,5 +751,19 @@ func TestSAFStageOnlyNeverRecordsPublishedBackup(t *testing.T) {
 		if run.Operation == "backup.create" || run.Operation == "backup" {
 			t.Fatalf("intermediate output recorded as completed backup: %+v", run)
 		}
+	}
+}
+
+func TestNativeFilesystemListCancellationDuringEnumeration(t *testing.T) {
+	root := t.TempDir()
+	for i := 0; i < 80; i++ {
+		if err := os.WriteFile(filepath.Join(root, fmt.Sprintf("file-%03d", i)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checks := 0
+	result, err := New(nil).filesystemList(OperationContext{Cancelled: func() bool { checks++; return checks >= 3 }}, map[string]any{"path": root, "limit": 10, "offset": 0})
+	if !errors.Is(err, ErrCancelled) || len(result.Artifacts) != 0 || checks != 3 {
+		t.Fatalf("cancelled listing published rows or lost its cancellation: checks=%d, result=%+v, err=%v", checks, result, err)
 	}
 }

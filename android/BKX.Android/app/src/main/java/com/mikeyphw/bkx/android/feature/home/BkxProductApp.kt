@@ -155,7 +155,8 @@ fun BkxProductApp(
         }
         FilesystemBrowserDialog(state.filesystemBrowser, ::dispatch, providerBusy = state.providerImportInProgress,
             storageLibrary = state.storageLibrary, storageLibraryReady = state.storageLibraryReady,
-            storageLibraryError = state.storageLibraryError, operationStates = state.recentRuns.map { it.status.name })
+            storageLibraryError = state.storageLibraryError, operationStates = state.recentRuns.map { it.status.name },
+            backupDraft = state.backupPlanning.draft)
     }
 }
 

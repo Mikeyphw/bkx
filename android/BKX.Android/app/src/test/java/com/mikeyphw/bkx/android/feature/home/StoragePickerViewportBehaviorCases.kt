@@ -34,10 +34,29 @@ internal object StoragePickerViewportBehaviorCases {
         }
     }
 
+    fun largeTextAndNarrowWindowBoundaries() {
+        check(StoragePickerViewport.resolve(840f, 600f, false, 1.5f) == StoragePickerViewport.Browse)
+        check(StoragePickerViewport.resolve(840f, 600f, true, 1.5f) == StoragePickerViewport.Locations)
+        check(StoragePickerViewport.resolve(1260f, 540f, false, 1.5f) == StoragePickerViewport.Expanded)
+        check(StoragePickerViewport.resolve(839f, 360f, false, .8f) == StoragePickerViewport.Browse)
+        check(StoragePickerAdaptivePolicy.stackActions(320f, 480f, 1f))
+        check(StoragePickerAdaptivePolicy.stackActions(360f, 480f, 2f))
+        check(!StoragePickerAdaptivePolicy.stackActions(320f, 210f, 1f))
+        check(!StoragePickerAdaptivePolicy.stackActions(600f, 600f, 1f))
+        check(StoragePickerAdaptivePolicy.compactNavigation(280f, 600f, 1f))
+        check(StoragePickerAdaptivePolicy.compactNavigation(600f, 250f, 1.5f))
+        check(!StoragePickerAdaptivePolicy.compactNavigation(360f, 250f, 1f))
+        check(!StoragePickerAdaptivePolicy.showPath(StoragePickerViewport.Browse, true, 300f, 1.5f))
+        check(StoragePickerAdaptivePolicy.showPath(StoragePickerViewport.Browse, true, 330f, 1.5f))
+        check(!StoragePickerAdaptivePolicy.showPath(StoragePickerViewport.Locations, true, 1000f, 1f))
+        check(!StoragePickerAdaptivePolicy.showPath(StoragePickerViewport.Browse, false, 1000f, 1f))
+    }
+
     @JvmStatic fun main(args: Array<String>) {
         compactAndExpandedBoundaries()
         compactNeverConfirmsHiddenFolder()
         confirmationPathRespectsMeasuredHeightAndSelectionMode()
-        println("STGUI01 viewport and action-visibility behavior: PASS (3 groups)")
+        largeTextAndNarrowWindowBoundaries()
+        println("STGUI01/STGUI11 viewport, action visibility and large-text behavior: PASS (4 groups)")
     }
 }

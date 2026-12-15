@@ -5,6 +5,12 @@ import android.content.Intent
 import com.mikeyphw.bkx.android.files.SafIntentFactory
 import com.mikeyphw.bkx.android.files.AndroidExternalPicker
 import com.mikeyphw.bkx.android.core.backup.MAX_BACKUP_SOURCES
+import com.mikeyphw.bkx.android.core.backup.BackupPlanDraft
+import com.mikeyphw.bkx.android.core.files.NativeBackupBatch
+import com.mikeyphw.bkx.android.core.files.NativeBackupBatchPolicy
+import com.mikeyphw.bkx.android.core.files.FilesystemBrowserEntry
+import com.mikeyphw.bkx.android.core.files.NativeSelectionBasket
+import androidx.compose.foundation.layout.heightIn
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -70,6 +76,7 @@ fun FilesystemBrowserDialog(
     storageLibraryReady: Boolean = false,
     storageLibraryError: String? = null,
     operationStates: List<String> = emptyList(),
+    backupDraft: BackupPlanDraft? = null,
 ) {
     // Register both launchers even when the dialog is closed, so stale activity results can be
     // discarded by request identity rather than accidentally delivered to a newly opened picker.
@@ -163,7 +170,12 @@ fun FilesystemBrowserDialog(
         onEvent(BkxHomeEvent.PinStorageLocation(state.requestId, providerUri, pendingRepair, if (providerUri == null) currentRef else null))
         repairRef = null
     }
-    val providerAvailable = !providerBusy && pendingTree == null && pendingDocument == null
+    var batchMode by remember(state.requestId, target) { mutableStateOf(false) }
+    var batchEntries by remember(state.requestId, target) { mutableStateOf<List<FilesystemBrowserEntry>>(emptyList()) }
+    var showBasket by remember(state.requestId, target) { mutableStateOf(false) }
+    fun clearBatch() { batchMode = false; batchEntries = emptyList(); showBasket = false }
+    val providerIdle = !providerBusy && pendingTree == null && pendingDocument == null
+    val providerAvailable = providerIdle && !batchMode && !state.basketVerificationPending
     val navigation = StoragePickerNavigationPolicy.resolve(state)
     fun openManualPath() {
         manualPath = state.currentPath
@@ -175,7 +187,7 @@ fun FilesystemBrowserDialog(
         onEvent(BkxHomeEvent.NavigateFilesystem(path))
     }
     fun launchProvider(kind: PickerProviderKind, external: ExternalPickerHandler? = null) {
-        if (!providerAvailable) return
+        if (!providerAvailable || kind !in StoragePickerPolicy.providerKinds(target)) return
         val id = state.requestId
         try {
             val intent = if (external != null) {
@@ -183,7 +195,7 @@ fun FilesystemBrowserDialog(
                 AndroidExternalPicker.launchIntent(context, target, external)
             } else when (kind) {
                 PickerProviderKind.Tree -> SafIntentFactory.openTree(write = target.destination)
-                PickerProviderKind.Document -> SafIntentFactory.openDocument(multiple = target == com.mikeyphw.bkx.android.core.files.FilesystemSelectionTarget.BackupSource)
+                PickerProviderKind.Document -> SafIntentFactory.openDocument(multiple = StoragePickerPolicy.allowsMultipleProviderDocuments(target, kind))
             }
             when (kind) {
                 PickerProviderKind.Tree -> { pendingTree = id; treeLauncher.launch(intent) }
@@ -208,19 +220,58 @@ fun FilesystemBrowserDialog(
     var query by remember(state.requestId, state.currentPath) { mutableStateOf("") }
     var showViewOptions by remember(state.requestId, state.currentPath) { mutableStateOf(false) }
     val viewOptions = StorageViewOptions(query, StorageSort.valueOf(sortName), descending, foldersFirst, StorageKindFilter.valueOf(filterName))
-    val directoryView = remember(state, viewOptions) { StorageDirectoryViewPolicy.resolve(state, viewOptions) }
+    val showCurrentEntries = StorageListingStatusPolicy.canShowEntries(state)
+    // Pause is bound to this folder, visibility and view configuration. Applying new options or
+    // navigating starts a new scan, never reviving a cancelled page for an older listing.
+    var scanPaused by remember(state.requestId, state.currentPath, state.showHidden, viewOptions) { mutableStateOf(false) }
+    val autoPage = StorageDirectoryViewPolicy.automaticPage(state, viewOptions, scanPaused)
+    val scanning = autoPage != null || (viewOptions.requiresCompleteListing && !scanPaused && state.loading &&
+        state.listingTotal != null && state.error == null && !state.volumeVerificationPending &&
+        !(state.catalogRefreshing && RemovableVolumePolicy.isObservedVolumePath(state.currentPath)))
+    LaunchedEffect(autoPage) {
+        if (autoPage != null) onEvent(BkxHomeEvent.LoadFilesystemPage(autoPage))
+    }
+    val needsProjection = showCurrentEntries && viewOptions.requiresCompleteListing && !scanning
+    // A whole-folder sort can be large. Keep it off the UI dispatcher, and publish only into
+    // the remembered state for this exact listing revision and view configuration.
+    var projectedView by remember(state.requestId, state.currentPath, state.showHidden, state.listingRevision,
+        state.entries, state.nextOffset, showCurrentEntries, viewOptions, scanning) { mutableStateOf<StorageDirectoryView?>(null) }
+    LaunchedEffect(state.requestId, state.currentPath, state.showHidden, state.listingRevision,
+        state.entries, state.nextOffset, showCurrentEntries, viewOptions, scanning) {
+        if (needsProjection) projectedView = withContext(Dispatchers.Default) { StorageDirectoryViewPolicy.resolve(state, viewOptions) }
+    }
+    val projecting = needsProjection && projectedView == null
+    val directoryView = if (needsProjection) projectedView ?: StorageDirectoryView(emptyList(), state.entries.size, state.nextOffset != null)
+        else remember(state.entries, state.nextOffset, showCurrentEntries, viewOptions, scanning) {
+            StorageDirectoryViewPolicy.resolve(state, viewOptions, deferPartial = scanning)
+        }
+    val listingStatus = remember(state, directoryView, viewOptions) { StorageListingStatusPolicy.resolve(state, directoryView, viewOptions) }
+    val resultsAvailable = listingStatus.showEntries && !scanning && !projecting
+    val canBatch = resultsAvailable && backupDraft != null && providerIdle && NativeBackupBatchPolicy.available(state) &&
+        NativeBackupBatchPolicy.remaining(backupDraft) > 0
+    val batchActive = batchMode && backupDraft != null && target == com.mikeyphw.bkx.android.core.files.FilesystemSelectionTarget.BackupSource
+    val eligibleBatchEntries = remember(state, directoryView, canBatch, backupDraft) {
+        if (canBatch && backupDraft != null) directoryView.entries.filterTo(mutableSetOf()) {
+            NativeBackupBatchPolicy.eligible(state, backupDraft, it)
+        } else emptySet()
+    }
+    val selectedKeys = remember(batchEntries) { batchEntries.mapTo(mutableSetOf()) { NativeSelectionBasket.identity(it.path) } }
+    val batchRemaining = backupDraft?.let(NativeBackupBatchPolicy::remaining) ?: 0
+    val canConfirmBatch = batchActive && resultsAvailable && providerIdle && !state.basketVerificationPending && backupDraft != null &&
+        runCatching { NativeBackupBatchPolicy.prepareBasket(state, backupDraft, NativeBackupBatch(state.requestId, state.currentPath, state.showHidden, batchEntries)) }.isSuccess
+
     val browseMemory = remember(state.requestId) { StorageBrowseMemory() }
     val browseKey = StorageSavedUiPolicy.browseKey(state, viewOptions)
     val browseScroll = key(state.requestId, state.currentPath, state.showHidden, viewOptions) { rememberLazyListState() }
     // Do not save the placeholder list while storage is refreshing or an old listing is invalid.
-    LaunchedEffect(state.requestId, browseKey, state.listingCurrent, state.catalogRefreshing, state.volumeVerificationPending, browseScroll) {
+    LaunchedEffect(state.requestId, browseKey, resultsAvailable, state.catalogRefreshing, state.volumeVerificationPending, browseScroll) {
         val location = browseKey ?: return@LaunchedEffect
-        if (!state.listingCurrent || state.catalogRefreshing || state.volumeVerificationPending) return@LaunchedEffect
+        if (!resultsAvailable || state.catalogRefreshing || state.volumeVerificationPending) return@LaunchedEffect
         browseMemory.read(location)?.let { saved ->
             // Index is an orientation hint, not a file identity or a selection. Clamp to available rows.
             val lastIndex = directoryView.entries.size + 1 +
                 (if (state.isRemote && state.folderOnly && target.destination) 1 else 0) +
-                (if (directoryView.more) 1 else 0)
+                (if (directoryView.more && !viewOptions.requiresCompleteListing) 1 else 0)
             browseScroll.scrollToItem(saved.index.coerceAtMost(lastIndex), if (saved.index <= lastIndex) saved.offset else 0)
         }
         snapshotFlow { StorageBrowsePosition(browseScroll.firstVisibleItemIndex, browseScroll.firstVisibleItemScrollOffset) }
@@ -240,7 +291,7 @@ fun FilesystemBrowserDialog(
     }
     val locationItems = StoragePickerLocationPolicy.items(state, providerAvailable)
     val providerKinds = StoragePickerPolicy.providerKinds(target)
-    val title = if (target.destination) "Choose destination" else if (state.folderOnly) "Choose folder" else "Choose source"
+    val title = StorageSelectionUiPolicy.title(target, state.folderOnly)
     val locationsContent: @Composable () -> Unit = {
         Column(Modifier.fillMaxSize()) {
             StorageLocationHeader(locationPage, state.catalogRefreshing,
@@ -260,7 +311,10 @@ fun FilesystemBrowserDialog(
                             Text("Replace the selected favorite by opening a new folder or choosing a currently granted provider below. This will not run a job.")
                             TextButton(onClick = { repairRef = null }) { Text("Cancel replacement") }
                         }
-                        if (state.catalogRefreshing) Text("Refreshing storage observations…", style = MaterialTheme.typography.bodySmall)
+                        if (state.catalogRefreshing) Text("Refreshing storage observations…", style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.testTag("storage-locations-refreshing"))
+                        if (providerBusy) Text("Checking Android selection…", style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.testTag("storage-provider-busy"))
                     }
                     item(key = "saved-shortcuts") {
                         StorageLocationSectionTitle("Saved locations")
@@ -291,7 +345,7 @@ fun FilesystemBrowserDialog(
                             }
                         }
                     }
-                    if (locationItems.isEmpty()) item {
+                    if (locationItems.isEmpty() && !state.catalogRefreshing) item {
                         Text("No eligible storage locations discovered. Enter a path or use an available Android picker.", style = MaterialTheme.typography.bodySmall)
                     }
                     if (providerKinds.isNotEmpty()) {
@@ -299,7 +353,7 @@ fun FilesystemBrowserDialog(
                         providerKinds.forEach { kind ->
                             item(key = "android-picker:$kind") {
                                 StorageLocationActionRow(
-                                    if (kind == PickerProviderKind.Tree) "Android file picker · folder" else if (target == com.mikeyphw.bkx.android.core.files.FilesystemSelectionTarget.BackupSource) "Android file picker · files" else "Android file picker · file",
+                                    if (kind == PickerProviderKind.Tree) "Android file picker · folder" else if (StoragePickerPolicy.allowsMultipleProviderDocuments(target, kind)) "Android file picker · files" else "Android file picker · file",
                                     StorageAccessPolicy.picker(target, if (kind == PickerProviderKind.Tree) ExternalPickerAction.OpenTree else ExternalPickerAction.OpenDocument).lines.joinToString("\n"),
                                     enabled = providerAvailable, onClick = { launchProvider(kind) }, modifier = Modifier.testTag("storage-location-android:$kind"))
                             }
@@ -418,6 +472,20 @@ fun FilesystemBrowserDialog(
                     StorageAccessPolicy.current(state)?.let { access ->
                         key(state.requestId, state.currentPath) { StorageAccessIndicator(access) }
                     }
+                    if (batchActive) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text("${batchEntries.size} selected · ${(batchRemaining - batchEntries.size).coerceAtLeast(0)} remaining", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                            TextButton(onClick = { showBasket = true }, enabled = !state.basketVerificationPending, modifier = Modifier.testTag("storage-basket-review")) { Text("Review") }
+                        }
+                        Text("Browse other folders to add files. Your basket stays selected. Exit selection to use the Android picker or choose a folder.", style = MaterialTheme.typography.bodySmall)
+                        if (state.basketVerificationPending) {
+                            androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())
+                            Text("Verifying selected files…", modifier = Modifier.testTag("storage-basket-verifying"))
+                        }
+                        state.basketValidationError?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.testTag("storage-basket-error")) }
+                    } else if (canBatch && eligibleBatchEntries.isNotEmpty()) {
+                        TextButton(onClick = { batchMode = true }, modifier = Modifier.testTag("storage-batch-start")) { Text("Select multiple files") }
+                    }
                     storageLibraryError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     if (pendingRepair != null) {
                         Text("Replacing a favorite", style = MaterialTheme.typography.labelSmall)
@@ -433,19 +501,49 @@ fun FilesystemBrowserDialog(
                 }
                 if (state.isRemote && state.folderOnly && target.destination) item {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        OutlinedTextField(value = newFolderName, onValueChange = { newFolderName = it }, label = { Text("New folder name") }, singleLine = true, enabled = state.listingCurrent, modifier = Modifier.fillMaxWidth())
-                        OutlinedButton(onClick = { onEvent(BkxHomeEvent.CreateFilesystemFolder(newFolderName)) }, enabled = newFolderName.trim().isNotEmpty() && state.listingCurrent, modifier = Modifier.fillMaxWidth()) { Text("Create folder here") }
+                        OutlinedTextField(value = newFolderName, onValueChange = { newFolderName = it }, label = { Text("New folder name") }, singleLine = true, enabled = resultsAvailable, modifier = Modifier.fillMaxWidth())
+                        OutlinedButton(onClick = { onEvent(BkxHomeEvent.CreateFilesystemFolder(newFolderName)) }, enabled = newFolderName.trim().isNotEmpty() && resultsAvailable, modifier = Modifier.fillMaxWidth()) { Text("Create folder here") }
                     }
                 }
                 item {
-                    state.error?.let {
-                        Text(it, color = MaterialTheme.colorScheme.error)
-                        if (state.currentPath.isNotBlank()) OutlinedButton(onClick = { navigate(state.currentPath) }) { Text("Retry listing") }
+                    if (scanning) {
+                        Text("Loading the whole folder", style = MaterialTheme.typography.titleSmall,
+                            modifier = Modifier.testTag("storage-full-scan"))
+                        androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())
+                        Text("${state.entries.size} entries loaded · Search and ordering will finish after the last page.",
+                            style = MaterialTheme.typography.bodySmall)
+                        TextButton(onClick = { scanPaused = true }, modifier = Modifier.testTag("storage-pause-scan")) { Text("Pause after current page") }
                     }
-                    if (state.loading) Text("Loading folders…", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    if (state.volumeVerificationPending) Text("Checking removable volume identity…", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    if (state.listingCurrent && !state.volumeVerificationPending &&
-                        !(state.catalogRefreshing && RemovableVolumePolicy.isObservedVolumePath(state.currentPath))) {
+                    if (projecting) {
+                        Text("Preparing search and ordering", style = MaterialTheme.typography.titleSmall,
+                            modifier = Modifier.testTag("storage-full-projection"))
+                        androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())
+                    }
+                    if (!scanning && !projecting) StorageListingStatusPanel(listingStatus) { action ->
+                        when (action) {
+                            StorageListingAction.None -> Unit
+                            StorageListingAction.ChooseLocation -> {
+                                locationsRequested = true
+                                openLocationPage(StorageLocationPage.Main)
+                            }
+                            StorageListingAction.RetryListing -> navigate(state.currentPath)
+                            StorageListingAction.RefreshLocations -> {
+                                locationsRequested = true
+                                openLocationPage(StorageLocationPage.Main)
+                                onEvent(BkxHomeEvent.RefreshStorageVolumes(state.requestId))
+                            }
+                            StorageListingAction.ClearFilter -> {
+                                query = ""
+                                filterName = StorageKindFilter.All.name
+                            }
+                        }
+                    }
+                    if (resultsAvailable) {
+                        if (viewOptions.requiresCompleteListing && directoryView.more) {
+                            Text("Incomplete results · Ordering may change after more entries are loaded.", style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.testTag("storage-incomplete-results"))
+                            TextButton(onClick = { scanPaused = false }, modifier = Modifier.testTag("storage-resume-scan")) { Text("Resume loading all entries") }
+                        }
                         if (viewOptions.customized || directoryView.more) {
                             Text(directoryView.summary, style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("storage-view-summary"))
                             if (viewOptions.customized) {
@@ -459,30 +557,34 @@ fun FilesystemBrowserDialog(
                                 TextButton(onClick = { showViewOptions = true }) { Text("Edit search and sorting") }
                             }
                         }
-                        if (directoryView.entries.isEmpty()) {
-                            val message = when {
-                                directoryView.more -> "No matching loaded entries. Load more to continue."
-                                viewOptions.filtered -> "No entries match the current search or filter."
-                                else -> "This folder is empty."
-                            }
-                            Text(message, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
                     }
-                    if (state.listingCurrent && target.destination) state.selectionIssue?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                    if (resultsAvailable && target.destination) state.selectionIssue?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 }
-                if (state.listingCurrent) items(directoryView.entries, key = { "entry:${it.path}" }) { entry ->
+                if (resultsAvailable) items(directoryView.entries, key = { "entry:${it.path}" }) { entry ->
                     StorageDirectoryEntryRow(entry, state, onNavigate = ::navigate,
-                        onChoose = { onEvent(BkxHomeEvent.SelectFilesystemPath(it, false)) })
+                        onChoose = { onEvent(BkxHomeEvent.SelectFilesystemPath(it, false)) },
+                        batchMode = batchActive,
+                        batchEligible = !state.basketVerificationPending && (NativeSelectionBasket.identity(entry.path) in selectedKeys ||
+                            (entry in eligibleBatchEntries && batchEntries.size < batchRemaining)),
+                        checked = NativeSelectionBasket.identity(entry.path) in selectedKeys,
+                        onToggle = {
+                            if (batchActive && !state.basketVerificationPending && (entry in eligibleBatchEntries || NativeSelectionBasket.identity(entry.path) in selectedKeys)) {
+                                batchEntries = NativeSelectionBasket.toggle(batchEntries, entry, batchRemaining) { it.path }
+                            }
+                        })
                 }
-                if (directoryView.more) item {
-                    OutlinedButton(onClick = { onEvent(BkxHomeEvent.LoadMoreFilesystemEntries) }, modifier = Modifier.fillMaxWidth().testTag("storage-load-more")) { Text(if (viewOptions.filtered) "Load more entries to search" else "Load more entries") }
+                if (resultsAvailable && directoryView.more && !viewOptions.requiresCompleteListing) item {
+                    OutlinedButton(onClick = { state.nextPageRequest()?.let { onEvent(BkxHomeEvent.LoadFilesystemPage(it)) } },
+                        enabled = !state.basketVerificationPending && state.nextPageRequest() != null, modifier = Modifier.fillMaxWidth().testTag("storage-load-more")) { Text("Load more entries") }
                 }
             }
         }
     }
     Dialog(
         onDismissRequest = {
-            if (locationPage != StorageLocationPage.Main) openLocationPage(StorageLocationPage.Main)
+            if (state.basketVerificationPending) onEvent(BkxHomeEvent.CloseFilesystemBrowser)
+            else if (batchActive) clearBatch()
+            else if (locationPage != StorageLocationPage.Main) openLocationPage(StorageLocationPage.Main)
             else onEvent(BkxHomeEvent.CloseFilesystemBrowser)
         },
         properties = DialogProperties(
@@ -495,16 +597,48 @@ fun FilesystemBrowserDialog(
             title = title,
             locationsRequested = locationsRequested,
             onToggleLocations = { locationsRequested = !locationsRequested; openLocationPage(StorageLocationPage.Main) },
-            onCancel = { onEvent(BkxHomeEvent.CloseFilesystemBrowser) },
+            onCancel = { if (batchActive && !state.basketVerificationPending) clearBatch() else onEvent(BkxHomeEvent.CloseFilesystemBrowser) },
             allowFolderSelection = target.allowCurrentFolder,
-            canUseFolder = state.canUseCurrentFolder,
+            canUseFolder = resultsAvailable && !batchActive && !state.basketVerificationPending && state.canUseCurrentFolder,
             onUseFolder = { onEvent(BkxHomeEvent.SelectFilesystemPath(state.currentPath, true)) },
             currentFolderLabel = state.currentPath.ifBlank { "Choose a storage location" },
             locations = locationsContent,
             browser = browseContent,
+            folderActionLabel = StorageSelectionUiPolicy.folderAction(target),
+            batchMode = batchActive,
+            batchCount = batchEntries.size,
+            canConfirmBatch = canConfirmBatch,
+            onConfirmBatch = {
+                if (canConfirmBatch) onEvent(BkxHomeEvent.SelectNativeBackupBatch(NativeBackupBatch(
+                    state.requestId, state.currentPath, state.showHidden, batchEntries.toList())))
+            },
         )
     }
+    if (showBasket && batchActive) AlertDialog(
+        onDismissRequest = { showBasket = false },
+        title = { Text("Selected files (${batchEntries.size})") },
+        text = {
+            Column {
+                if (batchEntries.isEmpty()) Text("No files selected.")
+                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 360.dp).testTag("storage-basket-list")) {
+                    items(batchEntries, key = { NativeSelectionBasket.identity(it.path) }) { selected ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Column(Modifier.weight(1f)) {
+                                Text(selected.name, style = MaterialTheme.typography.bodyMedium)
+                                Text(selected.path, style = MaterialTheme.typography.bodySmall)
+                            }
+                            TextButton(onClick = { batchEntries = NativeSelectionBasket.remove(batchEntries, selected) { it.path } },
+                                modifier = Modifier.testTag("storage-basket-remove:${selected.path}")) { Text("Remove") }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { showBasket = false }) { Text("Done") } },
+        dismissButton = { TextButton(onClick = { batchEntries = emptyList() }, enabled = batchEntries.isNotEmpty()) { Text("Clear all") } },
+    )
     if (showViewOptions) StorageDirectoryViewDialog(viewOptions, onDismiss = { showViewOptions = false }, onApply = { next ->
+        scanPaused = false
         query = next.query
         sortName = next.sort.name
         descending = next.descending

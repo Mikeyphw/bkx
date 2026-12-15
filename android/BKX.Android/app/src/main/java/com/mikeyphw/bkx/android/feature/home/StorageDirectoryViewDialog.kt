@@ -5,6 +5,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -38,17 +40,20 @@ internal fun StorageDirectoryViewDialog(
         title = { Text("Search and sort") },
         text = {
             Column(Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Searches and sorts loaded entries in this folder. Load more entries to extend the results.", style = MaterialTheme.typography.bodySmall)
+                Text("Searches and sorts this folder across all pages. Loading may take time for large or remote folders; you can pause and resume.", style = MaterialTheme.typography.bodySmall)
                 OutlinedTextField(value = draft.query, onValueChange = { draft = draft.copy(query = it.take(256)) },
                     label = { Text("Find by name") }, singleLine = true, modifier = Modifier.fillMaxWidth().testTag("storage-search-query"))
                 StorageViewChoice("Sort by", draft.sort, StorageSort.values().toList(), { it.label }, "storage-sort-choice") { draft = draft.copy(sort = it) }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = draft.descending, onCheckedChange = { draft = draft.copy(descending = it) }, enabled = draft.sort != StorageSort.Listing,
-                        modifier = Modifier.testTag("storage-sort-descending"))
+                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("storage-sort-descending")
+                    .toggleable(value = draft.descending, enabled = draft.sort != StorageSort.Listing, role = Role.Checkbox,
+                        onValueChange = { draft = draft.copy(descending = it) }), verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = draft.descending, onCheckedChange = null, enabled = draft.sort != StorageSort.Listing)
                     Text("Descending")
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = draft.foldersFirst, onCheckedChange = { draft = draft.copy(foldersFirst = it) }, modifier = Modifier.testTag("storage-sort-folders-first"))
+                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("storage-sort-folders-first")
+                    .toggleable(value = draft.foldersFirst, role = Role.Checkbox, onValueChange = { draft = draft.copy(foldersFirst = it) }),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = draft.foldersFirst, onCheckedChange = null)
                     Text("Folders first")
                 }
                 StorageViewChoice("Show", draft.filter, StorageKindFilter.values().toList(), { it.label }, "storage-kind-filter") { draft = draft.copy(filter = it) }

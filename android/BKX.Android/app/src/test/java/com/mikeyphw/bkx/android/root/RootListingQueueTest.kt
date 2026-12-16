@@ -14,4 +14,14 @@ class RootListingQueueTest {
         lock.unlock()
         check(withSupersedableRootQueue(lock,{false},{"cancelled"}) {"executed"}=="executed" && !lock.isLocked)
     }
+
+    @Test fun supersededListingCannotDispatchEvenIfBackupReleasedLock() = runBlocking {
+        val lock = Mutex()
+        val called = AtomicBoolean(false)
+        val result = withSupersedableRootQueue(lock, { true }, { "cancelled" }) {
+            called.set(true)
+            "executed"
+        }
+        check(result == "cancelled" && !called.get() && !lock.isLocked)
+    }
 }

@@ -40,6 +40,7 @@ import java.io.File
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -407,9 +408,11 @@ class ProductionDirectoryIntegrationTest {
                 assertTrue(gateway.isAvailable())
                 gateway.readinessJson()
             }
-            suspend fun execute(request: BridgeRequestEnvelope, superseded: () -> Boolean = { false }): BridgeResultEnvelope {
+            suspend fun execute(request: BridgeRequestEnvelope, onReturned: () -> Unit = {},
+                superseded: () -> Boolean = { false }): BridgeResultEnvelope {
                 val raw = if (privileged) client.executeCancellableJson(BridgeJson.encodeRequest(request), superseded)
                     else gateway.executeCancellableJson(BridgeJson.encodeRequest(request), superseded)
+                onReturned()
                 return BridgeJson.parseFinalResult(raw, request.requestId)
             }
             suspend fun progress(id: String) = BridgeJson.parseProgress(
@@ -430,7 +433,10 @@ class ProductionDirectoryIntegrationTest {
                 // overlap window without sleeping inside or replacing production code.
                 val random = java.util.Random(130014L)
                 val bytes = ByteArray(1024 * 1024)
-                source.outputStream().buffered().use { stream -> repeat(if (remoteDirectory == null) 128 else 512) { random.nextBytes(bytes); stream.write(bytes) } }
+                val payloadMiB = if (privileged || remoteDirectory != null) 512 else 128
+                source.outputStream().buffered().use { stream ->
+                    repeat(payloadMiB) { random.nextBytes(bytes); stream.write(bytes) }
+                }
                 if (!privileged && remoteDirectory == null) repeat(20000) { check(rows.resolve("item-$it.zip").createNewFile()) }
             }
             fun backupPayload(output: File) = buildJsonObject {
@@ -461,7 +467,15 @@ class ProductionDirectoryIntegrationTest {
             })
             val created = coroutineScope {
                 safeToRemove = false
-                val backup = async(Dispatchers.IO) { execute(create) }
+                // Capture the transport return in its own coroutine, not when the
+                // observing coroutine happens to resume after awaiting cancellation.
+                val backupReturnedAt = AtomicLong(0)
+                val listingReturnedAt = AtomicLong(0)
+                val supersededAt = AtomicLong(0)
+                fun nowNs() = android.os.SystemClock.elapsedRealtimeNanos()
+                val backup = async(Dispatchers.IO) {
+                    execute(create, onReturned = { backupReturnedAt.set(nowNs()) })
+                }
                 try {
                     withTimeout(30_000) {
                         while (true) {
@@ -475,12 +489,21 @@ class ProductionDirectoryIntegrationTest {
                     val listing = if (remoteDirectory != null) listingRequest(remoteDirectory) else listingRequest(if (privileged) small else rows)
                     val superseded = AtomicBoolean(false)
                     val entered = CompletableDeferred<Unit>()
-                    val waiting = async(Dispatchers.IO) { execute(listing) { entered.complete(Unit); superseded.get() } }
+                    val waiting = async(Dispatchers.IO) {
+                        execute(listing, onReturned = { listingReturnedAt.set(nowNs()) }) {
+                            entered.complete(Unit)
+                            superseded.get()
+                        }
+                    }
                     withTimeout(10_000) { entered.await() }
                     assertFalse("Backup must remain active at listing admission", backup.isCompleted)
                     var cancelStart = metrics.now()
                     if (privileged) {
                         assertFalse("Listing must be queued behind active backup", waiting.isCompleted)
+                        assertEquals("Queued listing must not have an active privileged route", "null",
+                            client.progressCancellableJson(listing.requestId))
+                        supersededAt.set(nowNs())
+                        assertEquals("Backup returned before supersession was requested", 0L, backupReturnedAt.get())
                         superseded.set(true)
                     } else {
                         withTimeout(30_000) {
@@ -499,8 +522,24 @@ class ProductionDirectoryIntegrationTest {
                     metrics.elapsed("cancellation_ns", cancelStart)
                     assertEquals("Expected cancelled directory result", BridgeResultStatus.Cancelled, stopped.status)
                     assertTrue(stopped.artifacts.isEmpty())
-                    if (privileged) assertFalse("Queued supersession must return before backup terminates", backup.isCompleted)
-                    withTimeout(120_000) { backup.await() }.also { metrics.elapsed("backup_overlap_ns", overlapStart) }
+                    if (privileged) {
+                        // This is the client-generated cancellation envelope, not a
+                        // native listing result. The queue contract test separately
+                        // verifies that the dispatch callback is never invoked.
+                        assertEquals("Expected client-side dispatch suppression",
+                            "Privileged request cancellation recorded or dispatch suppressed.", stopped.summary)
+                    }
+                    withTimeout(120_000) { backup.await() }.also {
+                        if (privileged) {
+                            val requested = supersededAt.get()
+                            val listingReturned = listingReturnedAt.get()
+                            val backupReturned = backupReturnedAt.get()
+                            assertTrue("Queued supersession must return before backup terminates " +
+                                "(requested_ns=$requested, listing_return_ns=$listingReturned, backup_return_ns=$backupReturned)",
+                                requested > 0 && listingReturned >= requested && backupReturned > listingReturned)
+                        }
+                        metrics.elapsed("backup_overlap_ns", overlapStart)
+                    }
                 } finally {
                     // On an assertion failure wait for the owned backup, not an
                     // unrelated operation. If terminal completion cannot be proven,
@@ -579,7 +618,7 @@ class ProductionDirectoryIntegrationTest {
             "Privileged fixture ownership unverifiable; retain for review"
         }
         val members = requireNotNull(dir.listFiles())
-        // The 128 MiB fixture produces a single archive. Unknown files, links
+        // The bounded fixture produces a single archive. Unknown files, links
         // or partial/split outputs require operator review, not recursive deletion.
         check(members.all { it.name in setOf(marker.name, "isolated.bakery") &&
             it.isFile && !OsConstants.S_ISLNK(Os.lstat(it.path).st_mode) }) {

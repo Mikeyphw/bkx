@@ -1,6 +1,21 @@
 # IQ19–IQ23 — exact ARM64 instrumentation handoff (debug only)
 
-This extends IQ01–IQ18. Hosted x86_64 evidence remains emulator-only. The ARM64 foundation job now stages both debug app/test pairs in `bkx-arm64-device-pairs-<run>-<attempt>`. The existing release and R1 artifacts remain separate. This is not a signed-release candidate. No workflow is dispatched or physical device changed by source implementation.
+This extends IQ01–IQ18. Hosted x86_64 evidence remains emulator-only. The ARM64 foundation workflow stages both debug app/test pairs in `bkx-arm64-device-pairs-<run>-<attempt>`. For the live Drive lane, prefer the explicit permanent REL14 signing option below. The existing release and R1 artifacts remain separate. This is not a signed-release candidate. No workflow is dispatched or physical device changed by source implementation.
+
+## Permanent ARM64 qualification signer (IQ19)
+
+For a dedicated disposable device and live managed Drive authorization, explicitly dispatch the foundation workflow on the exact reviewed qualification branch:
+
+```zsh
+repo=Mikeyphw/bkx
+branch=qualification/stgui13m-partial12
+sha=$(gh api "repos/$repo/git/ref/heads/$branch" --jq .object.sha) &&
+gh workflow run bkx-instrumentation-foundation.yml --repo "$repo" --ref "$branch" -f sign_arm64=true -f expected_sha="$sha"
+```
+
+This uses the existing REL14 repository secrets and public `BKX_SIGNER_SHA256` variable, not a new key. Native compilation and the hosted x86_64 campaign remain key-independent. Only an explicit branch dispatch at attempt 1 with the exact source may use the signing job. The original debug pair artifact is named `bkx-arm64-debug-input-<run>-<attempt>` on this route. A separate signing job re-signs all four ARM64 debug APKs, and an independent no-secret job fetches both immutable artifact archives, validates every APK and pair receipt, compares all non-signature ZIP payload bytes and compression, checks the pinned signer and prints the public SHA-1 for Android OAuth. Only that independent job publishes the final `bkx-arm64-device-pairs-<run>-<attempt>` artifact. A default dispatch without the signing option continues to produce ephemeral debug pairs. Do not use the intermediate artifact as acceptance evidence.
+
+This deliberately extends the REL14 trust boundary to this explicitly selected qualification branch. Repository Actions secrets remain subject to repository writer access; use trusted workflow revisions and independently protect the signing environment. The result is still debuggable, shares the production application ID, and may now be Android-signature-compatible with a permanent release. Never use it to overwrite a permanent installation. The device adapter retains the existing exact-pair admission guard and disposable-device opt-in. Register the printed SHA-1 in Google Auth Platform only if it is not already registered for the existing package identity.
 
 ## Admission and preparation (IQ19)
 

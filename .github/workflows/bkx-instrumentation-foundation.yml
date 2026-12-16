@@ -1,8 +1,18 @@
 # IQ01-IQ04: native compilation and package identity only. No installation or
-# emulator execution, no production signing, and no release publication.
+# emulator execution or release publication. Explicit ARM64 qualification signing
+# is isolated from compilation and hosted x86_64 emulator workflows.
 name: BKX instrumentation native foundation
 on:
   workflow_dispatch:
+    inputs:
+      sign_arm64:
+        description: Re-sign ARM64 debug app/test pairs using the permanent REL14 signer
+        type: boolean
+        default: false
+      expected_sha:
+        description: Exact qualification commit (required with sign_arm64)
+        type: string
+        required: false
   workflow_call:
     inputs:
       hosted_x86_only:
@@ -178,7 +188,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: matrix.abi == 'arm64-v8a'
         with:
-          name: bkx-arm64-device-pairs-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ inputs.sign_arm64 && 'bkx-arm64-debug-input' || 'bkx-arm64-device-pairs' }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/bkx-device-pairs/
           retention-days: 7
           if-no-files-found: error
@@ -187,5 +197,107 @@ jobs:
         with:
           name: bkx-native-foundation-${{ matrix.abi }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/bkx-foundation/
+          retention-days: 7
+          if-no-files-found: error
+
+  sign-arm64-qualification:
+    needs: native-foundation
+    if: ${{ inputs.sign_arm64 == true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    env:
+      EXPECTED_SHA: ${{ inputs.expected_sha }}
+      BKX_SIGNER_SHA256: ${{ vars.BKX_SIGNER_SHA256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # reviewed REL14
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # reviewed REL14
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.2'
+          cache: false
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # reviewed REL14
+        with:
+          packages: 'build-tools;36.0.0'
+          log-accepted-android-sdk-licenses: 'false'
+      - name: Admit exact explicitly requested qualification source
+        run: python3 -I -B scripts/bkx-arm64-qualification-signing.py admit --expected-sha "$EXPECTED_SHA"
+      - name: Run ARM64 signing host contracts before exposing secrets
+        run: python3 -I -B scripts/test-bkx-arm64-qualification-signing.py
+      - name: Recover exact same-run ARM64 debug input
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I -B scripts/bkx-arm64-qualification-signing.py fetch --expected-sha "$EXPECTED_SHA" \
+            --kind debug-input --output "$RUNNER_TEMP/bkx-iq-original"
+      - name: Sign four debug APKs with existing REL14 key
+        env:
+          BKX_KEYSTORE_BASE64: ${{ secrets.BKX_KEYSTORE_BASE64 }}
+          BKX_KEYSTORE_PASSWORD: ${{ secrets.BKX_KEYSTORE_PASSWORD }}
+          BKX_KEY_PASSWORD: ${{ secrets.BKX_KEY_PASSWORD }}
+          BKX_KEY_ALIAS: ${{ secrets.BKX_KEY_ALIAS }}
+        run: |
+          python3 -I -B scripts/bkx-arm64-qualification-signing.py sign --expected-sha "$EXPECTED_SHA" \
+            --input "$RUNNER_TEMP/bkx-iq-original" --output "$RUNNER_TEMP/bkx-iq-signed"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # reviewed REL14
+        with:
+          name: bkx-arm64-signed-intermediate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bkx-iq-signed/
+          retention-days: 7
+          if-no-files-found: error
+  verify-arm64-qualification:
+    needs: [native-foundation, sign-arm64-qualification]
+    if: ${{ inputs.sign_arm64 == true }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    env:
+      EXPECTED_SHA: ${{ inputs.expected_sha }}
+      BKX_SIGNER_SHA256: ${{ vars.BKX_SIGNER_SHA256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # reviewed REL14
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # reviewed REL14
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.2'
+          cache: false
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # reviewed REL14
+        with:
+          packages: 'build-tools;36.0.0'
+          log-accepted-android-sdk-licenses: 'false'
+      - name: Independently recover immutable original and signed artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -I -B scripts/bkx-arm64-qualification-signing.py fetch --expected-sha "$EXPECTED_SHA" \
+            --kind debug-input --output "$RUNNER_TEMP/bkx-iq-original"
+          python3 -I -B scripts/bkx-arm64-qualification-signing.py fetch --expected-sha "$EXPECTED_SHA" \
+            --kind signed-intermediate --output "$RUNNER_TEMP/bkx-iq-signed"
+      - name: Verify permanent signer and unchanged payload independently
+        run: |
+          set -euo pipefail
+          python3 -I -B scripts/bkx-arm64-qualification-signing.py verify --expected-sha "$EXPECTED_SHA" \
+            --input "$RUNNER_TEMP/bkx-iq-original" --output "$RUNNER_TEMP/bkx-iq-signed" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # reviewed REL14
+        with:
+          name: bkx-arm64-device-pairs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bkx-iq-signed/
           retention-days: 7
           if-no-files-found: error

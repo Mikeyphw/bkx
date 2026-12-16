@@ -34,6 +34,9 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.PaddingValues
@@ -717,208 +720,224 @@ fun FilesystemBrowserDialog(
     val browseContent: @Composable () -> Unit = {
         val focusManager = LocalFocusManager.current
         val keyboard = LocalSoftwareKeyboardController.current
-        Column(Modifier.fillMaxSize()) {
-            StoragePickerNavigationBar(
-                navigation = navigation,
-                onBack = historyBack?.let { request -> { navigateHistory(request) } },
-                onForward = historyForward?.let { request -> { navigateHistory(request) } },
-                onOpenHistory = { showHistory = true },
-                historyEnabled = historyEnabled,
-                currentPath = state.currentPath,
-                showHidden = state.showHidden,
-                refreshing = state.catalogRefreshing,
-                onNavigate = { navigate(it) },
-                onEnterPath = { openManualPath() },
-                onToggleHidden = { onEvent(BkxHomeEvent.ToggleFilesystemHidden) },
-                canToggleHidden = StorageDirectoryViewPolicy.canToggleHidden(state),
-                onOpenViewOptions = { showViewOptions = true },
-                onRefreshLocations = { onEvent(BkxHomeEvent.RefreshStorageVolumes(state.requestId)) },
-                favorite = favorite,
-                onOpenFavorites = { locationsRequested = true; openLocationPage(StorageLocationPage.Saved) },
-                onOpenRecent = { locationsRequested = true; openLocationPage(StorageLocationPage.Recent) },
-                onFavorite = {
-                    if (favorite.enabled) favorite.ref?.let { ref ->
-                        if (favorite.pinned) onEvent(BkxHomeEvent.RemoveStorageFavorite(state.requestId, ref))
-                        else pin()
-                    }
-                },
-            )
-            if (state.currentPath.isNotBlank()) {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    OutlinedTextField(value = inlineQuery, onValueChange = { inlineQuery = it.take(256) },
-                        label = { Text(copy.get(R.string.bkx_picker_find_in_this_folder_18374b8)) }, singleLine = true, enabled = !state.basketVerificationPending,
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                        keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus(); keyboard?.hide() }),
-                        modifier = Modifier.weight(1f).testTag("storage-inline-search"))
-                    TextButton(onClick = { showViewOptions = true }, enabled = !state.basketVerificationPending,
-                        modifier = Modifier.testTag("storage-inline-filters")) { Text(copy.get(R.string.bkx_picker_filters_546ebb8)) }
-                }
-                if (inlineQuery.isNotBlank() || viewOptions.filtered) TextButton(onClick = {
-                    clearSearch(); filterName = StorageKindFilter.All.name; persistDisplay()
-                }, enabled = !state.basketVerificationPending, modifier = Modifier.testTag("storage-inline-clear")) { Text(copy.get(R.string.bkx_picker_clear_search_and_filters_c44ecec)) }
-                if (queryPending) Text(copy.get(R.string.bkx_picker_updating_search_353c859), modifier = Modifier.testTag("storage-inline-pending").semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodySmall)
-            }
-            LazyVerticalGrid(
-                columns = when (viewOptions.layout) {
-                    StorageLayout.List -> GridCells.Fixed(1)
-                    StorageLayout.Grid -> GridCells.Adaptive(StoragePickerAccessibilityPolicy.cellWidth(128f, LocalDensity.current.fontScale).dp)
-                    StorageLayout.LargeGrid -> GridCells.Adaptive(StoragePickerAccessibilityPolicy.cellWidth(192f, LocalDensity.current.fontScale).dp)
-                },
-                state = browseScroll,
-                modifier = Modifier.weight(1f).fillMaxWidth().testTag("storage-picker-directory-list"),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-            ) {
-                item(key = "directory-controls", span = { GridItemSpan(maxLineSpan) }) {
-                    Column(Modifier.fillMaxWidth()) {
-                        StorageAccessPolicy.current(state)?.let { access ->
-                            key(state.requestId, state.currentPath) { StorageAccessIndicator(access) }
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val compactChrome = StoragePickerAdaptivePolicy.compactBrowseChrome(maxWidth.value, maxHeight.value, LocalDensity.current.fontScale)
+            Column(Modifier.fillMaxSize()) {
+                StoragePickerNavigationBar(
+                    navigation = navigation,
+                    onBack = historyBack?.let { request -> { navigateHistory(request) } },
+                    onForward = historyForward?.let { request -> { navigateHistory(request) } },
+                    onOpenHistory = { showHistory = true },
+                    historyEnabled = historyEnabled,
+                    forceCompact = compactChrome,
+                    currentPath = state.currentPath,
+                    showHidden = state.showHidden,
+                    refreshing = state.catalogRefreshing,
+                    onNavigate = { navigate(it) },
+                    onEnterPath = { openManualPath() },
+                    onToggleHidden = { onEvent(BkxHomeEvent.ToggleFilesystemHidden) },
+                    canToggleHidden = StorageDirectoryViewPolicy.canToggleHidden(state),
+                    onOpenViewOptions = { showViewOptions = true },
+                    onRefreshLocations = { onEvent(BkxHomeEvent.RefreshStorageVolumes(state.requestId)) },
+                    favorite = favorite,
+                    onOpenFavorites = { locationsRequested = true; openLocationPage(StorageLocationPage.Saved) },
+                    onOpenRecent = { locationsRequested = true; openLocationPage(StorageLocationPage.Recent) },
+                    onFavorite = {
+                        if (favorite.enabled) favorite.ref?.let { ref ->
+                            if (favorite.pinned) onEvent(BkxHomeEvent.RemoveStorageFavorite(state.requestId, ref))
+                            else pin()
                         }
-                        if (!locationsRequested) recoveryControls()
-                        if (batchActive) {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text(copy.get(R.string.bkx_picker_fmt_count_remaining, copy.number(batchEntries.size), copy.number((batchRemaining - batchEntries.size).coerceAtLeast(0))), modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium)
-                                TextButton(onClick = { showBasket = true }, enabled = !state.basketVerificationPending, modifier = Modifier.testTag("storage-basket-review")) { Text(copy.get(R.string.bkx_picker_review_aff0766)) }
+                    },
+                )
+                if (state.currentPath.isNotBlank()) {
+                    val showClear = inlineQuery.isNotBlank() || viewOptions.filtered
+                    val clearLabel = copy.get(R.string.bkx_picker_clear_search_and_filters_c44ecec)
+                    val clearInlineFilters: () -> Unit = {
+                        clearSearch(); filterName = StorageKindFilter.All.name; persistDisplay()
+                    }
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(value = inlineQuery, onValueChange = { inlineQuery = it.take(256) },
+                            label = { Text(copy.get(R.string.bkx_picker_find_in_this_folder_18374b8)) }, singleLine = true, enabled = !state.basketVerificationPending,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus(); keyboard?.hide() }),
+                            modifier = Modifier.weight(1f).testTag("storage-inline-search"))
+                        TextButton(onClick = { showViewOptions = true }, enabled = !state.basketVerificationPending,
+                            modifier = Modifier.testTag("storage-inline-filters")) { Text(copy.get(R.string.bkx_picker_filters_546ebb8)) }
+                        // In a short, wide pane, do not consume a second fixed row
+                        // for Clear. The full action label remains accessible.
+                        if (compactChrome && showClear) TextButton(onClick = clearInlineFilters,
+                            enabled = !state.basketVerificationPending,
+                            modifier = Modifier.heightIn(min = 48.dp).testTag("storage-inline-clear")
+                                .semantics { contentDescription = clearLabel }) { Text(copy.get(R.string.bkx_picker_clear_83b12c2)) }
+                    }
+                    if (!compactChrome && showClear) TextButton(onClick = clearInlineFilters,
+                        enabled = !state.basketVerificationPending, modifier = Modifier.testTag("storage-inline-clear")) { Text(clearLabel) }
+                    if (!compactChrome && queryPending) Text(copy.get(R.string.bkx_picker_updating_search_353c859), modifier = Modifier.testTag("storage-inline-pending").semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodySmall)
+                }
+                LazyVerticalGrid(
+                    columns = when (viewOptions.layout) {
+                        StorageLayout.List -> GridCells.Fixed(1)
+                        StorageLayout.Grid -> GridCells.Adaptive(StoragePickerAccessibilityPolicy.cellWidth(128f, LocalDensity.current.fontScale).dp)
+                        StorageLayout.LargeGrid -> GridCells.Adaptive(StoragePickerAccessibilityPolicy.cellWidth(192f, LocalDensity.current.fontScale).dp)
+                    },
+                    state = browseScroll,
+                    modifier = Modifier.weight(1f).fillMaxWidth().testTag("storage-picker-directory-list"),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    item(key = "directory-controls", span = { GridItemSpan(maxLineSpan) }) {
+                        Column(Modifier.fillMaxWidth()) {
+                            StorageAccessPolicy.current(state)?.let { access ->
+                                key(state.requestId, state.currentPath) { StorageAccessIndicator(access) }
                             }
-                            Text(copy.get(R.string.bkx_picker_select_files_or_folder_checkboxes_tap_a_folder_n_2420d35), style = MaterialTheme.typography.bodySmall)
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                TextButton(onClick = { bulkSelect(false) }, enabled = canBatch && eligibleBatchEntries.isNotEmpty(), modifier = Modifier.weight(1f).testTag("storage-batch-select-visible")) { Text(copy.get(R.string.bkx_picker_select_visible_70f5873)) }
-                                TextButton(onClick = { bulkSelect(true) }, enabled = canBatch && eligibleBatchEntries.isNotEmpty(), modifier = Modifier.weight(1f).testTag("storage-batch-invert-visible")) { Text(copy.get(R.string.bkx_picker_invert_visible_15b3985)) }
+                            if (!locationsRequested) recoveryControls()
+                            if (batchActive) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text(copy.get(R.string.bkx_picker_fmt_count_remaining, copy.number(batchEntries.size), copy.number((batchRemaining - batchEntries.size).coerceAtLeast(0))), modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium)
+                                    TextButton(onClick = { showBasket = true }, enabled = !state.basketVerificationPending, modifier = Modifier.testTag("storage-basket-review")) { Text(copy.get(R.string.bkx_picker_review_aff0766)) }
+                                }
+                                Text(copy.get(R.string.bkx_picker_select_files_or_folder_checkboxes_tap_a_folder_n_2420d35), style = MaterialTheme.typography.bodySmall)
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    TextButton(onClick = { bulkSelect(false) }, enabled = canBatch && eligibleBatchEntries.isNotEmpty(), modifier = Modifier.weight(1f).testTag("storage-batch-select-visible")) { Text(copy.get(R.string.bkx_picker_select_visible_70f5873)) }
+                                    TextButton(onClick = { bulkSelect(true) }, enabled = canBatch && eligibleBatchEntries.isNotEmpty(), modifier = Modifier.weight(1f).testTag("storage-batch-invert-visible")) { Text(copy.get(R.string.bkx_picker_invert_visible_15b3985)) }
+                                }
+                                Text(if (directoryView.more || state.windowStart > 0) copy.get(R.string.bkx_picker_bulk_actions_affect_eligible_loaded_results_only_6af92a0) else copy.get(R.string.bkx_picker_bulk_actions_affect_eligible_displayed_results_o_2a79063), style = MaterialTheme.typography.bodySmall)
+                                bulkSelectionError?.let { Text(copy.error(it), color = MaterialTheme.colorScheme.error, modifier = Modifier.testTag("storage-batch-bulk-error").semantics { liveRegion = LiveRegionMode.Polite }) }
+                                if (state.basketVerificationPending) {
+                                    androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())
+                                    Text(copy.get(R.string.bkx_picker_verifying_selected_sources_3d20a83), modifier = Modifier.testTag("storage-basket-verifying").semantics { liveRegion = LiveRegionMode.Polite })
+                                }
+                                state.basketValidationError?.let { Text(copy.error(it), color = MaterialTheme.colorScheme.error, modifier = Modifier.testTag("storage-basket-error").semantics { liveRegion = LiveRegionMode.Polite }) }
+                            } else if (canBatch && eligibleBatchEntries.isNotEmpty() && recoveryOffer == null) {
+                                TextButton(onClick = { batchMode = true }, modifier = Modifier.testTag("storage-batch-start")) { Text(copy.get(R.string.bkx_picker_select_files_and_folders_d4cf489)) }
                             }
-                            Text(if (directoryView.more || state.windowStart > 0) copy.get(R.string.bkx_picker_bulk_actions_affect_eligible_loaded_results_only_6af92a0) else copy.get(R.string.bkx_picker_bulk_actions_affect_eligible_displayed_results_o_2a79063), style = MaterialTheme.typography.bodySmall)
-                            bulkSelectionError?.let { Text(copy.error(it), color = MaterialTheme.colorScheme.error, modifier = Modifier.testTag("storage-batch-bulk-error").semantics { liveRegion = LiveRegionMode.Polite }) }
-                            if (state.basketVerificationPending) {
+                            storageLibraryError?.let { Text(copy.error(it), color = MaterialTheme.colorScheme.error) }
+                            if (pendingRepair != null) {
+                                Text(copy.get(R.string.bkx_picker_fmt_replacing, pendingRepair.displayName), style = MaterialTheme.typography.labelSmall)
+                                Text(copy.get(R.string.bkx_picker_browse_and_review_a_replacement_folder_normal_so_5559919), style = MaterialTheme.typography.bodySmall)
+                                OutlinedButton(onClick = ::cancelReplacement) { Text(copy.get(R.string.bkx_picker_cancel_replacement_694ab4b)) }
+                            }
+                            if (pendingRepair != null) TextButton(onClick = { pin() }, enabled = storageLibraryReady && currentRef != null && currentRef != pendingRepair && providerAvailable) {
+                                Text(copy.get(R.string.bkx_picker_replace_favorite_with_current_folder_e421088))
+                            }
+                            if (state.listingCurrent && currentRef == null) Text(copy.get(R.string.bkx_picker_favorite_unavailable_until_a_safe_persistent_fol_41e02c4), style = MaterialTheme.typography.bodySmall)
+                            if (storageLibraryReady && currentRef != null && !favorite.pinned && storageLibrary.favorites.size == StorageLibrary.MAX_FAVORITES && pendingRepair == null) {
+                                Text(copy.get(R.string.bkx_picker_favorites_are_full_remove_a_favorite_before_addi_ff7b928), style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+                    if (state.isRemote && state.folderOnly && target.destination) item(key = "new-folder", span = { GridItemSpan(maxLineSpan) }) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedTextField(value = newFolderName, onValueChange = { newFolderName = it }, label = { Text(copy.get(R.string.bkx_picker_new_folder_name_489b9f7)) }, singleLine = true, enabled = resultsAvailable, modifier = Modifier.fillMaxWidth())
+                            OutlinedButton(onClick = { onEvent(BkxHomeEvent.CreateFilesystemFolder(newFolderName)) }, enabled = newFolderName.trim().isNotEmpty() && resultsAvailable, modifier = Modifier.fillMaxWidth()) { Text(copy.get(R.string.bkx_picker_create_folder_here_c9abb08)) }
+                        }
+                    }
+                    item(key = "directory-status", span = { GridItemSpan(maxLineSpan) }) {
+                        Column(Modifier.fillMaxWidth()) {
+                            if (compactChrome && queryPending) Text(copy.get(R.string.bkx_picker_updating_search_353c859), modifier = Modifier.testTag("storage-inline-pending").semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodySmall)
+                            if (scanning) {
+                                Text(copy.get(R.string.bkx_picker_loading_the_whole_folder_ea7d3a0), style = MaterialTheme.typography.titleSmall,
+                                    modifier = Modifier.testTag("storage-full-scan").semantics { liveRegion = LiveRegionMode.Polite })
                                 androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())
-                                Text(copy.get(R.string.bkx_picker_verifying_selected_sources_3d20a83), modifier = Modifier.testTag("storage-basket-verifying").semantics { liveRegion = LiveRegionMode.Polite })
+                                Text(copy.get(R.string.bkx_picker_fmt_loaded_count, copy.number(state.entries.size)),
+                                    style = MaterialTheme.typography.bodySmall)
+                                TextButton(onClick = { scanPaused = true; state.loadingPage?.let { onEvent(BkxHomeEvent.PauseFilesystemPage(it)) } }, modifier = Modifier.testTag("storage-pause-scan")) { Text(copy.get(R.string.bkx_picker_pause_after_current_page_ac6f9b3)) }
                             }
-                            state.basketValidationError?.let { Text(copy.error(it), color = MaterialTheme.colorScheme.error, modifier = Modifier.testTag("storage-basket-error").semantics { liveRegion = LiveRegionMode.Polite }) }
-                        } else if (canBatch && eligibleBatchEntries.isNotEmpty() && recoveryOffer == null) {
-                            TextButton(onClick = { batchMode = true }, modifier = Modifier.testTag("storage-batch-start")) { Text(copy.get(R.string.bkx_picker_select_files_and_folders_d4cf489)) }
-                        }
-                        storageLibraryError?.let { Text(copy.error(it), color = MaterialTheme.colorScheme.error) }
-                        if (pendingRepair != null) {
-                            Text(copy.get(R.string.bkx_picker_fmt_replacing, pendingRepair.displayName), style = MaterialTheme.typography.labelSmall)
-                            Text(copy.get(R.string.bkx_picker_browse_and_review_a_replacement_folder_normal_so_5559919), style = MaterialTheme.typography.bodySmall)
-                            OutlinedButton(onClick = ::cancelReplacement) { Text(copy.get(R.string.bkx_picker_cancel_replacement_694ab4b)) }
-                        }
-                        if (pendingRepair != null) TextButton(onClick = { pin() }, enabled = storageLibraryReady && currentRef != null && currentRef != pendingRepair && providerAvailable) {
-                            Text(copy.get(R.string.bkx_picker_replace_favorite_with_current_folder_e421088))
-                        }
-                        if (state.listingCurrent && currentRef == null) Text(copy.get(R.string.bkx_picker_favorite_unavailable_until_a_safe_persistent_fol_41e02c4), style = MaterialTheme.typography.bodySmall)
-                        if (storageLibraryReady && currentRef != null && !favorite.pinned && storageLibrary.favorites.size == StorageLibrary.MAX_FAVORITES && pendingRepair == null) {
-                            Text(copy.get(R.string.bkx_picker_favorites_are_full_remove_a_favorite_before_addi_ff7b928), style = MaterialTheme.typography.bodySmall)
+                            if (projectionInvalid) Text(copy.get(R.string.bkx_picker_invalid_projection), color = MaterialTheme.colorScheme.error)
+                            if (state.projectionLoading || projecting || (projectionPending && !projectionInvalid && state.error == null)) {
+                                Text(copy.get(R.string.bkx_picker_preparing_search_and_ordering_6982c84), style = MaterialTheme.typography.titleSmall,
+                                    modifier = Modifier.testTag("storage-full-projection").semantics { liveRegion = LiveRegionMode.Polite })
+                                androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())
+                            }
+                            if (state.projectionLoading && state.loading) state.listingSnapshotId?.let { snapshot ->
+                                TextButton(onClick = { onEvent(BkxHomeEvent.PauseFilesystemProjection(state.requestId, snapshot)) },
+                                    modifier = Modifier.testTag("storage-pause-projection")) { Text(copy.get(R.string.bkx_picker_pause_after_current_page_ac6f9b3)) }
+                            }
+                            if (state.projectionPaused) state.listingSnapshotId?.let { snapshot ->
+                                Text(copy.get(R.string.bkx_picker_projection_paused), style = MaterialTheme.typography.bodySmall)
+                                TextButton(onClick = { onEvent(BkxHomeEvent.ResumeFilesystemProjection(state.requestId, snapshot)) },
+                                    enabled = !projectionPending && !projectionInvalid && !queryPending, modifier = Modifier.testTag("storage-resume-projection")) {
+                                    Text(copy.get(R.string.bkx_picker_resume_projection))
+                                }
+                            }
+                            if (!state.projectionPaused && !scanning && !projecting && !queryPending && (!projectionPending || state.error != null)) StorageListingStatusPanel(listingStatus) { action ->
+                                when (action) {
+                                    StorageListingAction.None -> Unit
+                                    StorageListingAction.ChooseLocation -> {
+                                        locationsRequested = true
+                                        openLocationPage(StorageLocationPage.Main)
+                                    }
+                                    StorageListingAction.RetryListing -> navigate(state.currentPath)
+                                    StorageListingAction.RefreshLocations -> {
+                                        locationsRequested = true
+                                        openLocationPage(StorageLocationPage.Main)
+                                        onEvent(BkxHomeEvent.RefreshStorageVolumes(state.requestId))
+                                    }
+                                    StorageListingAction.ClearFilter -> {
+                                        clearSearch()
+                                        filterName = StorageKindFilter.All.name
+                                        persistDisplay()
+                                    }
+                                }
+                            }
+                            if (resultsAvailable) {
+                                if (state.legacyWindowed) {
+                                    Text(copy.get(R.string.bkx_picker_legacy_directory_limit),
+                                        color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier.testTag("storage-legacy-directory-limit").semantics { liveRegion = LiveRegionMode.Polite })
+                                    if (state.windowStart > 0) TextButton(onClick = { navigate(state.currentPath) },
+                                        enabled = !state.basketVerificationPending, modifier = Modifier.testTag("storage-legacy-restart")) {
+                                        Text(copy.get(R.string.bkx_picker_legacy_restart))
+                                    }
+                                } else if (!backendIndexed && viewOptions.requiresCompleteListing && directoryView.more) {
+                                    Text(copy.get(R.string.bkx_picker_incomplete_results_ordering_may_change_after_mor_6cd5f04), style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier.testTag("storage-incomplete-results"))
+                                    TextButton(onClick = { scanPaused = false }, modifier = Modifier.testTag("storage-resume-scan")) { Text(copy.get(R.string.bkx_picker_resume_loading_all_entries_b915501)) }
+                                }
+                                if (backendIndexed && state.previousWindowRequest() != null) TextButton(
+                                    onClick = { state.previousWindowRequest()?.let { onEvent(BkxHomeEvent.LoadFilesystemPage(it)) } },
+                                    enabled = !state.basketVerificationPending, modifier = Modifier.testTag("storage-previous-window")) {
+                                    Text(copy.get(R.string.bkx_picker_previous_window))
+                                }
+                                Text(copy.directorySummary(directoryView), style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("storage-view-summary").semantics { liveRegion = LiveRegionMode.Polite })
+                                if (viewOptions.customized) {
+                                        Text(buildList {
+                                            if (query.isNotBlank()) add(copy.get(R.string.bkx_picker_fmt_find, query))
+                                            if (viewOptions.filter != StorageKindFilter.All) add(copy.fixed(viewOptions.filter.label))
+                                            addAll(copy.advancedSummary(viewOptions.advanced))
+                                            if (viewOptions.sort != StorageSort.Listing) add(copy.fixed(viewOptions.sort.label) + if (descending) " ↓" else " ↑")
+                                            if (foldersFirst) add(copy.get(R.string.bkx_picker_folders_first_6f94fb6))
+                                        }.joinToString(" · "), style = MaterialTheme.typography.bodySmall, maxLines = 2,
+                                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                                    TextButton(onClick = { showViewOptions = true }) { Text(copy.get(R.string.bkx_picker_edit_view_options_89f0fa4)) }
+                                }
+                            }
+                            if (resultsAvailable && target.destination) state.selectionIssue?.let { Text(copy.fixed(it), color = MaterialTheme.colorScheme.error) }
                         }
                     }
-                }
-                if (state.isRemote && state.folderOnly && target.destination) item(key = "new-folder", span = { GridItemSpan(maxLineSpan) }) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        OutlinedTextField(value = newFolderName, onValueChange = { newFolderName = it }, label = { Text(copy.get(R.string.bkx_picker_new_folder_name_489b9f7)) }, singleLine = true, enabled = resultsAvailable, modifier = Modifier.fillMaxWidth())
-                        OutlinedButton(onClick = { onEvent(BkxHomeEvent.CreateFilesystemFolder(newFolderName)) }, enabled = newFolderName.trim().isNotEmpty() && resultsAvailable, modifier = Modifier.fillMaxWidth()) { Text(copy.get(R.string.bkx_picker_create_folder_here_c9abb08)) }
+                    if (resultsAvailable || retainOrdinaryRows) itemsIndexed(if (retainOrdinaryRows) state.entries else directoryView.entries, key = { index, entry ->
+                        if (state.uniqueEntry(entry.path) != null) "entry:${entry.path}" else "ambiguous:$index:${entry.path}"
+                    }) { _, entry ->
+                        StorageDirectoryEntryRow(entry, state, onNavigate = ::navigate,
+                            onChoose = { if (pendingRepair == null) onEvent(BkxHomeEvent.SelectFilesystemPath(it, false)) },
+                            selectionEnabled = pendingRepair == null,
+                            layout = viewOptions.layout,
+                            showMetadata = viewOptions.metadata,
+                            thumbnailLoader = thumbnailLoader,
+                            batchMode = batchActive,
+                            batchEligible = !state.basketVerificationPending && (NativeSelectionBasket.identity(entry.path) in selectedKeys ||
+                                (entry in eligibleBatchEntries && batchEntries.size < batchRemaining)),
+                            checked = NativeSelectionBasket.identity(entry.path) in selectedKeys,
+                            onToggle = {
+                                if (batchActive && !state.basketVerificationPending && (entry in eligibleBatchEntries || NativeSelectionBasket.identity(entry.path) in selectedKeys)) {
+                                    updateBasket { NativeSelectionBasket.toggle(batchEntries, entry, batchRemaining) { it.path } }
+                                }
+                            })
                     }
-                }
-                item(key = "directory-status", span = { GridItemSpan(maxLineSpan) }) {
-                    Column(Modifier.fillMaxWidth()) {
-                        if (scanning) {
-                            Text(copy.get(R.string.bkx_picker_loading_the_whole_folder_ea7d3a0), style = MaterialTheme.typography.titleSmall,
-                                modifier = Modifier.testTag("storage-full-scan").semantics { liveRegion = LiveRegionMode.Polite })
-                            androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())
-                            Text(copy.get(R.string.bkx_picker_fmt_loaded_count, copy.number(state.entries.size)),
-                                style = MaterialTheme.typography.bodySmall)
-                            TextButton(onClick = { scanPaused = true; state.loadingPage?.let { onEvent(BkxHomeEvent.PauseFilesystemPage(it)) } }, modifier = Modifier.testTag("storage-pause-scan")) { Text(copy.get(R.string.bkx_picker_pause_after_current_page_ac6f9b3)) }
-                        }
-                        if (projectionInvalid) Text(copy.get(R.string.bkx_picker_invalid_projection), color = MaterialTheme.colorScheme.error)
-                        if (state.projectionLoading || projecting || (projectionPending && !projectionInvalid && state.error == null)) {
-                            Text(copy.get(R.string.bkx_picker_preparing_search_and_ordering_6982c84), style = MaterialTheme.typography.titleSmall,
-                                modifier = Modifier.testTag("storage-full-projection").semantics { liveRegion = LiveRegionMode.Polite })
-                            androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth())
-                        }
-                        if (state.projectionLoading && state.loading) state.listingSnapshotId?.let { snapshot ->
-                            TextButton(onClick = { onEvent(BkxHomeEvent.PauseFilesystemProjection(state.requestId, snapshot)) },
-                                modifier = Modifier.testTag("storage-pause-projection")) { Text(copy.get(R.string.bkx_picker_pause_after_current_page_ac6f9b3)) }
-                        }
-                        if (state.projectionPaused) state.listingSnapshotId?.let { snapshot ->
-                            Text(copy.get(R.string.bkx_picker_projection_paused), style = MaterialTheme.typography.bodySmall)
-                            TextButton(onClick = { onEvent(BkxHomeEvent.ResumeFilesystemProjection(state.requestId, snapshot)) },
-                                enabled = !projectionPending && !projectionInvalid && !queryPending, modifier = Modifier.testTag("storage-resume-projection")) {
-                                Text(copy.get(R.string.bkx_picker_resume_projection))
-                            }
-                        }
-                        if (!state.projectionPaused && !scanning && !projecting && !queryPending && (!projectionPending || state.error != null)) StorageListingStatusPanel(listingStatus) { action ->
-                            when (action) {
-                                StorageListingAction.None -> Unit
-                                StorageListingAction.ChooseLocation -> {
-                                    locationsRequested = true
-                                    openLocationPage(StorageLocationPage.Main)
-                                }
-                                StorageListingAction.RetryListing -> navigate(state.currentPath)
-                                StorageListingAction.RefreshLocations -> {
-                                    locationsRequested = true
-                                    openLocationPage(StorageLocationPage.Main)
-                                    onEvent(BkxHomeEvent.RefreshStorageVolumes(state.requestId))
-                                }
-                                StorageListingAction.ClearFilter -> {
-                                    clearSearch()
-                                    filterName = StorageKindFilter.All.name
-                                    persistDisplay()
-                                }
-                            }
-                        }
-                        if (resultsAvailable) {
-                            if (state.legacyWindowed) {
-                                Text(copy.get(R.string.bkx_picker_legacy_directory_limit),
-                                    color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall,
-                                    modifier = Modifier.testTag("storage-legacy-directory-limit").semantics { liveRegion = LiveRegionMode.Polite })
-                                if (state.windowStart > 0) TextButton(onClick = { navigate(state.currentPath) },
-                                    enabled = !state.basketVerificationPending, modifier = Modifier.testTag("storage-legacy-restart")) {
-                                    Text(copy.get(R.string.bkx_picker_legacy_restart))
-                                }
-                            } else if (!backendIndexed && viewOptions.requiresCompleteListing && directoryView.more) {
-                                Text(copy.get(R.string.bkx_picker_incomplete_results_ordering_may_change_after_mor_6cd5f04), style = MaterialTheme.typography.bodySmall,
-                                    modifier = Modifier.testTag("storage-incomplete-results"))
-                                TextButton(onClick = { scanPaused = false }, modifier = Modifier.testTag("storage-resume-scan")) { Text(copy.get(R.string.bkx_picker_resume_loading_all_entries_b915501)) }
-                            }
-                            if (backendIndexed && state.previousWindowRequest() != null) TextButton(
-                                onClick = { state.previousWindowRequest()?.let { onEvent(BkxHomeEvent.LoadFilesystemPage(it)) } },
-                                enabled = !state.basketVerificationPending, modifier = Modifier.testTag("storage-previous-window")) {
-                                Text(copy.get(R.string.bkx_picker_previous_window))
-                            }
-                            Text(copy.directorySummary(directoryView), style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("storage-view-summary").semantics { liveRegion = LiveRegionMode.Polite })
-                            if (viewOptions.customized) {
-                                    Text(buildList {
-                                        if (query.isNotBlank()) add(copy.get(R.string.bkx_picker_fmt_find, query))
-                                        if (viewOptions.filter != StorageKindFilter.All) add(copy.fixed(viewOptions.filter.label))
-                                        addAll(copy.advancedSummary(viewOptions.advanced))
-                                        if (viewOptions.sort != StorageSort.Listing) add(copy.fixed(viewOptions.sort.label) + if (descending) " ↓" else " ↑")
-                                        if (foldersFirst) add(copy.get(R.string.bkx_picker_folders_first_6f94fb6))
-                                    }.joinToString(" · "), style = MaterialTheme.typography.bodySmall, maxLines = 2,
-                                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-                                TextButton(onClick = { showViewOptions = true }) { Text(copy.get(R.string.bkx_picker_edit_view_options_89f0fa4)) }
-                            }
-                        }
-                        if (resultsAvailable && target.destination) state.selectionIssue?.let { Text(copy.fixed(it), color = MaterialTheme.colorScheme.error) }
+                    if (resultsAvailable && directoryView.more && (backendIndexed || state.legacyWindowed || !viewOptions.requiresCompleteListing)) item(key = "directory-more", span = { GridItemSpan(maxLineSpan) }) {
+                        OutlinedButton(onClick = { state.nextPageRequest()?.let { onEvent(BkxHomeEvent.LoadFilesystemPage(it)) } },
+                            enabled = !state.basketVerificationPending && state.nextPageRequest() != null, modifier = Modifier.fillMaxWidth().testTag("storage-load-more")) { Text(copy.get(R.string.bkx_picker_load_more_entries_2c1c660)) }
                     }
-                }
-                if (resultsAvailable || retainOrdinaryRows) itemsIndexed(if (retainOrdinaryRows) state.entries else directoryView.entries, key = { index, entry ->
-                    if (state.uniqueEntry(entry.path) != null) "entry:${entry.path}" else "ambiguous:$index:${entry.path}"
-                }) { _, entry ->
-                    StorageDirectoryEntryRow(entry, state, onNavigate = ::navigate,
-                        onChoose = { if (pendingRepair == null) onEvent(BkxHomeEvent.SelectFilesystemPath(it, false)) },
-                        selectionEnabled = pendingRepair == null,
-                        layout = viewOptions.layout,
-                        showMetadata = viewOptions.metadata,
-                        thumbnailLoader = thumbnailLoader,
-                        batchMode = batchActive,
-                        batchEligible = !state.basketVerificationPending && (NativeSelectionBasket.identity(entry.path) in selectedKeys ||
-                            (entry in eligibleBatchEntries && batchEntries.size < batchRemaining)),
-                        checked = NativeSelectionBasket.identity(entry.path) in selectedKeys,
-                        onToggle = {
-                            if (batchActive && !state.basketVerificationPending && (entry in eligibleBatchEntries || NativeSelectionBasket.identity(entry.path) in selectedKeys)) {
-                                updateBasket { NativeSelectionBasket.toggle(batchEntries, entry, batchRemaining) { it.path } }
-                            }
-                        })
-                }
-                if (resultsAvailable && directoryView.more && (backendIndexed || state.legacyWindowed || !viewOptions.requiresCompleteListing)) item(key = "directory-more", span = { GridItemSpan(maxLineSpan) }) {
-                    OutlinedButton(onClick = { state.nextPageRequest()?.let { onEvent(BkxHomeEvent.LoadFilesystemPage(it)) } },
-                        enabled = !state.basketVerificationPending && state.nextPageRequest() != null, modifier = Modifier.fillMaxWidth().testTag("storage-load-more")) { Text(copy.get(R.string.bkx_picker_load_more_entries_2c1c660)) }
                 }
             }
         }

@@ -69,6 +69,7 @@ internal fun StoragePickerNavigationBar(
     onForward: (() -> Unit)? = null,
     onOpenHistory: (() -> Unit)? = null,
     historyEnabled: Boolean = true,
+    forceCompact: Boolean = false,
 ) {
     val copy = storageText()
     val crumbs = navigation.breadcrumbs
@@ -79,7 +80,7 @@ internal fun StoragePickerNavigationBar(
     }
     BoxWithConstraints(Modifier.fillMaxWidth().testTag("storage-picker-navigation")) {
         val fontScale = LocalDensity.current.fontScale
-        val compactHeight = StoragePickerAdaptivePolicy.compactNavigation(maxWidth.value, maxHeight.value, fontScale)
+        val compactHeight = forceCompact || StoragePickerAdaptivePolicy.compactNavigation(maxWidth.value, maxHeight.value, fontScale)
         val showHistoryButtons = !compactHeight && maxWidth.value >= 440f * fontScale.coerceAtLeast(1f)
         Column(Modifier.fillMaxWidth()) {
             Row(

@@ -8,7 +8,8 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.ComposeTimeoutException
@@ -86,6 +87,27 @@ class ProductionDirectoryComposeInstrumentationTest {
                     throw AssertionError("Directory convergence failed: targetMatched=${observed.currentPath == path}, current=${observed.listingCurrent}, loading=${observed.loading}, projectionLoading=${observed.projectionLoading}, total=${observed.listingTotal}, projected=${observed.listingProjection.isNotEmpty()}, hasError=${observed.error != null}", exc)
                 }
             }
+            // Real clipped geometry, not merely the presence of a composed lazy item.
+            // Wait for the dialog/IME layout to settle before the one exact keyed scroll.
+            val density = context.resources.displayMetrics.density
+            fun revealEntry(path: String) {
+                val listTag = "storage-picker-directory-list"
+                val entryTag = "storage-entry:$path"
+                fun heightPx(tag: String): Float =
+                    composeRule.onAllNodesWithTag(tag).fetchSemanticsNodes().singleOrNull()?.boundsInRoot?.height ?: 0f
+                try {
+                    composeRule.waitUntil(timeoutMillis = 10_000) { heightPx(listTag) >= 64f * density - 1f }
+                } catch (exc: ComposeTimeoutException) {
+                    throw AssertionError("Directory viewport too short after IME dismissal: heightPx=${heightPx(listTag)}, requiredDp=64", exc)
+                }
+                composeRule.onNodeWithTag(listTag).performScrollToKey("entry:$path")
+                try {
+                    composeRule.waitUntil(timeoutMillis = 10_000) { heightPx(entryTag) >= 48f * density - 1f }
+                } catch (exc: ComposeTimeoutException) {
+                    throw AssertionError("Directory row did not become reachable: viewportPx=${heightPx(listTag)}, rowPx=${heightPx(entryTag)}, requiredDp=48", exc)
+                }
+                composeRule.onNodeWithTag(entryTag).assertIsDisplayed()
+            }
             waitFor(fixture.path, 552, false)
             metrics.elapsed("first_page_ns", initialStart)
             assertTrue(active.state.value.filesystemBrowser.nextPageRequest() != null)
@@ -98,23 +120,21 @@ class ProductionDirectoryComposeInstrumentationTest {
             assertEquals(listOf(match.path), active.state.value.filesystemBrowser.entries.map { it.path })
             metrics.elapsed("search_ns", searchStart)
             val scrollStart = metrics.now()
-            composeRule.onNodeWithTag("storage-picker-directory-list").performScrollToIndex(2)
-            composeRule.onNodeWithTag("storage-entry:${match.path}").assertIsDisplayed()
+            revealEntry(match.path)
             metrics.elapsed("scroll_to_result_ns", scrollStart)
-            composeRule.onNodeWithTag("storage-inline-clear").performClick()
+            composeRule.onNodeWithTag("storage-inline-clear").assertIsDisplayed().performClick()
             waitFor(fixture.path, 552, false)
             composeRule.onNodeWithTag("storage-inline-search").performTextInput("nested-folder")
             waitFor(fixture.path, 1, true)
             composeRule.onNodeWithTag("storage-inline-search").performImeAction()
-            composeRule.onNodeWithTag("storage-picker-directory-list").performScrollToIndex(2)
+            revealEntry(nested.path)
             val navigationStart = metrics.now()
             composeRule.onNodeWithTag("storage-entry:${nested.path}").assertIsDisplayed().performClick()
             waitFor(nested.path, 1, false)
             metrics.elapsed("navigation_ns", navigationStart)
             assertEquals(listOf("child.txt"), active.state.value.filesystemBrowser.entries.map { it.name })
-            composeRule.onNodeWithTag("storage-picker-directory-list").performScrollToIndex(2)
-            composeRule.onNodeWithTag("storage-entry:${nested.resolve("child.txt").path}").assertIsDisplayed()
-            composeRule.onNodeWithTag("storage-picker-cancel").performClick()
+            revealEntry(nested.resolve("child.txt").path)
+            composeRule.onNodeWithTag("storage-picker-cancel").assertIsDisplayed().performClick()
             composeRule.waitUntil(timeoutMillis = 5_000) { !active.state.value.filesystemBrowser.open }
             metrics.finish()
         } finally {

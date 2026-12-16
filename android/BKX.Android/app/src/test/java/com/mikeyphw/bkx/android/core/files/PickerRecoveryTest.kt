@@ -24,6 +24,22 @@ class PickerRecoveryTest {
         check(PickerRecoveryCodec.draftKey("draft") == PickerRecoveryCodec.draftKey("draft"))
         check(PickerRecoveryCodec.draftKey("draft") != PickerRecoveryCodec.draftKey("another"))
     }
+    @Test fun preferenceEnvelopeSurvivesXmlIndentationAndPreservesLegacyReads() {
+        val raw = PickerRecoveryCodec.encode(record)
+        val stored = PickerRecoveryCodec.encodeStored(record)
+        check(stored.startsWith("2:") && stored.none { it.isWhitespace() })
+        check(PickerRecoveryCodec.decodeStored(stored, now) == record)
+        check(PickerRecoveryCodec.decodeStored(raw, now) == record)
+        check(PickerRecoveryCodec.decode(raw + "    ", now) == null)
+        check(PickerRecoveryCodec.decodeStored(raw + "    ", now) == record)
+        for (bad in listOf(raw + " ", raw + "\t", raw + "    \n", raw + "     ", stored + " ",
+            stored + "=", "2:", "3:" + stored.drop(2), "2:/w==", "2:" + "A".repeat(PickerRecoveryCodec.MAX_STORED_CHARS))) {
+            check(PickerRecoveryCodec.decodeStored(bad, now) == null)
+        }
+        check(PickerRecoveryCodec.decodeStored(stored, now - 1) == null)
+        check(PickerRecoveryCodec.decodeStored(stored, now + PickerRecoveryCodec.MAX_AGE_MS + 1) == null)
+        check(PickerRecoveryCodec.encodeStored(PickerRecoveryCodec.decodeStored(raw + "    ", now)!!) == stored)
+    }
     @Test fun expiresAndRejectsClockRollback() {
         val encoded = PickerRecoveryCodec.encode(record)
         check(PickerRecoveryCodec.decode(encoded, now + PickerRecoveryCodec.MAX_AGE_MS) == record)

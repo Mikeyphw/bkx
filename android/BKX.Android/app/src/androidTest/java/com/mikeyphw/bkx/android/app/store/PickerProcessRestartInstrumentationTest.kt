@@ -21,6 +21,8 @@ class PickerProcessRestartInstrumentationTest {
     }
     private val name = "bkx-iq-process-restart"
     private val metadataName = "$name-meta"
+    private fun digest(value: String): String = java.security.MessageDigest.getInstance("SHA-256")
+        .digest(value.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it.toInt() and 255) }
     private fun record(nonce: String, timestamp: Long) = PickerInterruptedSession(
         "iq-$nonce", PickerRecoveryCodec.draftKey(nonce), timestamp, "/sdcard/Download",
         listOf(PickerRecoveredSource("/sdcard/Download/iq-synthetic.txt", false, 1, 2)),
@@ -36,10 +38,12 @@ class PickerProcessRestartInstrumentationTest {
         val expected = record(nonce, timestamp)
         val store = SharedPreferencesPickerStore(context, name)
         check(store.saveInterruptedDurably(expected)) { "Durable picker recovery write refused" }
-        check(prefs.getString("interrupted", null) == PickerRecoveryCodec.encode(expected)) { "Prepared record bytes differ" }
+        val encoded = PickerRecoveryCodec.encodeStored(expected)
+        check(prefs.getString("interrupted", null) == encoded) { "Prepared record bytes differ" }
         check(store.interrupted() == expected) { "Prepared picker recovery cannot decode" }
         check(meta.edit().putString("nonce", nonce).putString("process", processToken)
-            .putInt("pid", android.os.Process.myPid()).putLong("timestamp", timestamp).commit())
+            .putInt("pid", android.os.Process.myPid()).putLong("timestamp", timestamp)
+            .putString("recordSha256", digest(encoded)).commit())
     }
 
     @Test fun verifyRecoveryAfterProcessRestart() {
@@ -56,7 +60,13 @@ class PickerProcessRestartInstrumentationTest {
             val store = SharedPreferencesPickerStore(context, name)
             val expected = record(nonce, timestamp)
             val raw = context.getSharedPreferences(name, Context.MODE_PRIVATE).getString("interrupted", null)
-            check(raw == PickerRecoveryCodec.encode(expected)) { "Durable picker record bytes missing or changed" }
+            checkNotNull(raw) { "Durable picker record missing after restart" }
+            val encoded = PickerRecoveryCodec.encodeStored(expected)
+            val expectedDigest = requireNotNull(meta.getString("recordSha256", null))
+            check(expectedDigest == digest(encoded)) { "Prepared record digest mismatch" }
+            check(raw == encoded && digest(raw) == expectedDigest) {
+                "Durable picker record changed after restart: expectedLength=${encoded.length}, observedLength=${raw.length}, observedSha256=${digest(raw)}"
+            }
             val now = System.currentTimeMillis()
             check(now >= timestamp && now - timestamp <= PickerRecoveryCodec.MAX_AGE_MS) { "Synthetic recovery clock outside validity window" }
             check(store.interrupted() == expected) { "Persisted picker record failed recovery decoding" }

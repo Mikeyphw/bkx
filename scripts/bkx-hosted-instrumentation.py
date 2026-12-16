@@ -401,6 +401,10 @@ class ProfileMismatch(ValueError):
     """A recognized configuration mismatch, never an ADB transport failure."""
 
 
+class RotationMismatch(ProfileMismatch):
+    """Known rotation-state restoration, not malformed or failed readback."""
+
+
 def profile_observation(profile, api=36):
     cfg=PROFILES[profile]
     def shell(*args):
@@ -416,29 +420,37 @@ def profile_observation(profile, api=36):
     match(f"Override density: {cfg['density']}" in shell('wm','density').splitlines(),'Density')
     font=shell('settings','get','system','font_scale')
     match(font==cfg['font'],'Font')
-    match(shell('settings','get','system','accelerometer_rotation')=='0','Rotation lock')
-    match(shell('settings','get','system','user_rotation')==str(cfg['rotation']),'Rotation')
-    if api>=36:
-        match(shell('wm','user-rotation')==f"lock {cfg['rotation']}",'WindowManager rotation lock')
     night=shell('cmd','uimode','night')
     mode=re.fullmatch(r'Night mode: (yes|no|auto|custom_schedule|custom_bedtime|unknown)',night)
     match(mode is not None and mode[1]==cfg['night'],'Theme',f"expected={cfg['night']} observed={mode[1] if mode else 'unrecognized'}")
+    # Read and validate every field before allowing a rotation-only repair.
+    sensor=shell('settings','get','system','accelerometer_rotation')
+    user=shell('settings','get','system','user_rotation')
+    wm=shell('wm','user-rotation') if api>=36 else None
+    require(sensor in ('0','1') and user in ('0','1','2','3') and
+            (wm is None or re.fullmatch(r'(?:free|lock [0-3])',wm) is not None), 'Malformed rotation readback')
+    if sensor!='0' or user!=str(cfg['rotation']) or (wm is not None and wm!=f"lock {cfg['rotation']}"):
+        raise RotationMismatch(f"Rotation readback mismatch (sensor={sensor}, user={user}, wm={wm})")
     return dict(cfg)
 
 
-def request_profile_lock(profile, api):
+def request_rotation_lock(profile, api):
     cfg=PROFILES[profile]
     for args in [('settings','put','system','accelerometer_rotation','0'),
                  ('settings','put','system','user_rotation',str(cfg['rotation']))]:
         adb('shell',*args,timeout=10)
     if api>=36:
         adb('shell','wm','user-rotation','lock',str(cfg['rotation']),timeout=10)
-    adb('shell','cmd','uimode','night',cfg['night'],timeout=10)
+
+
+def request_profile_lock(profile, api):
+    request_rotation_lock(profile,api)
+    adb('shell','cmd','uimode','night',PROFILES[profile]['night'],timeout=10)
 
 
 def settle_profile(profile, api, *, reassert=False):
     # HookLab's stable-sample approach: repair only requested settings, before
-    # executing a test. Post-test checks observe without mutating the environment.
+    # executing a test. Post-test convergence is controlled separately below.
     deadline=time.monotonic()+30
     stable=0
     last=ProfileMismatch('Configuration did not converge')
@@ -456,6 +468,45 @@ def settle_profile(profile, api, *, reassert=False):
         if time.monotonic()>=deadline: break
         time.sleep(.25)
     raise last
+
+
+def restore_profile_after_session(profile, api):
+    # UiAutomation may restore rotation on disconnect. The test has already
+    # passed; re-establish ONLY the exact host-owned landscape lock between
+    # sessions. Never rerun a test, repair a different setting or mask ADB errors.
+    try:
+        settle_profile(profile,api)
+        return False
+    except RotationMismatch:
+        if profile!='landscape' or api<36: raise
+        try:
+            profile_observation(profile,api)
+        except RotationMismatch:
+            request_rotation_lock(profile,api)
+            settle_profile(profile,api)
+            return True
+        settle_profile(profile,api)
+        return False
+
+
+def restart_storage_witness():
+    # Read only the two synthetic fixture files as the test-only package UID.
+    # Do not export contents; a missing file or malformed digest is a failure.
+    result={}
+    for key,name in (('record','bkx-iq-process-restart'),('metadata','bkx-iq-process-restart-meta')):
+        path=f'shared_prefs/{name}.xml'
+        p=adb('shell','run-as',PACKAGE,'sha256sum',path,timeout=10)
+        fields=p.stdout.strip().split()
+        require(not p.stderr.strip() and len(fields)==2 and fields[1]==path and
+                re.fullmatch(r'[0-9a-f]{64}',fields[0]) is not None,f'Restart storage witness invalid: {key}')
+        result[key]=fields[0]
+    return result
+
+
+def verify_restart_storage(before,after):
+    require(isinstance(before,dict) and set(before)=={'record','metadata'} and
+            all(isinstance(v,str) and re.fullmatch(r'[0-9a-f]{64}',v) for v in before.values()) and
+            before==after,'Missing or changed durable restart storage witness')
 
 
 def configure_profile(profile, api=36):
@@ -560,6 +611,8 @@ def run_case(folder, out, edition, bind, tools, campaign="foundation", case=None
                         stage = 'process-restart'
                         adb('shell','am','force-stop',PACKAGE)
                         state['restart_absence_samples']=await_process_absence()
+                        state['restart_storage_after']=restart_storage_witness()
+                        verify_restart_storage(state.get('restart_storage_before'),state['restart_storage_after'])
                 if test in METRICS:
                     adb('shell','run-as',PACKAGE,'rm','-f','files/bkx-iq-metrics.json')
                     args += ['-e','bkxIqNonce',nonce_for(case,test)]
@@ -582,6 +635,9 @@ def run_case(folder, out, edition, bind, tools, campaign="foundation", case=None
             if case:
                 record['wall_ns']=elapsed
                 record['runner_us']=runner_time(raw)
+                if test==RESTART_ROSTER[0]:
+                    stage = 'restart-storage-prepared'
+                    state['restart_storage_before']=restart_storage_witness()
                 if test in METRICS:
                     metric=adb('exec-out','run-as',PACKAGE,'cat','files/bkx-iq-metrics.json').stdout
                     require(len(metric.encode())<=65536,'Oversize measurement')
@@ -589,6 +645,10 @@ def run_case(folder, out, edition, bind, tools, campaign="foundation", case=None
                     path.write_text(metric)
                     metric_receipt(load(path),case,test)
                     record['metrics_sha256']=sha(path)
+            if case:
+                stage = 'post-test-profile'
+                require(target() == state['device'],'Device identity changed after instrumentation')
+                record['rotation_reasserted']=restore_profile_after_session(case['profile'],case['api'])
             stage = 'installed-identity'
             observe()
         state['installed_after'] = observe()
@@ -650,7 +710,8 @@ def verify(folder,out,edition,bind,campaign="foundation",case=None):
         require(s.get('profile_before')==PROFILES[case['profile']]==s.get('profile_after'),'Profile evidence mismatch')
         if RESTART_ROSTER[1] in roster:
             require(type(s.get('restart_absence_samples')) is int and s['restart_absence_samples']==2,'Missing stable process-absence witness')
-        else: require('restart_absence_samples' not in s,'Unexpected process-absence witness')
+            verify_restart_storage(s.get('restart_storage_before'),s.get('restart_storage_after'))
+        else: require(not any(k in s for k in ('restart_absence_samples','restart_storage_before','restart_storage_after')),'Unexpected restart witness')
     else: require('matrix_case' not in s,'Matrix receipt cannot satisfy nonmatrix campaign')
     d = s['device']
     require(all(d.get(k)==v for k,v in {'serial':SERIAL,'api':case['api'] if case else 36,'abi':'x86_64','emulator':True,'shell_uid':2000}.items()) and
@@ -666,7 +727,9 @@ def verify(folder,out,edition,bind,campaign="foundation",case=None):
             record=s['tests'][i]
             wall=record.get('wall_ns')
             require(type(wall) is int and 0<wall<=190000000000,'Invalid wall duration')
-            expected_record.update(wall_ns=wall,runner_us=runner_time(raw))
+            rotation_reasserted=record.get('rotation_reasserted')
+            require(type(rotation_reasserted) is bool and (not rotation_reasserted or case['profile']=='landscape' and case['api']>=36),'Invalid session rotation witness')
+            expected_record.update(wall_ns=wall,runner_us=runner_time(raw),rotation_reasserted=rotation_reasserted)
             observation={'test_id':test,'wall_ns':wall,'runner_us':expected_record['runner_us']}
             if test in METRICS:
                 metric_path=regular(out/f'metrics-{i+1}.json',65536)

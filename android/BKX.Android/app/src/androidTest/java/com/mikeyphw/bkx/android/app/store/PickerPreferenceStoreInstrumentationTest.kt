@@ -22,8 +22,15 @@ class PickerPreferenceStoreInstrumentationTest {
                 "/sdcard/Download", listOf(PickerRecoveredSource("/sdcard/Download/a", false, 1, 2)))
             check(first.saveInterrupted(record))
             check(second.interrupted() == record)
+            val prefs = context.getSharedPreferences(name, Context.MODE_PRIVATE)
+            check(prefs.getString("interrupted", null) == PickerRecoveryCodec.encodeStored(record))
+            // Reproduce the exact legacy XML indentation suffix. The next legitimate
+            // owner-bound write must publish the new storage envelope.
+            check(prefs.edit().putString("interrupted", PickerRecoveryCodec.encode(record) + "    ").commit())
+            check(second.interrupted() == record)
             val next = record.copy(owner = "new")
             check(second.saveInterrupted(next, "old"))
+            check(prefs.getString("interrupted", null) == PickerRecoveryCodec.encodeStored(next))
             first.clearInterrupted("old")
             check(first.interrupted() == next)
             check(!first.saveInterrupted(record))

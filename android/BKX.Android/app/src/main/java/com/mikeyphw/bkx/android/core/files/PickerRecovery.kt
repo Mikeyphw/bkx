@@ -1,6 +1,8 @@
 package com.mikeyphw.bkx.android.core.files
 
 import java.security.MessageDigest
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 
 /** Presentation only. Unknown enum values and corrupt preference records fall back safely. */
 data class PickerDisplayPreferences(val sort: String = "Listing", val descending: Boolean = false,
@@ -62,6 +64,34 @@ object PickerRecoveryCodec {
         }
         require(raw.length <= MAX_CHARS) { "Interrupted selection exceeds its storage limit." }
         return raw
+    }
+
+    // SharedPreferences XML indentation can append spaces to a value ending in LF.
+    // Frame the existing bounded canonical record as a single ASCII line, without
+    // changing the logical codec, ownership checks, or the age limit.
+    private const val STORAGE_PREFIX = "2:"
+    const val MAX_STORED_CHARS = 2 + 4 * MAX_CHARS
+
+    @OptIn(ExperimentalEncodingApi::class)
+    fun encodeStored(session: PickerInterruptedSession): String =
+        STORAGE_PREFIX + Base64.Default.encode(encode(session).encodeToByteArray(throwOnInvalidSequence = true))
+
+    @OptIn(ExperimentalEncodingApi::class)
+    fun decodeStored(stored: String?, now: Long): PickerInterruptedSession? {
+        if (stored == null || stored.length > MAX_STORED_CHARS) return null
+        if (!stored.startsWith(STORAGE_PREFIX)) {
+            // Accept intact legacy records and ONLY the four-space indentation
+            // of a direct child of the Android SharedPreferences XML map.
+            return decode(stored, now) ?: if (stored.startsWith("1\n") && stored.endsWith("\n    "))
+                decode(stored.dropLast(4), now) else null
+        }
+        return runCatching {
+            val raw = Base64.Default.decode(stored.removePrefix(STORAGE_PREFIX))
+                .decodeToString(throwOnInvalidSequence = true)
+            val session = requireNotNull(decode(raw, now))
+            require(encodeStored(session) == stored) // Reject aliases, padding drift and noncanonical records.
+            session
+        }.getOrNull()
     }
 
     fun decode(raw: String?, now: Long): PickerInterruptedSession? = runCatching {

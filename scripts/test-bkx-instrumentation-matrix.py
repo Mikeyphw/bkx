@@ -79,12 +79,15 @@ class MatrixContracts(unittest.TestCase):
                'matrix_case':case,'profile_before':H.PROFILES[case['profile']],'profile_after':H.PROFILES[case['profile']]}
         for i,test in enumerate(case['roster'],1):
             f=out/f'test-{i}.txt';f.write_text(raw(test))
-            entry={'test_id':test,'exit_code':0,'output_sha256':H.sha(f),'output_truncated':False,'wall_ns':500000000,'runner_us':400000}
+            entry={'test_id':test,'exit_code':0,'output_sha256':H.sha(f),'output_truncated':False,'wall_ns':500000000,'runner_us':400000,'rotation_reasserted':False}
             if test in H.METRICS:
                 m=out/f'metrics-{i}.json';H.dump(m,{'nonce':H.nonce_for(case,test),'metrics':{k:42 for k in H.METRICS[test]}})
                 entry['metrics_sha256']=H.sha(m)
             state['tests'].append(entry)
-        if H.RESTART_ROSTER[1] in case['roster']: state['restart_absence_samples']=2
+        if H.RESTART_ROSTER[1] in case['roster']:
+            state['restart_absence_samples']=2
+            state['restart_storage_before']={'record':'a'*64,'metadata':'b'*64}
+            state['restart_storage_after']=dict(state['restart_storage_before'])
         H.dump(out/'execution.json',state)
         return folder,out,state
 
@@ -167,6 +170,46 @@ class MatrixContracts(unittest.TestCase):
             state['restart_absence_samples']=value;H.dump(out/'execution.json',state)
             with self.assertRaises(ValueError):H.verify(folder,out,'lite',BIND,'stgui13m',case)
 
+    def test_rotation_session_boundary_repairs_only_known_landscape_restoration(self):
+        cfg=H.PROFILES['landscape']; changed=H.RotationMismatch('Rotation readback mismatch')
+        with patch.object(H,'settle_profile',side_effect=[changed,cfg]),patch.object(H,'profile_observation',side_effect=changed),patch.object(H,'request_rotation_lock') as lock:
+            self.assertTrue(H.restore_profile_after_session('landscape',36))
+            lock.assert_called_once_with('landscape',36)
+        with patch.object(H,'settle_profile',return_value=cfg),patch.object(H,'request_rotation_lock') as lock:
+            self.assertFalse(H.restore_profile_after_session('landscape',36));lock.assert_not_called()
+        for profile,error in (('standard',changed),('landscape',H.ProfileMismatch('Font readback mismatch')),('landscape',ValueError('ADB failed'))):
+            with patch.object(H,'settle_profile',side_effect=error),patch.object(H,'request_rotation_lock') as lock:
+                with self.assertRaises(ValueError):H.restore_profile_after_session(profile,36)
+                lock.assert_not_called()
+        with patch.object(H,'settle_profile',side_effect=changed),patch.object(H,'profile_observation',side_effect=H.ProfileMismatch('Theme readback mismatch')),patch.object(H,'request_rotation_lock') as lock:
+            with self.assertRaises(H.ProfileMismatch):H.restore_profile_after_session('landscape',36)
+            lock.assert_not_called()
+        with patch.object(H,'settle_profile',side_effect=changed),patch.object(H,'profile_observation',side_effect=changed),patch.object(H,'request_rotation_lock') as lock:
+            with self.assertRaises(H.RotationMismatch):H.restore_profile_after_session('landscape',36)
+            lock.assert_called_once_with('landscape',36)
+        # Rotation-only mutations are restricted to exact requested settings.
+        with patch.object(H,'adb') as adb:
+            H.request_rotation_lock('landscape',36)
+            self.assertEqual([c.args for c in adb.call_args_list],[('shell','settings','put','system','accelerometer_rotation','0'),('shell','settings','put','system','user_rotation','1'),('shell','wm','user-rotation','lock','1')])
+
+    def test_restart_storage_hashes_and_receipt_refuse_drift(self):
+        def fake(*args,**kw):
+            self.assertEqual(args[:4],('shell','run-as',H.PACKAGE,'sha256sum'))
+            return subprocess.CompletedProcess(args,0,'a'*64+'  '+args[-1]+'\n','')
+        with patch.object(H,'adb',side_effect=fake):
+            witness=H.restart_storage_witness()
+            self.assertEqual(witness,{'record':'a'*64,'metadata':'a'*64})
+        for bad in ('a'*64+'  wrong','bad','a'*64+'  shared_prefs/bkx-iq-process-restart.xml\nextra'):
+            with patch.object(H,'adb',return_value=subprocess.CompletedProcess([],0,bad,'')),self.assertRaises(ValueError):H.restart_storage_witness()
+        for bad in (None,{}, {'record':'a'*64,'metadata':'c'*64}, {'record':'a'*64,'metadata':True}):
+            with self.assertRaises(ValueError):H.verify_restart_storage(witness,bad)
+        case=H.select_case(self.plan,'lite-api29-standard-4');folder,out,state=self.synthetic_case(case)
+        H.verify(folder,out,'lite',BIND,'stgui13m',case)
+        state['restart_storage_after']['record']='c'*64;H.dump(out/'execution.json',state)
+        with self.assertRaises(ValueError):H.verify(folder,out,'lite',BIND,'stgui13m',case)
+        state['restart_storage_after']=dict(state['restart_storage_before']);state['tests'][0]['rotation_reasserted']=True;H.dump(out/'execution.json',state)
+        with self.assertRaises(ValueError):H.verify(folder,out,'lite',BIND,'stgui13m',case)
+
     def test_runner_matrix_metrics_restart_and_cleanup(self):
         for id in ('embedded-api36-standard-1','lite-api29-standard-4'):
             case=H.select_case(self.plan,id);edition=case['edition']
@@ -189,6 +232,7 @@ class MatrixContracts(unittest.TestCase):
                 elif args[:3]==('shell','am','force-stop'):
                     self.assertEqual(args[-1],H.PACKAGE);answer=''
                 elif args==('shell','pidof',H.PACKAGE):return subprocess.CompletedProcess(args,1,'','')
+                elif args[:4]==('shell','run-as',H.PACKAGE,'sha256sum'):answer='a'*64+'  '+args[-1]+'\n'
                 elif args[:3]==('shell','run-as',H.PACKAGE):measurement.clear();answer=''
                 elif args[:3]==('exec-out','run-as',H.PACKAGE):answer=H.json.dumps(measurement)
                 else:raise AssertionError(args)
@@ -203,6 +247,9 @@ class MatrixContracts(unittest.TestCase):
                 verify=next(i for i,e in enumerate(events) if H.RESTART_ROSTER[1] in e)
                 self.assertLess(prep,stop);self.assertLess(stop,verify)
                 self.assertEqual(events[stop+1:stop+3],[('shell','pidof',H.PACKAGE)]*2)
+                reads=[i for i,e in enumerate(events) if e[:4]==('shell','run-as',H.PACKAGE,'sha256sum')]
+                self.assertEqual(len(reads),4)
+                self.assertTrue(prep<reads[0]<reads[1]<stop<reads[2]<reads[3]<verify)
 
     def test_baseline_never_combines_distinct_system_images(self):
         for c in self.plan['cases']:

@@ -20,7 +20,7 @@ class SharedPreferencesPickerStore(context: Context, preferenceName: String = "b
     }
     override fun interrupted(): PickerInterruptedSession? = synchronized(lock) {
         val raw = runCatching { prefs.getString("interrupted", null) }.getOrNull()
-        val decoded = PickerRecoveryCodec.decode(raw, System.currentTimeMillis())
+        val decoded = PickerRecoveryCodec.decodeStored(raw, System.currentTimeMillis())
         if (decoded == null && prefs.contains("interrupted")) prefs.edit().remove("interrupted").apply()
         decoded
     }
@@ -34,7 +34,8 @@ class SharedPreferencesPickerStore(context: Context, preferenceName: String = "b
     private fun saveInterruptedInternal(value: PickerInterruptedSession, expectedOwner: String?, durable: Boolean): Boolean = synchronized(lock) {
         val current = interrupted()
         if (!PickerRecoveryCodec.canSave(current?.owner, value.owner, expectedOwner)) return@synchronized false
-        val edit = prefs.edit().putString("interrupted", PickerRecoveryCodec.encode(value))
+        val encoded = runCatching { PickerRecoveryCodec.encodeStored(value) }.getOrNull() ?: return@synchronized false
+        val edit = prefs.edit().putString("interrupted", encoded)
         if (durable) edit.commit() else { edit.apply(); true }
     }
     override fun clearInterrupted(owner: String) {

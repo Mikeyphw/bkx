@@ -95,6 +95,11 @@ class SigningContracts(unittest.TestCase):
         self.assertIn('--kind signed-intermediate',verify)
         self.assertIn('bkx-arm64-device-pairs-',verify)
         self.assertNotIn('bkx-arm64-device-pairs-',sign)
+        for name in ('bkx-hosted-instrumentation.yml', 'bkx-instrumentation-matrix.yml'):
+            caller = (ROOT/'.github/workflows'/name).read_text()
+            self.assertIn('actions: read', caller.split('\njobs:', 1)[0])
+            self.assertIn('hosted_x86_only: true', caller)
+            self.assertNotIn('secrets: inherit', caller)
 
 
 if __name__=='__main__':

@@ -16,6 +16,9 @@ on:
         default: foundation
 permissions:
   contents: read
+  # Reusable foundation contains optional artifact verification jobs. GitHub
+  # validates their requested permissions even when the signing lane is skipped.
+  actions: read
 jobs:
   build:
     uses: ./.github/workflows/bkx-instrumentation-foundation.yml

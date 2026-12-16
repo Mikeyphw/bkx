@@ -3,6 +3,9 @@ package com.mikeyphw.bkx.android.embedded
 import android.content.Context
 import android.content.res.Configuration
 import android.os.Build
+import android.os.Environment
+import android.system.Os
+import android.system.OsConstants
 import android.os.Parcel
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -395,6 +398,7 @@ class ProductionDirectoryIntegrationTest {
         val gateway = GoNativeGateway(context)
         val client = RootBkxServiceClient(context)
         var safeToRemove = true
+        var privilegedDestination: File? = null
         try {
             if (privileged) {
                 assertTrue("Root must already be authorized", client.rootAvailable())
@@ -411,7 +415,13 @@ class ProductionDirectoryIntegrationTest {
             suspend fun progress(id: String) = BridgeJson.parseProgress(
                 if (privileged) client.progressCancellableJson(id) else gateway.progressJson(id), id)
             val source = fixture.resolve("payload.bin")
-            val destination = fixture.resolve("archives").also { check(it.mkdir()) }
+            val privateDestination = fixture.resolve("archives").also { check(it.mkdir()) }
+            // The app owns its private files, but the root engine runs as UID 0.
+            // Keep the source private; publish the privileged archive only to a
+            // newly created app-specific shared-media fixture, never Android/data.
+            val destination = if (privileged) {
+                privilegedArchiveDestination().also { privilegedDestination = it }
+            } else privateDestination
             val rows = fixture.resolve("rows").also { check(it.mkdir()) }
             val small = fixture.resolve("small").also { check(it.mkdir()) }
             check(small.resolve("kept.zip").createNewFile())
@@ -423,14 +433,24 @@ class ProductionDirectoryIntegrationTest {
                 source.outputStream().buffered().use { stream -> repeat(if (remoteDirectory == null) 128 else 512) { random.nextBytes(bytes); stream.write(bytes) } }
                 if (!privileged && remoteDirectory == null) repeat(20000) { check(rows.resolve("item-$it.zip").createNewFile()) }
             }
-            val payload = buildJsonObject {
+            fun backupPayload(output: File) = buildJsonObject {
                 put("sources", buildJsonArray { add(buildJsonObject { put("staged_path", source.path) }) })
-                put("destination", buildJsonObject { put("path", destination.path) })
+                put("destination", buildJsonObject { put("path", output.path) })
                 put("archive", buildJsonObject {
                     put("archive_name", "isolated"); put("compression", "gzip")
                     put("verification", buildJsonObject { put("verify_after_create", true) })
                 })
             }
+            if (privileged) {
+                val denied = execute(BridgeRequestEnvelope(
+                    requestId = "iq-protected-plan-${UUID.randomUUID()}", operation = "backup.plan",
+                    payload = backupPayload(privateDestination),
+                ))
+                assertEquals("Root must not publish into app-private data", BridgeResultStatus.Failure, denied.status)
+                assertTrue(denied.summary.orEmpty().contains("Refusing protected local filesystem destination"))
+                assertTrue("Protected destination must remain empty", privateDestination.list()?.isEmpty() == true)
+            }
+            val payload = backupPayload(destination)
             val plan = BridgeRequestEnvelope(requestId = "iq-plan-${UUID.randomUUID()}", operation = "backup.plan", payload = payload)
             val planned = execute(plan)
             assertEquals(planned.summary, BridgeResultStatus.Success, planned.status)
@@ -511,9 +531,62 @@ class ProductionDirectoryIntegrationTest {
             withContext(NonCancellable + Dispatchers.Main.immediate) { client.release() }
             withContext(NonCancellable + Dispatchers.IO) {
                 gateway.close()
-                if (safeToRemove) check(fixture.deleteRecursively())
+                if (safeToRemove) {
+                    privilegedDestination?.let { cleanupPrivilegedArchiveDestination(it) }
+                    check(fixture.deleteRecursively())
+                }
             }
         }
+    }
+
+    // Context supplies this directory; do not infer a writable shared root or
+    // accept a caller-supplied path. Root and the app must see the same fixture.
+    @Suppress("DEPRECATION")
+    private fun primaryMediaDirectory(): File {
+        val primary = Environment.getExternalStorageDirectory().canonicalFile
+        val expected = primary.resolve("Android/media/${context.packageName}").absoluteFile
+        val base = context.externalMediaDirs.filterNotNull().firstOrNull {
+            it.absoluteFile == expected && it.canonicalFile == expected
+        } ?: error("Primary app-specific shared media directory unavailable")
+        check(Environment.getExternalStorageState(base) == Environment.MEDIA_MOUNTED &&
+            base.isDirectory && base.canWrite() && !OsConstants.S_ISLNK(Os.lstat(base.path).st_mode)) {
+            "Primary app-specific media directory is not writable"
+        }
+        return base
+    }
+
+    private fun privilegedArchiveDestination(): File {
+        val parent = primaryMediaDirectory()
+        val dir = parent.resolve("bkx-iq-privileged-${UUID.randomUUID()}")
+        check(dir.mkdir() && dir.canonicalFile == dir.absoluteFile &&
+            dir.canonicalFile.parentFile == parent) { "Cannot create isolated privileged archive destination" }
+        val marker = dir.resolve(".bkx-iq-owner")
+        check(marker.createNewFile()) { "Cannot create privileged fixture marker" }
+        marker.writeText(dir.name)
+        return dir
+    }
+
+    private fun cleanupPrivilegedArchiveDestination(dir: File) {
+        val parent = primaryMediaDirectory()
+        check(dir.name.matches(Regex("bkx-iq-privileged-[0-9a-f-]{36}")) &&
+            dir.parentFile == parent && dir.canonicalFile == dir.absoluteFile &&
+            dir.isDirectory && !OsConstants.S_ISLNK(Os.lstat(dir.path).st_mode)) {
+            "Privileged fixture identity changed; retain for review"
+        }
+        val marker = dir.resolve(".bkx-iq-owner")
+        check(marker.isFile && !OsConstants.S_ISLNK(Os.lstat(marker.path).st_mode) &&
+            marker.length() <= 64 && marker.readText() == dir.name) {
+            "Privileged fixture ownership unverifiable; retain for review"
+        }
+        val members = requireNotNull(dir.listFiles())
+        // The 128 MiB fixture produces a single archive. Unknown files, links
+        // or partial/split outputs require operator review, not recursive deletion.
+        check(members.all { it.name in setOf(marker.name, "isolated.bakery") &&
+            it.isFile && !OsConstants.S_ISLNK(Os.lstat(it.path).st_mode) }) {
+            "Unexpected privileged archive members; retain for review"
+        }
+        members.filter { it != marker }.forEach { check(it.delete()) }
+        check(marker.delete() && dir.delete())
     }
 
     private fun requireRootQualification() {

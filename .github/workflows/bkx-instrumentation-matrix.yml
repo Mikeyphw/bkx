@@ -23,6 +23,9 @@ on:
         default: ''
 permissions:
   contents: read
+  # Reusable foundation contains optional artifact verification jobs. GitHub
+  # validates their requested permissions even when the signing lane is skipped.
+  actions: read
 jobs:
   plan:
     runs-on: ubuntu-24.04

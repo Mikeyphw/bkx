@@ -63,7 +63,10 @@ jobs:
           cache: true
       - name: IQ21 archive publication regression gate
         if: inputs.stgui13m_jvm && matrix.abi == 'x86_64'
-        run: go test -count=1 ./internal/archiveio ./internal/bridge ./internal/services -run '^(TestPortablePublication.*|TestPublication.*|TestSTG16PublicationProcessDeath|TestArchivePublicationFailureIdentifiesDestination|TestArchiveListHidesUncommittedPublication)$'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bkx-foundation"
+          go test -count=1 ./internal/archiveio ./internal/bridge ./internal/services -run '^(TestPortablePublication.*|TestPublication.*|TestSTG16PublicationProcessDeath|TestArchivePublicationFailureIdentifiesDestination|TestArchiveListHidesUncommittedPublication)$' 2>&1 | tee "$RUNNER_TEMP/bkx-foundation/iq21-archive-publication-regression.log"
       - uses: android-actions/setup-android@v4
         with:
           packages: 'platforms;android-36 build-tools;36.0.0 platform-tools ndk;29.0.14206865'

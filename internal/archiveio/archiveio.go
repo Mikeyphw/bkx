@@ -585,6 +585,9 @@ func (a archiveInput) readEntries(payload bool) ([]Entry, string, error) {
 	}
 	if format == "zip" {
 		zr, err := a.openZip()
+		if errors.Is(err, ErrPublicationPending) {
+			return nil, "", err
+		}
 		if err != nil {
 			return nil, "", berror.WrapExternal("reading zip archive", path, "go-stdlib", err)
 		}
@@ -718,9 +721,13 @@ func (a archiveInput) detectFormat() (string, error) {
 	if zr, err := a.openZip(); err == nil {
 		_ = zr.Close()
 		return "zip", nil
+	} else if errors.Is(err, ErrPublicationPending) {
+		return "", err
 	}
-	if ok, _ := a.probeTar(); ok {
+	if ok, err := a.probeTar(); ok {
 		return "tar", nil
+	} else if errors.Is(err, ErrPublicationPending) {
+		return "", err
 	}
 	suffix := strings.ToLower(path)
 	if strings.HasSuffix(suffix, ".zip") {
@@ -732,6 +739,9 @@ func (a archiveInput) detectFormat() (string, error) {
 func probeTar(path string) (bool, error) { return (archiveInput{path: path}).probeTar() }
 func (a archiveInput) probeTar() (bool, error) {
 	rc, _, err := a.openTar()
+	if errors.Is(err, ErrPublicationPending) {
+		return false, err
+	}
 	if err != nil {
 		return false, nil
 	}
@@ -1001,6 +1011,11 @@ func zipMtimeNS(file *zip.File) int64 {
 }
 
 func mapPathError(path string, err error) error {
+	// Pending publication is a control-flow safety signal, not a generic
+	// external-tool error. Preserve it for catalog filtering and recovery.
+	if errors.Is(err, ErrPublicationPending) {
+		return err
+	}
 	if os.IsNotExist(err) {
 		return berror.NotFound("Archive not found: "+path, map[string]any{"path": path})
 	}

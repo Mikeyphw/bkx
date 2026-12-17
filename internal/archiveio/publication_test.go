@@ -255,6 +255,15 @@ func TestInterruptedJournalBlocksReadAndRetry(t *testing.T) {
 	if _, e := multipartPartPaths(final[0]); !errors.Is(e, ErrPublicationPending) {
 		t.Fatalf("pending base was readable: %v", e)
 	}
+	if _, e := LogicalSize(final[0]); !errors.Is(e, ErrPublicationPending) {
+		t.Fatalf("logical size lost pending publication identity: %v", e)
+	}
+	if _, e := Info(final[0]); !errors.Is(e, ErrPublicationPending) {
+		t.Fatalf("archive info lost pending publication identity: %v", e)
+	}
+	if _, e := Verify(final[0], []string{"sha256"}); !errors.Is(e, ErrPublicationPending) {
+		t.Fatalf("verification lost pending publication identity: %v", e)
+	}
 	if e := RequireArchiveOutputSetAbsent(filepath.Join(d.FDPath(), filepath.Base(final[0]))); e == nil {
 		t.Fatal("retry accepted")
 	}

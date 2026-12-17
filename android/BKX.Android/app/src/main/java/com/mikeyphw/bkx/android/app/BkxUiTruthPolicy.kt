@@ -49,6 +49,15 @@ fun BkxHomeUiState.uiTruthSurface(): BkxUiTruthSurface = BkxUiTruthSurface(
     operations = operationTruthSignal(),
 )
 
+// Read-only navigation/catalog work must not masquerade as an active backup.
+// Keep plans, all mutations, wrappers and unknown operations blocking.
+private val backupNonBlockingQueries = setOf(
+    "filesystem.list", "filesystem.stat",
+    "storage.locations", "storage.privileged_mounts",
+    "archive.list", "jobs.list", "runs.list", "repositories.list",
+    "snapshots.list", "schedules.list",
+)
+
 fun BkxHomeUiState.actionGate(action: BkxProductAction): BkxActionGate {
     if (action == BkxProductAction.ConnectGoogleDrive) {
         return if (googleDrive.busy) {
@@ -75,8 +84,15 @@ fun BkxHomeUiState.actionGate(action: BkxProductAction): BkxActionGate {
         BkxProductAction.ConnectGoogleDrive,
         BkxProductAction.RefreshCatalog -> false
     }
-    if (blocksWhileActive && operationRuntime.hasActiveWork) {
-        return BkxActionGate.blocked("operation_busy", "Another BKX operation is active. Wait for it to finish or cancel it before starting this action.")
+    if (blocksWhileActive) {
+        val backupAction = action == BkxProductAction.ReviewBackup || action == BkxProductAction.StartBackup
+        val blocking = operationRuntime.activeWork().firstOrNull { active ->
+            !backupAction || active.operation !in backupNonBlockingQueries || active.effectiveOperation != active.operation
+        }
+        if (blocking != null) {
+            return BkxActionGate.blocked("operation_busy",
+                "Another BKX operation is active (${blocking.effectiveOperation}). Wait for it to finish or cancel it before starting this action.")
+        }
     }
     if (action == BkxProductAction.RefreshCatalog && isRefreshing) {
         return BkxActionGate.blocked("refresh_busy", "BKX is already refreshing this catalog.")

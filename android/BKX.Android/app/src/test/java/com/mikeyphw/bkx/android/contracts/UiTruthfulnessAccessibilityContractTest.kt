@@ -8,6 +8,10 @@ import com.mikeyphw.bkx.android.core.backend.BackendReadiness
 import com.mikeyphw.bkx.android.core.drive.GoogleDriveConnectionStatus
 import com.mikeyphw.bkx.android.core.drive.GoogleDriveRemoteReadiness
 import com.mikeyphw.bkx.android.core.drive.GoogleDriveUiState
+import com.mikeyphw.bkx.android.core.operations.ActiveOperation
+import com.mikeyphw.bkx.android.core.operations.ActiveOperationStatus
+import com.mikeyphw.bkx.android.core.operations.OperationRuntimeState
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -46,6 +50,52 @@ class UiTruthfulnessAccessibilityContractTest {
         )
         assertTrue(ready.uiTruthSurface().engine.verified)
         assertTrue(ready.actionGate(BkxProductAction.StartBackup).allowed)
+    }
+
+    @Test
+    fun backupReviewAndStartIgnoreOnlyPassiveNavigationAndCatalogQueries() {
+        val ready = BkxHomeUiState(
+            readiness = BackendReadiness.Ready(
+                backendVersion = "1.0.0", bridgeProtocolVersion = 1,
+                capabilities = setOf("backup.create"),
+            ),
+        )
+        fun active(operation: String, status: ActiveOperationStatus = ActiveOperationStatus.Running,
+            effective: String = operation) = ActiveOperation(
+            requestId = "gate-test", operation = operation, effectiveOperation = effective,
+            status = status, startedAtEpochMillis = 1,
+        )
+        fun state(vararg operations: ActiveOperation) = ready.copy(operationRuntime = OperationRuntimeState(
+            activeOperations = operations.mapIndexed { index, op ->
+                val id = "gate-test-$index"
+                id to op.copy(requestId = id, reconnectToken = id)
+            }.toMap(),
+        ))
+        val actions = listOf(BkxProductAction.ReviewBackup, BkxProductAction.StartBackup)
+        val queries = listOf("filesystem.list", "filesystem.stat", "storage.locations",
+            "storage.privileged_mounts", "archive.list", "jobs.list", "runs.list",
+            "repositories.list", "snapshots.list", "schedules.list")
+        for (action in actions) {
+            for (query in queries) {
+                for (status in listOf(ActiveOperationStatus.Queued, ActiveOperationStatus.Running, ActiveOperationStatus.Cancelling)) {
+                    val browsing = state(active(query, status))
+                    assertTrue("$action blocked by $query ($status)", browsing.actionGate(action).allowed)
+                    assertTrue("Read-only work must still appear in activity", browsing.operationRuntime.hasActiveWork)
+                }
+            }
+            for (operation in listOf("backup.plan", "backup.create", "backup.snapshot", "restore.extract",
+                "archive.verify", "transfer.run", "filesystem.mkdir", "jobs.run", "runs.replay",
+                "repository.prune", "unknown")) {
+                val gate = state(active("filesystem.list"), active(operation)).actionGate(action)
+                assertFalse("$action admitted alongside $operation", gate.allowed)
+                assertEquals("operation_busy", gate.reasonCode)
+                assertTrue(gate.message.orEmpty().contains(operation))
+            }
+            assertFalse(state(active("filesystem.list", effective = "backup.create")).actionGate(action).allowed)
+            assertTrue(state(active("backup.create", ActiveOperationStatus.Success)).actionGate(action).allowed)
+        }
+        // Other product gates retain their existing, conservative behavior.
+        assertFalse(state(active("filesystem.list")).actionGate(BkxProductAction.ExecuteRestore).allowed)
     }
 
     @Test

@@ -184,6 +184,60 @@ class BkxAppViewModelTest {
     }
 
     @Test
+    fun realReviewDispatchAcceptsBoundPreviewAndSuppressesDuplicateTap() = runTest(dispatcher) {
+        val backend = FakeBackendPort(finalResult = BridgeResultEnvelope(
+            protocolVersion = 1, requestId = "placeholder", status = BridgeResultStatus.Success,
+            summary = "review complete",
+        ))
+        val viewModel = viewModel(backend = backend)
+        val draft = BackupPlanDraft(
+            source = BackupSourceSelection("src", "Source", "/shared/bkx/source"),
+            destination = BackupDestinationSelection("dst", "Destination", "/shared/bkx/destination"),
+        )
+        advanceUntilIdle()
+        viewModel.onEvent(BkxHomeEvent.SelectDestination(BkxDestination.Backup))
+        viewModel.onEvent(BkxHomeEvent.UpdateBackupDraft(draft))
+        viewModel.onEvent(BkxHomeEvent.RequestBackupPlan)
+        val id = requireNotNull(viewModel.state.value.backupPlanning.planRequestId)
+        assertEquals("backup_review_in_progress", viewModel.state.value.actionGate(BkxProductAction.ReviewBackup).reasonCode)
+        viewModel.onEvent(BkxHomeEvent.RequestBackupPlan)
+        assertEquals(id, viewModel.state.value.backupPlanning.planRequestId)
+        waitUntil(timeoutMillis = 5_000) { viewModel.state.value.backupPlanning.preview != null }
+        waitUntil(timeoutMillis = 5_000) { viewModel.state.value.actionGate(BkxProductAction.StartBackup).allowed }
+        assertEquals(id, viewModel.state.value.backupPlanning.preview?.requestId)
+        assertEquals(draft.fingerprint(), viewModel.state.value.backupPlanning.preview?.draftFingerprint)
+        assertTrue(viewModel.state.value.backupPlanning.canCreateBackup)
+        assertEquals(1, backend.submittedRequests.count { it.first.operation == "backup.plan" })
+    }
+
+    @Test
+    fun unsuccessfulReviewClearsPendingRequestAndCanBeRetried() = runTest(dispatcher) {
+        val backend = FakeBackendPort(finalResult = BridgeResultEnvelope(
+            protocolVersion = 1, requestId = "placeholder", status = BridgeResultStatus.Failure,
+            summary = "review failed", errors = listOf(BridgeError("validation_error", "review failed")),
+        ))
+        val viewModel = viewModel(backend = backend)
+        val draft = BackupPlanDraft(
+            source = BackupSourceSelection("src", "Source", "/shared/bkx/source"),
+            destination = BackupDestinationSelection("dst", "Destination", "/shared/bkx/destination"),
+        )
+        advanceUntilIdle()
+        viewModel.onEvent(BkxHomeEvent.SelectDestination(BkxDestination.Backup))
+        viewModel.onEvent(BkxHomeEvent.UpdateBackupDraft(draft))
+        viewModel.onEvent(BkxHomeEvent.RequestBackupPlan)
+        val firstId = requireNotNull(viewModel.state.value.backupPlanning.planRequestId)
+        waitUntil(timeoutMillis = 5_000) { viewModel.state.value.backupPlanning.planRequestId == null &&
+            viewModel.state.value.actionGate(BkxProductAction.ReviewBackup).allowed }
+        assertEquals(null, viewModel.state.value.backupPlanning.preview)
+        assertTrue(!viewModel.state.value.backupPlanning.canCreateBackup)
+        viewModel.onEvent(BkxHomeEvent.RequestBackupPlan)
+        val secondId = requireNotNull(viewModel.state.value.backupPlanning.planRequestId)
+        assertTrue(firstId != secondId)
+        waitUntil(timeoutMillis = 5_000) { viewModel.state.value.backupPlanning.planRequestId == null }
+        assertEquals(2, backend.submittedRequests.count { it.first.operation == "backup.plan" })
+    }
+
+    @Test
     fun restoreAndTransferEventsUpdateTypedSafetyState() = runTest(dispatcher) {
         val viewModel = viewModel()
         val archive = ArchiveLocation("archive", "backup.bkx", "/shared/bkx/backup.bkx")

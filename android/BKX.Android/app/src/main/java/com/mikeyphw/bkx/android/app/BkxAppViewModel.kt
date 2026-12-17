@@ -1026,7 +1026,19 @@ class BkxAppViewModel(
         }
     }
 
+    // A late failure must not clear a newer review of the same draft.
+    private fun finishBackupReviewFailure(requestId: String, message: String) {
+        _state.update { current ->
+            if (current.backupPlanning.planRequestId != requestId || current.backupPlanning.preview != null) current
+            else current.copy(
+                backupPlanning = BackupPlanningUiState(draft = current.backupPlanning.draft),
+                uiMessage = BkxUiMessage(messageSequence.incrementAndGet(), message),
+            )
+        }
+    }
+
     private fun requestBackupPlan() {
+        if (!_state.value.actionGate(BkxProductAction.ReviewBackup).allowed) return
         val draft = _state.value.backupPlanning.draft
         if (draft.validationIssues().isNotEmpty() || !providerSourcesReady(draft) || !providerDestinationReady(draft)) return
         val draftFingerprint = draft.fingerprint()
@@ -1048,10 +1060,20 @@ class BkxAppViewModel(
         executeRequest(
             request = request,
             recordInHistory = false,
-            onFailure = { failure -> clearBackupPreviewIfCurrent(draftFingerprint, failure.message) },
-            beforeDispatch = { currentBackupFingerprint() == draftFingerprint && providerSourcesReady(draft) && providerDestinationReady(draft) },
+            onFailure = { failure -> finishBackupReviewFailure(request.requestId, failure.message) },
+            beforeDispatch = {
+                val current = _state.value.backupPlanning
+                val valid = current.planRequestId == request.requestId && current.draft.fingerprint() == draftFingerprint &&
+                    providerSourcesReady(draft) && providerDestinationReady(draft)
+                if (!valid) finishBackupReviewFailure(request.requestId, "Backup review expired. Review the current selections again.")
+                valid
+            },
         ) { result ->
-            if (!acceptActiveBinding(result.requestId, BkxBoundEntityKind.BackupDraft, draftFingerprint, _state.value.backupPlanning.draft.fingerprint())) return@executeRequest
+            if (_state.value.backupPlanning.planRequestId != request.requestId) return@executeRequest
+            if (!acceptActiveBinding(result.requestId, BkxBoundEntityKind.BackupDraft, draftFingerprint, _state.value.backupPlanning.draft.fingerprint(), currentBackupFingerprint())) {
+                finishBackupReviewFailure(request.requestId, "Backup review no longer matches the current screen. Review again.")
+                return@executeRequest
+            }
             if (result.status == BridgeResultStatus.Success) {
                 val token = result.artifacts.firstOrNull { it.label == "backup_plan" }?.sha256 ?: result.requestId
                 val preview = BackupPlanPreview(
@@ -1093,6 +1115,7 @@ class BkxAppViewModel(
     }
 
     private fun createBackup() {
+        if (!_state.value.actionGate(BkxProductAction.StartBackup).allowed) return
         val planning = _state.value.backupPlanning
         if (!planning.canCreateBackup) return
         val draft = planning.draft
@@ -1159,18 +1182,17 @@ class BkxAppViewModel(
 
     private fun requestChrootBackupPlan(draft: BackupPlanDraft, draftFingerprint: String) {
         val coordinator = chrootctlExportCoordinator ?: return
-        _state.update { current -> current.copy(backupPlanning = current.backupPlanning.copy(planRequestId = "chrootctl-preview", preview = null)) }
+        val requestId = nextRequestId("chrootctl-preview")
+        _state.update { current -> current.copy(backupPlanning = current.backupPlanning.copy(planRequestId = requestId, preview = null)) }
         viewModelScope.launch {
             runCatching { coordinator.preview(ChrootBackupDomain.exportPlan(draft)) }
                 .onSuccess { native ->
-                    if (_state.value.backupPlanning.draft.fingerprint() != draftFingerprint) return@onSuccess
+                    if (_state.value.backupPlanning.planRequestId != requestId || _state.value.backupPlanning.draft.fingerprint() != draftFingerprint) return@onSuccess
                     nativeChrootPreview = native
                     _state.update { current -> current.copy(backupPlanning = BackupPlanningUiState.withPreview(current.backupPlanning.draft, ChrootBackupDomain.preview(draft, native))) }
                 }
                 .onFailure { error ->
-                    if (_state.value.backupPlanning.draft.fingerprint() == draftFingerprint) {
-                        _state.update { it.copy(chrootctlMessage = error.message ?: "Could not preview the chroot export.") }
-                    }
+                    finishBackupReviewFailure(requestId, error.message ?: "Could not preview the chroot export.")
                 }
         }
     }

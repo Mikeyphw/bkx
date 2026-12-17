@@ -13,6 +13,10 @@ on:
         description: Exact qualification commit (required with sign_arm64)
         type: string
         required: false
+      stgui13m_jvm:
+        description: Run debug JVM regressions and lint in the x86_64 lane
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       hosted_x86_only:

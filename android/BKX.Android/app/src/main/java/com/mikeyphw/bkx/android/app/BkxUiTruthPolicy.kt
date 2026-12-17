@@ -1,6 +1,8 @@
 package com.mikeyphw.bkx.android.app
 
 import com.mikeyphw.bkx.android.core.backend.BackendReadiness
+import com.mikeyphw.bkx.android.core.backup.BackupEngineKind
+import com.mikeyphw.bkx.android.core.operations.ActiveOperation
 import com.mikeyphw.bkx.android.core.drive.GoogleDriveConnectionStatus
 import com.mikeyphw.bkx.android.core.drive.userMessage
 
@@ -50,13 +52,30 @@ fun BkxHomeUiState.uiTruthSurface(): BkxUiTruthSurface = BkxUiTruthSurface(
 )
 
 // Read-only navigation/catalog work must not masquerade as an active backup.
-// Keep plans, all mutations, wrappers and unknown operations blocking.
+// Other plans, all mutations, wrappers and unknown operations remain blocking.
 private val backupNonBlockingQueries = setOf(
     "filesystem.list", "filesystem.stat",
     "storage.locations", "storage.privileged_mounts",
     "archive.list", "jobs.list", "runs.list", "repositories.list",
     "snapshots.list", "schedules.list",
 )
+
+// Identify Review's request by identity, not simply by the operation name.
+// Restic reviews use a dry-run snapshot request, while Bakery uses backup.plan.
+fun BkxHomeUiState.activeBackupReview(): ActiveOperation? {
+    val requestId = backupPlanning.planRequestId ?: return null
+    val operation = when (backupPlanning.draft.engine) {
+        BackupEngineKind.Bakery -> "backup.plan"
+        BackupEngineKind.Restic -> "backup.snapshot"
+        BackupEngineKind.Chrootctl -> return null
+    }
+    return operationRuntime.activeWork().firstOrNull {
+        it.requestId == requestId && it.operation == operation && it.effectiveOperation == operation
+    }
+}
+
+fun BkxHomeUiState.backupReviewInProgress(): Boolean =
+    activeBackupReview() != null || (backupPlanning.planRequestId != null && backupPlanning.preview == null)
 
 fun BkxHomeUiState.actionGate(action: BkxProductAction): BkxActionGate {
     if (action == BkxProductAction.ConnectGoogleDrive) {
@@ -86,12 +105,17 @@ fun BkxHomeUiState.actionGate(action: BkxProductAction): BkxActionGate {
     }
     if (blocksWhileActive) {
         val backupAction = action == BkxProductAction.ReviewBackup || action == BkxProductAction.StartBackup
+        val ownReview = if (backupAction) activeBackupReview() else null
         val blocking = operationRuntime.activeWork().firstOrNull { active ->
-            !backupAction || active.operation !in backupNonBlockingQueries || active.effectiveOperation != active.operation
+            if (!backupAction) true else active.requestId != ownReview?.requestId &&
+                (active.operation !in backupNonBlockingQueries || active.effectiveOperation != active.operation)
         }
         if (blocking != null) {
             return BkxActionGate.blocked("operation_busy",
                 "Another BKX operation is active (${blocking.effectiveOperation}). Wait for it to finish or cancel it before starting this action.")
+        }
+        if (backupAction && backupReviewInProgress()) {
+            return BkxActionGate.blocked("backup_review_in_progress", "Reviewing the backup plan. Start backup will become available after a successful review.")
         }
     }
     if (action == BkxProductAction.RefreshCatalog && isRefreshing) {

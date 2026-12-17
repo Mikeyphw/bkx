@@ -35,6 +35,8 @@ import com.mikeyphw.bkx.android.app.BkxHomeEvent
 import com.mikeyphw.bkx.android.app.BkxHomeUiState
 import com.mikeyphw.bkx.android.app.BkxProductAction
 import com.mikeyphw.bkx.android.app.actionGate
+import com.mikeyphw.bkx.android.app.activeBackupReview
+import com.mikeyphw.bkx.android.app.backupReviewInProgress
 import com.mikeyphw.bkx.android.app.navigation.BackupRoute
 import com.mikeyphw.bkx.android.app.navigation.BkxDestination
 import com.mikeyphw.bkx.android.app.navigation.MoreRoute
@@ -159,8 +161,9 @@ private fun BackupCreateScreen(
         "backup.snapshot" in capabilities
     } else compressionSupported && (!draft.split.enabled || splitSupported) && (!remoteDestinationSelected || remoteBackupSupported)
 
+    val reviewRequestId = state.activeBackupReview()?.requestId
     val activeBackup = state.operationRuntime.activeOperations.values
-        .filter { it.operation in setOf("backup.create", "backup.snapshot") && it.status in setOf(ActiveOperationStatus.Queued, ActiveOperationStatus.Running, ActiveOperationStatus.Cancelling) }
+        .filter { it.requestId != reviewRequestId && it.operation in setOf("backup.create", "backup.snapshot") && it.status in setOf(ActiveOperationStatus.Queued, ActiveOperationStatus.Running, ActiveOperationStatus.Cancelling) }
         .maxByOrNull { it.lastSeenEpochMillis }
     val backupFeedback = state.operationFeedback[BkxDestination.Backup]
     var chooseSource by rememberSaveable { mutableStateOf(false) }
@@ -716,6 +719,8 @@ private fun BackupReviewSection(
     val draft = planning.draft
     val reviewGate = state.actionGate(BkxProductAction.ReviewBackup)
     val startGate = state.actionGate(BkxProductAction.StartBackup)
+    val activeReview = state.activeBackupReview()
+    val reviewing = state.backupReviewInProgress()
     BkxSectionHeader("Review")
     BkxSurfaceCard {
         BkxKeyValue("Sources", draft.sources.joinToString { it.label }.ifBlank { "Not selected" })
@@ -756,7 +761,7 @@ private fun BackupReviewSection(
                 onClick = { onEvent(BkxHomeEvent.RequestBackupPlan) },
                 enabled = planning.canRequestPlan && selectedCapabilitiesSupported && reviewGate.allowed,
                 modifier = Modifier.weight(1f),
-            ) { Text(if (planning.preview == null) "Review" else "Refresh") }
+            ) { Text(if (reviewing) "Reviewing…" else if (planning.preview == null) "Review" else "Refresh") }
             Button(
                 onClick = { onEvent(BkxHomeEvent.CreateBackup) },
                 enabled = planning.canCreateBackup && selectedCapabilitiesSupported && !activeBackup && startGate.allowed,
@@ -770,10 +775,37 @@ private fun BackupReviewSection(
             ) { Text("Save chroot export as job") }
             Text("Saved chroot exports can run manually or on a schedule. Imports always remain interactive.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        listOfNotNull(reviewGate.message, startGate.message).distinct().firstOrNull()?.let { gateMessage ->
-            Text(gateMessage, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        if (activeReview != null) {
+            BkxOperationProgress(
+                title = "Reviewing backup plan",
+                phase = activeReview.lastMessage.ifBlank { activeReview.lastPhase },
+                progress = activeReview.progress,
+                filesDone = activeReview.filesDone,
+                filesTotal = activeReview.filesTotal,
+                bytesDone = activeReview.bytesDone,
+                bytesTotal = activeReview.bytesTotal,
+            )
+            if (activeReview.cancelFilePath != null && activeReview.status != ActiveOperationStatus.Cancelling) {
+                OutlinedButton(
+                    onClick = {
+                        onEvent(BkxHomeEvent.SubmitOperationCancellation(
+                            requestId = activeReview.requestId,
+                            cancelFilePath = activeReview.cancelFilePath,
+                            cancelRequestId = "cancel-${System.currentTimeMillis()}",
+                            requestedAtEpochMillis = System.currentTimeMillis(),
+                        ))
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Cancel review") }
+            }
+        } else if (reviewing) {
+            Text("Preparing backup review…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        if (planning.preview == null && planning.canRequestPlan) {
+        listOf(reviewGate, startGate).filter { it.reasonCode != "backup_review_in_progress" }
+            .mapNotNull { it.message }.distinct().firstOrNull()?.let { gateMessage ->
+                Text(gateMessage, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+        if (!reviewing && planning.preview == null && planning.canRequestPlan) {
             Text("Review scans the source and checks the backup plan before anything is written.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }

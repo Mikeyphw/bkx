@@ -3,6 +3,11 @@ package com.mikeyphw.bkx.android.contracts
 import com.mikeyphw.bkx.android.app.BkxHomeUiState
 import com.mikeyphw.bkx.android.app.BkxProductAction
 import com.mikeyphw.bkx.android.app.actionGate
+import com.mikeyphw.bkx.android.app.activeBackupReview
+import com.mikeyphw.bkx.android.core.backup.BackupEngineKind
+import com.mikeyphw.bkx.android.core.backup.BackupPlanDraft
+import com.mikeyphw.bkx.android.core.backup.BackupPlanPreview
+import com.mikeyphw.bkx.android.core.backup.BackupPlanningUiState
 import com.mikeyphw.bkx.android.app.uiTruthSurface
 import com.mikeyphw.bkx.android.core.backend.BackendReadiness
 import com.mikeyphw.bkx.android.core.drive.GoogleDriveConnectionStatus
@@ -96,6 +101,45 @@ class UiTruthfulnessAccessibilityContractTest {
         }
         // Other product gates retain their existing, conservative behavior.
         assertFalse(state(active("filesystem.list")).actionGate(BkxProductAction.ExecuteRestore).allowed)
+    }
+
+    @Test
+    fun reviewOwnRequestIsProgressNotAnOperationConflict() {
+        val ready = BkxHomeUiState(
+            readiness = BackendReadiness.Ready("1.0.0", 1, capabilities = setOf("backup.create")),
+        )
+        val actions = listOf(BkxProductAction.ReviewBackup, BkxProductAction.StartBackup)
+        fun active(id: String, operation: String, status: ActiveOperationStatus = ActiveOperationStatus.Running) =
+            ActiveOperation(requestId = id, operation = operation, status = status, startedAtEpochMillis = 1)
+        for ((engine, operation) in listOf(BackupEngineKind.Bakery to "backup.plan", BackupEngineKind.Restic to "backup.snapshot")) {
+            val draft = BackupPlanDraft(engine = engine)
+            val pending = ready.copy(backupPlanning = BackupPlanningUiState(draft = draft, planRequestId = "own-review"))
+            for (action in actions) {
+                assertEquals("backup_review_in_progress", pending.actionGate(action).reasonCode)
+                for (status in listOf(ActiveOperationStatus.Queued, ActiveOperationStatus.Running, ActiveOperationStatus.Cancelling)) {
+                    val own = active("own-review", operation, status)
+                    val reviewing = pending.copy(operationRuntime = OperationRuntimeState(activeOperations = mapOf(own.requestId to own)))
+                    assertEquals(own, reviewing.activeBackupReview())
+                    val gate = reviewing.actionGate(action)
+                    assertFalse(gate.allowed)
+                    assertEquals("backup_review_in_progress", gate.reasonCode)
+                    val other = active("another", "backup.create")
+                    val conflicting = reviewing.copy(operationRuntime = reviewing.operationRuntime.copy(activeOperations = mapOf(own.requestId to own, other.requestId to other)))
+                    assertEquals("operation_busy", conflicting.actionGate(action).reasonCode)
+                    assertTrue(conflicting.actionGate(action).message.orEmpty().contains("backup.create"))
+                    val unrelated = reviewing.copy(backupPlanning = BackupPlanningUiState(draft = draft))
+                    assertEquals("operation_busy", unrelated.actionGate(action).reasonCode)
+                }
+                val terminal = active("own-review", operation, ActiveOperationStatus.Success)
+                val preview = BackupPlanPreview("own-review", "token", draft.fingerprint())
+                val completed = pending.copy(
+                    operationRuntime = OperationRuntimeState(activeOperations = mapOf(terminal.requestId to terminal)),
+                    backupPlanning = BackupPlanningUiState.withPreview(draft, preview),
+                )
+                assertTrue(completed.actionGate(action).allowed)
+                assertTrue(ready.copy(backupPlanning = BackupPlanningUiState(draft = draft)).actionGate(action).allowed)
+            }
+        }
     }
 
     @Test

@@ -529,7 +529,7 @@ private fun BackupDestinationSection(
         }
         val destination = draft.destination
         if (destination != null) {
-            LocationSummary(destination.label, if (destination.providerDestination != null) "New verified backup folder" else destination.stagedDirectoryPath, if (destination.providerDestination != null) "Android SAF · staged publication" else locationKind(destination.stagedDirectoryPath, false))
+            LocationSummary(destination.label, if (destination.providerDestination != null) "New verified backup folder" else if (destination.stagedDirectoryPath.equals(GoogleDriveRcloneConfig.rootUri, ignoreCase = true)) "My Drive / BKX" else destination.stagedDirectoryPath, if (destination.providerDestination != null) "Android SAF · staged publication" else locationKind(destination.stagedDirectoryPath, false))
             TextButton(onClick = { onExpandedChange(!expanded) }) { Text(if (expanded) "Close choices" else "Change") }
         } else {
             Text("Choose where to save the archive", style = MaterialTheme.typography.titleMedium)
@@ -544,7 +544,7 @@ private fun BackupDestinationSection(
                 onExpandedChange(false)
             }
             if (state.googleDrive.connected) {
-                LocationChoice("Google Drive", GoogleDriveRcloneConfig.rootUri, "Cloud · BKX folder") {
+                LocationChoice("Google Drive", "My Drive / BKX", "Cloud · BKX-managed connection") {
                     onEvent(
                         BkxHomeEvent.UpdateBackupDraft(
                             draft.copy(destination = BackupDestinationSelection("google-drive-bkx", "Google Drive", GoogleDriveRcloneConfig.rootUri)),
@@ -565,10 +565,10 @@ private fun BackupDestinationSection(
             }
             LocationChoice(
                 "Rclone remote",
-                draft.destination?.stagedDirectoryPath?.takeIf { it.startsWith("rclone://", true) } ?: "Choose a remote and folder",
+                draft.destination?.stagedDirectoryPath?.takeIf { it.startsWith("rclone://", true) && !isManagedDriveLocation(it) } ?: "Choose a remote and folder",
                 "Imported or custom remote · browse inside folders",
             ) {
-                val current = draft.destination?.stagedDirectoryPath?.takeIf { it.startsWith("rclone://", true) }
+                val current = draft.destination?.stagedDirectoryPath?.takeIf { it.startsWith("rclone://", true) && !isManagedDriveLocation(it) }
                 if (current != null) {
                     val withoutScheme = current.removePrefix("rclone://")
                     onRcloneRemoteNameChange(withoutScheme.substringBefore('/'))
@@ -845,8 +845,12 @@ private fun BackupCompression.displayLabel(): String = when (this) {
     BackupCompression.Zstd -> "Zstd"
 }
 
+private fun isManagedDriveLocation(path: String): Boolean =
+    path.startsWith("rclone://", ignoreCase = true) &&
+        path.substringAfter("://").substringBefore('/').equals(com.mikeyphw.bkx.android.core.remotes.BKX_GOOGLE_DRIVE_REMOTE_NAME, ignoreCase = true)
+
 private fun locationKind(path: String, rootAvailable: Boolean): String = when {
-    path.startsWith(GoogleDriveRcloneConfig.rootUri, ignoreCase = true) -> "Google Drive"
+    isManagedDriveLocation(path) -> "Google Drive"
     path.startsWith("rclone://", ignoreCase = true) -> "Remote storage"
     path == BkxStorageLocations.TERMUX_HOME || path == BkxStorageLocations.TERMUX_PREFIX -> if (rootAvailable) "Root filesystem" else "Private filesystem"
     path.startsWith(BkxStorageLocations.SHARED_STORAGE) -> "Internal storage"

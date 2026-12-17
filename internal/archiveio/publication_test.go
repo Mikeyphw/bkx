@@ -462,3 +462,68 @@ func TestPortablePublicationV3RecoveryRequiresExactCommittedRoster(t *testing.T)
 		})
 	}
 }
+
+func TestPortablePublicationUnsupportedJournalLock(t *testing.T) {
+	for _, errno := range []error{syscall.ENOSYS, syscall.EOPNOTSUPP, syscall.EAGAIN, syscall.EIO} {
+		for _, portable := range []bool{true, false} {
+			d, stage, final := publicationFixture(t)
+			unsupported := publicationLockUnsupported(errno)
+			e := publishBoundSetWithLock(d, stage, final, nil, func(from, to string) error {
+				if !portable || !unsupported {
+					t.Fatal("publication attempted without an authorized lock mode")
+				}
+				raw, readErr := os.ReadFile(publicationJournalPath(final[0]))
+				var journal publicationJournal
+				if readErr != nil || json.Unmarshal(raw, &journal) != nil || journal.Version != 4 {
+					t.Fatalf("exclusive writer lacks durable V4 intent: %v", readErr)
+				}
+				if RequireArchiveOutputSetAbsent(final[0]) == nil || !errors.Is(requireNoPublicationJournal(final[0]), ErrPublicationPending) {
+					t.Fatal("live exclusive journal did not block another writer")
+				}
+				return syscall.ENOSYS
+			}, portable, func(_, _ int) error { return errno })
+			if portable && unsupported {
+				if e != nil {
+					t.Fatal(e)
+				}
+				for _, p := range final {
+					if _, e = os.Stat(p); e != nil {
+						t.Fatal(e)
+					}
+				}
+			} else if !errors.Is(e, errno) {
+				t.Fatalf("lock error was not preserved: %v", e)
+			}
+			if e = requireNoPublicationJournal(final[0]); e != nil {
+				t.Fatal(e)
+			}
+		}
+	}
+}
+
+func TestPublicationV4CommitCannotAuthorizeAutomaticRecovery(t *testing.T) {
+	_, base, marker := recoveryFixture(t, false)
+	raw, e := os.ReadFile(marker)
+	if e != nil {
+		t.Fatal(e)
+	}
+	var journal publicationJournal
+	if e = json.Unmarshal(raw, &journal); e != nil {
+		t.Fatal(e)
+	}
+	journal.Version = 4
+	payload, e := json.Marshal(journal)
+	if e != nil {
+		t.Fatal(e)
+	}
+	combined := append(append(append([]byte(nil), payload...), '\n'), payload...)
+	if e = os.WriteFile(marker, append(combined, commitReadyMarker(combined)...), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if e = ReconcileArchivePublication(base); !errors.Is(e, ErrPublicationPending) {
+		t.Fatalf("unlocked journal reconciled: %v", e)
+	}
+	if _, e = os.Stat(marker); e != nil {
+		t.Fatal("exclusive journal evidence lost", e)
+	}
+}

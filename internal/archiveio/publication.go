@@ -71,7 +71,14 @@ func portableCopyAllowed(filesystem string) bool {
 
 // The rename/policy seam permits testing RENAME_NOREPLACE refusal on a host
 // without modifying any process-wide syscall behavior.
-func publishBoundSetWithRename(dir *storageguard.Directory, staged, finals []string, cancelled func() bool, rename func(string, string) error, allowCopy bool) (err error) {
+func publishBoundSetWithRename(dir *storageguard.Directory, staged, finals []string, cancelled func() bool, rename func(string, string) error, allowCopy bool) error {
+	return publishBoundSetWithLock(dir, staged, finals, cancelled, rename, allowCopy, syscall.Flock)
+}
+
+// An exclusive journal name is the writer reservation. On portable mounts
+// which cannot flock it, schema V4 additionally forbids automated recovery:
+// another process must never remove a live writer's journal.
+func publishBoundSetWithLock(dir *storageguard.Directory, staged, finals []string, cancelled func() bool, rename func(string, string) error, allowCopy bool, lock func(int, int) error) (err error) {
 	if len(staged) == 0 || len(staged) != len(finals) {
 		return fmt.Errorf("invalid archive publication mapping")
 	}
@@ -142,7 +149,14 @@ func publishBoundSetWithRename(dir *storageguard.Directory, staged, finals []str
 		return e
 	}
 	defer j.Close()
-	if e = syscall.Flock(int(j.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); e != nil {
+	if e = lock(int(j.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); e != nil && allowCopy && publicationLockUnsupported(e) {
+		// Exclusive creation still prevents cooperating writers from entering.
+		// V4 is deliberately not accepted by decodeCommittedPublication, even
+		// if a later recovery process happens to be able to acquire a flock.
+		journal.Version = 4
+		payload, e = json.Marshal(journal)
+	}
+	if e != nil {
 		// No intent or final member was written. Remove only our journal on
 		// the still-bound mount, or leave it pending when identity is uncertain.
 		if dir.Check() == nil && removeOwnedJournal(jpath, j) == nil && dir.Sync() == nil {
@@ -285,7 +299,7 @@ func publishBoundSetWithRename(dir *storageguard.Directory, staged, finals []str
 	if !ownedJournalMatches(jpath, j) {
 		return ErrPublicationPending
 	}
-	if journal.Version == 3 {
+	if journal.Version == 3 || journal.Version == 4 {
 		finalPayload, encodeErr := json.Marshal(finalJournal)
 		if encodeErr != nil {
 			return encodeErr
@@ -318,6 +332,11 @@ func publishBoundSetWithRename(dir *storageguard.Directory, staged, finals []str
 	// Commit already occurred: never delete an archive if its mount disappears
 	// after the durable commit. Return failure rather than false success.
 	return dir.Check()
+}
+
+// Only explicit unsupported-lock errors permit the exclusive-journal mode.
+func publicationLockUnsupported(err error) bool {
+	return errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EOPNOTSUPP)
 }
 
 // ENOSYS is common on filesystems which do not implement RENAME_NOREPLACE.
@@ -524,7 +543,7 @@ func reconcileArchivePublication(base string, finalize bool) error {
 	file := os.NewFile(uintptr(fd), path)
 	defer file.Close()
 	if err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return err
+		return fmt.Errorf("%w: locking archive publication journal: %w", ErrPublicationPending, err)
 	}
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() {

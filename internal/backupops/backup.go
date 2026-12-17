@@ -566,8 +566,12 @@ func createWithDestinationFilesystem(spec models.BackupSpec, implicitDefault boo
 				complete("cancelled", nil, ErrCancelled)
 				return Result{}, ErrCancelled
 			}
+			// CopyTo's generic rclone check expects directory roots, not exact
+			// file paths. The verified backup path below downloads the complete
+			// set and checks the archive and its original logical SHA-256. Keep
+			// that single verification boundary after all uploads are tracked.
 			partResult, copyErr := runtime.CopyTo(context.Background(), publicationParts[i], finalParts[i], rcloneops.TransferOptions{
-				Overwrite: false, Verify: valid.Verify, Cancelled: options.Cancelled,
+				Overwrite: false, Cancelled: options.Cancelled,
 				Progress: func(p rcloneops.Progress) { emit(options, "publishing", p.FilesDone, transferredBytes+p.BytesDone) },
 			})
 			if copyErr != nil {

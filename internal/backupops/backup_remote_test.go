@@ -25,7 +25,7 @@ set -eu
 remote_root="$RCLONE_TEST_REMOTE_ROOT"
 map_path() {
   case "$1" in
-    drive:*) printf '%s/%s' "$remote_root" "${1#drive:}" ;;
+    drive:*|bkx-google-drive:*) printf '%s/%s' "$remote_root" "${1#*:}" ;;
     *) printf '%s' "$1" ;;
   esac
 }
@@ -79,17 +79,20 @@ case "$cmd" in
       exit 17
     fi
     cp "$srcp" "$dstp"
-    if [ "${RCLONE_TEST_CORRUPT_UPLOAD:-0}" = 1 ] && [ "${dst#drive:}" = "BKX/cloud.bakery" ]; then
-      # Same-length corruption so the per-copy fake check/stat pass; BKX's final
-      # archive/hash verification must still catch it and roll everything back.
+    if [ "${RCLONE_TEST_CORRUPT_UPLOAD:-0}" = 1 ] && [ "${dst#*:}" = "BKX/cloud.bakery" ]; then
+      # Same-length corruption must be detected by the final archive/hash
+      # readback and all published objects must be rolled back.
       printf 'X' | dd of="$dstp" bs=1 seek=0 conv=notrunc status=none
     fi
     n="$(size_of "$dstp")"
     printf '{"stats":{"bytes":%s,"transfers":1,"totalBytes":%s,"totalTransfers":1}}\n' "$n" "$n" >&2
     ;;
   check)
-    # Deliberately only acknowledges the transport command. BKX performs its own
-    # final logical archive verification after remote publication.
+    # Real rclone check expects directory roots; rejecting exact files makes
+    # this regression fixture expose the original Drive publication failure.
+    [ -d "$(map_path "$1")" ] && [ -d "$(map_path "$2")" ] || {
+      echo 'failed to create filesystem: is a file not a directory' >&2; exit 1;
+    }
     ;;
   deletefile)
     p="$(map_path "$1")"; rm -f "$p"
@@ -111,7 +114,7 @@ esac
 		t.Fatal(err)
 	}
 	config := filepath.Join(root, "rclone.conf")
-	if err := os.WriteFile(config, []byte("[drive]\ntype = drive\n"), 0o600); err != nil {
+	if err := os.WriteFile(config, []byte("[drive]\ntype = drive\n[bkx-google-drive]\ntype = drive\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("BKX_RCLONE_PATH", script)
@@ -284,5 +287,41 @@ func TestCreateRemoteSplitPublishesBaseLastAndVerifiesLogicalArchive(t *testing.
 	}
 	if _, err := os.Stat(filepath.Join(remoteRoot, "BKX", "cloud.bakery")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCreateRemoteManagedGoogleDriveVerifiesExactArchive(t *testing.T) {
+	remoteRoot := installBackupRemoteFake(t)
+	source := fixture(t)
+	name := "managed-drive"
+	destination := "rclone://bkx-google-drive/BKX"
+	spec := backupSpec(source, &destination)
+	spec.ArchiveName = &name
+	result, err := Create(spec, false, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Success || !result.StepResults["verify_transfer"] || len(result.ArchivePaths) != 1 ||
+		result.ArchivePaths[0] != destination+"/"+name+".bakery" {
+		t.Fatalf("managed Drive backup was not verified: %+v", result)
+	}
+	if st, err := os.Stat(filepath.Join(remoteRoot, "BKX", name+".bakery")); err != nil || st.Size() == 0 {
+		t.Fatalf("managed Drive archive missing: %v %v", st, err)
+	}
+}
+
+func TestCreateRemoteManagedGoogleDriveCorruptionRollsBack(t *testing.T) {
+	remoteRoot := installBackupRemoteFake(t)
+	t.Setenv("RCLONE_TEST_CORRUPT_UPLOAD", "1")
+	source := fixture(t)
+	name := "cloud"
+	destination := "rclone://bkx-google-drive/BKX"
+	spec := backupSpec(source, &destination)
+	spec.ArchiveName = &name
+	if _, err := Create(spec, false, Options{}); err == nil {
+		t.Fatal("corrupted managed Drive backup succeeded")
+	}
+	if _, err := os.Stat(filepath.Join(remoteRoot, "BKX", name+".bakery")); !os.IsNotExist(err) {
+		t.Fatalf("corrupt managed Drive archive retained: %v", err)
 	}
 }

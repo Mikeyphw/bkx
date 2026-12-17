@@ -1,5 +1,6 @@
 package com.mikeyphw.bkx.android.core.operations
 
+import com.mikeyphw.bkx.android.core.bridge.BridgeError
 import com.mikeyphw.bkx.android.core.bridge.BridgeProgressEnvelope
 import com.mikeyphw.bkx.android.core.bridge.BridgeResultEnvelope
 import com.mikeyphw.bkx.android.core.bridge.BridgeResultStatus
@@ -9,6 +10,17 @@ import org.junit.Test
 
 class OperationRuntimeContractTest {
     private val tracker = OperationProgressTracker(maxEventsPerRequest = 4)
+
+    @Test
+    fun completedRuntimeFailureIsNotAnEngineReadinessFailure() {
+        val generic = OperationFailureMapper.fromBridgeError(BridgeError("embedded_runtime_error", "function not implemented"))
+        assertEquals(OperationFailureKind.Unknown, generic.kind)
+        assertEquals("BKX operation failed", generic.title)
+        val unsupported = OperationFailureMapper.fromBridgeError(BridgeError("archive_publication_unsupported", "Atomic publication unsupported"))
+        assertEquals("Destination does not support atomic publication", unsupported.title)
+        val recovery = OperationFailureMapper.fromBridgeError(BridgeError("archive_publication_pending", "Journal retained"))
+        assertEquals("Archive publication needs recovery", recovery.title)
+    }
 
     @Test
     fun progressEventsAreConsumedByRequestIdAndSequence() {

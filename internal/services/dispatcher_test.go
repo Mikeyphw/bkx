@@ -767,3 +767,24 @@ func TestNativeFilesystemListCancellationDuringEnumeration(t *testing.T) {
 		t.Fatalf("cancelled listing published rows or lost its cancellation: checks=%d, result=%+v, err=%v", checks, result, err)
 	}
 }
+
+func TestArchiveListHidesUncommittedPublication(t *testing.T) {
+	root := t.TempDir()
+	partial := filepath.Join(root, "partial.bakery")
+	visible := filepath.Join(root, "committed.bakery")
+	for _, p := range []string{partial, visible} {
+		if e := os.WriteFile(p, []byte("fixture"), 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if e := os.WriteFile(partial+".bkx-publish.json", []byte("{interrupted"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	result, e := New(nil).Dispatch(OperationContext{}, "archive.list", raw(map[string]any{"roots": []string{root}}))
+	if e != nil {
+		t.Fatal(e)
+	}
+	if len(result.Artifacts) != 1 || result.Artifacts[0].Path != visible {
+		t.Fatalf("pending archive was listed or valid filename omitted: %#v", result.Artifacts)
+	}
+}

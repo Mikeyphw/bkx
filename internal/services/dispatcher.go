@@ -933,6 +933,10 @@ func (d *Dispatcher) archiveList(ctx OperationContext, p map[string]any) (Result
 		sz := info.Size()
 		if logicalSize, sizeErr := archiveio.LogicalSize(abs); sizeErr == nil {
 			sz = logicalSize
+		} else if errors.Is(sizeErr, archiveio.ErrPublicationPending) {
+			// A journaled compatibility copy may have a visible filename
+			// but is not yet a usable archive.
+			return
 		}
 		mt := max64(0, info.ModTime().UnixNano()/1_000_000)
 		items = append(items, Artifact{Label: "archive", Path: abs, SizeBytes: &sz, ModifiedAtEpochMillis: &mt})

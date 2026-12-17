@@ -331,6 +331,8 @@ object OperationFailureMapper {
     ): OperationFailureUiState {
         val normalized = code.uppercase()
         val kind = when {
+            // A request that returned a final runtime failure reached a working backend.
+            normalized == "EMBEDDED_RUNTIME_ERROR" || normalized.startsWith("ARCHIVE_PUBLICATION_") -> OperationFailureKind.Unknown
             normalized.contains("TIMEOUT") -> OperationFailureKind.BackendTimeout
             normalized.contains("QUOTA") -> OperationFailureKind.QuotaExceeded
             normalized.contains("PROCESS") || normalized.contains("EXIT") || normalized.contains("DIED") -> OperationFailureKind.ProcessDied
@@ -341,17 +343,21 @@ object OperationFailureMapper {
             normalized.contains("CANCEL") -> OperationFailureKind.Cancelled
             else -> OperationFailureKind.Unknown
         }
-        val title = when (kind) {
-            OperationFailureKind.BackendTimeout -> "Backend timed out"
-            OperationFailureKind.QuotaExceeded -> "Background quota reached"
-            OperationFailureKind.ProcessDied -> "Backend process ended"
-            OperationFailureKind.PermissionDenied -> "Permission denied"
-            OperationFailureKind.BackendNotReady -> "Backend not ready"
-            OperationFailureKind.MalformedResult -> "Malformed BKX result"
-            OperationFailureKind.SafGrantLost -> "File permission lost"
-            OperationFailureKind.Cancelled -> "Request cancelled"
-            OperationFailureKind.Interrupted -> "Operation interrupted"
-            OperationFailureKind.Unknown -> "BKX operation failed"
+        val title = when {
+            normalized == "ARCHIVE_PUBLICATION_UNSUPPORTED" -> "Destination does not support atomic publication"
+            normalized == "ARCHIVE_PUBLICATION_PENDING" -> "Archive publication needs recovery"
+            else -> when (kind) {
+                OperationFailureKind.BackendTimeout -> "Backend timed out"
+                OperationFailureKind.QuotaExceeded -> "Background quota reached"
+                OperationFailureKind.ProcessDied -> "Backend process ended"
+                OperationFailureKind.PermissionDenied -> "Permission denied"
+                OperationFailureKind.BackendNotReady -> "Backend not ready"
+                OperationFailureKind.MalformedResult -> "Malformed BKX result"
+                OperationFailureKind.SafGrantLost -> "File permission lost"
+                OperationFailureKind.Cancelled -> "Request cancelled"
+                OperationFailureKind.Interrupted -> "Operation interrupted"
+                OperationFailureKind.Unknown -> "BKX operation failed"
+            }
         }
         val defaultActions = when (kind) {
             OperationFailureKind.BackendTimeout -> listOf("Poll status", "Cancel request")
@@ -370,8 +376,12 @@ object OperationFailureMapper {
             code = code,
             title = title,
             message = message,
-            actions = listOfNotNull(explicitAction) + defaultActions,
-            retryAllowed = kind != OperationFailureKind.MalformedResult,
+            actions = listOfNotNull(explicitAction) + when (normalized) {
+                "ARCHIVE_PUBLICATION_PENDING" -> listOf("Review partial artifacts", "Open engine diagnostics")
+                "ARCHIVE_PUBLICATION_UNSUPPORTED" -> listOf("Choose a different destination", "Open engine diagnostics")
+                else -> defaultActions
+            },
+            retryAllowed = kind != OperationFailureKind.MalformedResult && normalized != "ARCHIVE_PUBLICATION_PENDING",
         )
     }
 }

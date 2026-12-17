@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"bkx/internal/archiveio"
 	"bkx/internal/berror"
 	"bkx/internal/dirpage"
 	"bkx/internal/rcloneops"
@@ -663,7 +664,13 @@ func failure(requestID string, err error) Result {
 	message := err.Error()
 	action := "Review the operation details and retry."
 	var typed *berror.Error
-	if errors.As(err, &typed) {
+	if errors.Is(err, archiveio.ErrPublicationPending) {
+		code = "archive_publication_pending"
+		action = "Inspect the retained publication journal and archive members before retrying."
+	} else if errors.Is(err, archiveio.ErrAtomicPublicationUnsupported) {
+		code = "archive_publication_unsupported"
+		action = "Choose a destination supporting atomic no-overwrite publication, or use a document-provider destination."
+	} else if errors.As(err, &typed) {
 		switch typed.Kind {
 		case berror.KindValidation:
 			code = "validation_error"

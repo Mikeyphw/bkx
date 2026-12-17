@@ -61,6 +61,9 @@ jobs:
         with:
           go-version: '1.27.2'
           cache: true
+      - name: IQ21 archive publication regression gate
+        if: inputs.stgui13m_jvm && matrix.abi == 'x86_64'
+        run: go test -count=1 ./internal/archiveio ./internal/bridge ./internal/services -run '^(TestPortablePublication.*|TestPublication.*|TestSTG16PublicationProcessDeath|TestArchivePublicationFailureIdentifiesDestination|TestArchiveListHidesUncommittedPublication)$'
       - uses: android-actions/setup-android@v4
         with:
           packages: 'platforms;android-36 build-tools;36.0.0 platform-tools ndk;29.0.14206865'

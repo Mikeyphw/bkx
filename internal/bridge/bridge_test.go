@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,6 +10,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"bkx/internal/archiveio"
 )
 
 func requestJSON(t *testing.T, requestID, operation string, payload any) string {
@@ -24,6 +27,17 @@ func requestJSON(t *testing.T, requestID, operation string, payload any) string 
 		t.Fatal(err)
 	}
 	return string(data)
+}
+
+func TestArchivePublicationFailureIdentifiesDestination(t *testing.T) {
+	unsupported := failure("backup-create", fmt.Errorf("%w: renameat2", archiveio.ErrAtomicPublicationUnsupported))
+	if unsupported.Status != "failure" || len(unsupported.Errors) != 1 || unsupported.Errors[0].Code != "archive_publication_unsupported" {
+		t.Fatalf("unexpected unsupported publication failure: %#v", unsupported)
+	}
+	pending := failure("backup-create", errors.Join(archiveio.ErrPublicationPending, archiveio.ErrAtomicPublicationUnsupported))
+	if pending.Errors[0].Code != "archive_publication_pending" {
+		t.Fatalf("recovery must precede retry: %#v", pending)
+	}
 }
 
 func TestFrozenBridgeRegistryAndReadiness(t *testing.T) {
